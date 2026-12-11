@@ -44,6 +44,12 @@ class BrasletCoreTest {
         assertFalse(DomainRouter.isTelegramDcIpv6("2606:4700:4700::1111"))
         assertFalse(DomainRouter.isTelegramDcIpv6("2a00:1450:4001:810::200e"))
 
+        assertTrue(DomainRouter.isNoOobTlsSplit("www.instagram.com"))
+        assertTrue(DomainRouter.isNoOobTlsSplit("static.cdninstagram.com"))
+        assertTrue(DomainRouter.isNoOobTlsSplit("scontent.fbcdn.net"))
+        assertFalse(DomainRouter.isNoOobTlsSplit("x.com"))
+        assertFalse(DomainRouter.isNoOobTlsSplit("www.youtube.com"))
+
         val noGpt = defaultCfg.copy(enableChatGpt = false, enableTelegram = false, extraDomains = listOf("gemini.google.com"))
         val act2 = noGpt.activeTcpBridgeDomains()
         assertFalse(DomainRouter.isTcpBridgeDomain("chatgpt.com", act2))

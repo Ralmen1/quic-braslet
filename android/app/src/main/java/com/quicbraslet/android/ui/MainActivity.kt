@@ -31,6 +31,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.HelperRelayClient
@@ -185,6 +187,11 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(20), dp(18), dp(24))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(dp(18) + bars.left, dp(16) + bars.top, dp(18) + bars.right, dp(20) + bars.bottom)
+            insets
         }
         scroll.addView(root)
 

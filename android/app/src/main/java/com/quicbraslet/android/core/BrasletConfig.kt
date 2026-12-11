@@ -133,6 +133,12 @@ object DomainRouter {
         "www.google.com", "google.com", "clients1.google.com", "clients2.google.com"
     )
 
+    // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB
+    val META_NO_OOB_SUFFIXES = listOf(
+        "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com",
+        "threads.net", "whatsapp.com", "meta.com"
+    )
+
     // Russian bank, government & marketplace apps excluded from VpnService automatically
     val BYPASS_ANDROID_PACKAGES = listOf(
         "ru.sberbankmobile",
@@ -179,6 +185,8 @@ object DomainRouter {
         if (h.isEmpty() || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP) return false
         return true
     }
+
+    fun isNoOobTlsSplit(host: String): Boolean = domainMatches(host, META_NO_OOB_SUFFIXES)
 
     fun isGoogleAnycast(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')

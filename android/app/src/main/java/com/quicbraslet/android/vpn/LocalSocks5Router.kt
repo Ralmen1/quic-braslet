@@ -157,9 +157,9 @@ class LocalSocks5Router(
             when (cmd) {
                 0x01 -> {
                     val isIpv6 = (atyp == 0x04)
-                    val allowTgIpv6 = (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isTelegramDcIpv6(dstHost))
-                    if (isIpv6 && !allowTgIpv6) {
-                        // Reject IPv6 TCP immediately so Happy Eyeballs switches to IPv4 in <1ms
+                    // In Online mode reject IPv6 so traffic uses IPv4 QUIC-Braslet & EU IPv4 TCP_BRIDGE;
+                    // in Local mode ALLOW full dual-stack IPv6 (with native TLS split support on IPv6 too!).
+                    if (isIpv6 && config.mode == BrasletConfig.MODE_ONLINE) {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
                         cli.close()
@@ -232,10 +232,12 @@ class LocalSocks5Router(
                 val tls = TlsSniParser.parseTlsRecord(firstBuf)
                 val upOut = up.getOutputStream()
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    sendTlsRecordSplitWithOob(up, upOut, firstBuf, tls.sniMidOffset)
+                    val useOob = !DomainRouter.isNoOobTlsSplit(tls.sni)
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = useOob)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
-                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
+                        val tag = if (useOob) "TLS-разрез + OOB" else "TLS-разрез (Meta)"
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> $tag (0 серверов)")
                     }
                 } else {
                     upOut.write(firstBuf)
@@ -319,23 +321,33 @@ class LocalSocks5Router(
         }
     }
 
-    private fun sendTlsRecordSplitWithOob(up: Socket, upOut: OutputStream, firstBuf: ByteArray, sniMidOffset: Int) {
+    private fun sendTlsRecordSplit(
+        up: Socket,
+        upOut: OutputStream,
+        firstBuf: ByteArray,
+        sniMidOffset: Int,
+        useOob: Boolean,
+    ) {
         val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, sniMidOffset)
         if (splitPair != null) {
             val (rec1, rec2) = splitPair
             upOut.write(rec1)
             upOut.flush()
-            // Non-root TCP OOB byte (RFC 793 URG): ignored by TLS servers (SO_OOBINLINE=false), breaks DPI SNI!
-            try { up.sendUrgentData(0x61) } catch (_: Exception) {}
-            Thread.sleep(4)
+            if (useOob) {
+                // Non-root TCP OOB byte (RFC 793 URG): ignored by Cloudflare/Google/Nginx, breaks DPI SNI
+                try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+            }
+            Thread.sleep(5)
             upOut.write(rec2)
             upOut.flush()
         } else {
             val mid = sniMidOffset.coerceIn(1, firstBuf.size - 1)
             upOut.write(firstBuf, 0, mid)
             upOut.flush()
-            try { up.sendUrgentData(0x61) } catch (_: Exception) {}
-            Thread.sleep(4)
+            if (useOob) {
+                try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+            }
+            Thread.sleep(5)
             upOut.write(firstBuf, mid, firstBuf.size - mid)
             upOut.flush()
         }
@@ -479,13 +491,18 @@ class LocalSocks5Router(
         fun sendBackToTun(srcIp: String, srcPort: Int, payload: ByteArray, len: Int = payload.size) {
             val peer = tunPeer ?: return
             val ipBytes = try { InetAddress.getByName(srcIp).address } catch (_: Exception) { return }
-            if (ipBytes.size != 4) return
-            val pkt = ByteArray(10 + len)
-            pkt[0] = 0; pkt[1] = 0; pkt[2] = 0; pkt[3] = 0x01
-            System.arraycopy(ipBytes, 0, pkt, 4, 4)
-            pkt[8] = ((srcPort ushr 8) and 0xFF).toByte()
-            pkt[9] = (srcPort and 0xFF).toByte()
-            System.arraycopy(payload, 0, pkt, 10, len)
+            val atypByte: Byte = when (ipBytes.size) {
+                4 -> 0x01
+                16 -> 0x04
+                else -> return
+            }
+            val hdrLen = 4 + ipBytes.size + 2
+            val pkt = ByteArray(hdrLen + len)
+            pkt[0] = 0; pkt[1] = 0; pkt[2] = 0; pkt[3] = atypByte
+            System.arraycopy(ipBytes, 0, pkt, 4, ipBytes.size)
+            pkt[4 + ipBytes.size] = ((srcPort ushr 8) and 0xFF).toByte()
+            pkt[5 + ipBytes.size] = (srcPort and 0xFF).toByte()
+            System.arraycopy(payload, 0, pkt, hdrLen, len)
             try {
                 udpRelay.send(DatagramPacket(pkt, pkt.size, peer))
             } catch (_: Exception) {
@@ -636,25 +653,31 @@ class LocalSocks5Router(
                 val atyp = recvBuf[3].toInt() and 0xFF
                 val headerEnd: Int
                 val dstIp: String
+                val isUdpIpv6: Boolean
                 if (atyp == 0x01 && len >= 10) {
                     dstIp = InetAddress.getByAddress(recvBuf.copyOfRange(4, 8)).hostAddress ?: continue
                     headerEnd = 10
+                    isUdpIpv6 = false
+                } else if (atyp == 0x04 && len >= 22) {
+                    dstIp = InetAddress.getByAddress(recvBuf.copyOfRange(4, 20)).hostAddress ?: continue
+                    headerEnd = 22
+                    isUdpIpv6 = true
                 } else {
-                    continue // IPv4 only for QUIC/DNS
+                    continue
                 }
                 val dstPort = ((recvBuf[headerEnd - 2].toInt() and 0xFF) shl 8) or (recvBuf[headerEnd - 1].toInt() and 0xFF)
                 val payloadLen = len - headerEnd
                 if (payloadLen <= 0) continue
                 val payload = recvBuf.copyOfRange(headerEnd, len)
 
-                // 1) DNS (UDP 53): suppress AAAA (and HTTPS/SVCB in local mode) so IPv4 bypass runs cleanly
+                // 1) DNS (UDP 53):
+                //    - Online mode: suppress AAAA for managed domains so IPv4 QUIC-Braslet & TCP_BRIDGE run cleanly
+                //    - Local mode: keep AAAA (dual-stack IPv6 works!), suppress HTTPS/SVCB (h3) so browsers use TCP 443 bypass
                 if (dstPort == 53) {
                     val q = DnsParser.parseQuestion(payload)
                     if (q != null && q.qclass == 1) {
-                        val suppressAaaa = q.qtype == 28 && (
-                            DomainRouter.isManagedDomain(q.qname, activeTcpDomains) ||
-                                (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isLocalTcpBypass(q.qname))
-                        )
+                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE &&
+                            DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
                         val suppressHttps = q.qtype == 65 && config.mode == BrasletConfig.MODE_LOCAL &&
                             DomainRouter.isLocalTcpBypass(q.qname)
                         if (suppressAaaa || suppressHttps) {
@@ -736,7 +759,8 @@ class LocalSocks5Router(
                         continue
                     }
 
-                    // ONLINE MODE: QUIC-Braslet!
+                    // ONLINE MODE: QUIC-Braslet (IPv4 only; drop IPv6 UDP 443 in Online mode)
+                    if (isUdpIpv6) continue
                     val isLong = (payload[0].toInt() and 0x80) != 0
                     var fl = quicFlows[fKey]
                     if (fl == null) {
