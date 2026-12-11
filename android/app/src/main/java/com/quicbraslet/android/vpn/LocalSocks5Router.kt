@@ -43,6 +43,7 @@ class LocalSocks5Router(
     private val nextFid = AtomicInteger(1)
 
     @Volatile private var running = false
+    @Volatile private var tcpBridgeDisabled = config.isUsingPublicHelper()
     private var serverSocket: ServerSocket? = null
     private var relayEu: HelperRelayClient? = null
     private var relayMsk: HelperRelayClient? = null
@@ -58,9 +59,14 @@ class LocalSocks5Router(
             }
             euHost = eu.first
             euPort = eu.second
-            RuntimeStats.log("[1/3] Подключаю основной помощник ($euHost:$euPort)...")
+            val helperLabel = if (config.isUsingPublicHelper()) "встроенный публичный QUIC-помощник" else "основной помощник"
+            RuntimeStats.log("[1/3] Подключаю $helperLabel ($euHost:$euPort)...")
             relayEu = HelperRelayClient("EU", euHost, euPort, config.token.trim(), config.useTls, protectSocket)
-            RuntimeStats.log("      Основной помощник готов.")
+            if (tcpBridgeDisabled) {
+                RuntimeStats.log("      Публичный QUIC-помощник готов (QUIC-Браслет + локальный TCP-обход).")
+            } else {
+                RuntimeStats.log("      Основной помощник готов.")
+            }
 
             val msk = DomainRouter.parseEndpoint(config.mskEndpoint)
             if (msk != null) {
@@ -157,9 +163,9 @@ class LocalSocks5Router(
             when (cmd) {
                 0x01 -> {
                     val isIpv6 = (atyp == 0x04)
-                    // In Online mode reject IPv6 so traffic uses IPv4 QUIC-Braslet & EU IPv4 TCP_BRIDGE;
-                    // in Local mode ALLOW full dual-stack IPv6 (with native TLS split support on IPv6 too!).
-                    if (isIpv6 && config.mode == BrasletConfig.MODE_ONLINE) {
+                    // Only reject IPv6 when Online mode has an active private IPv4 TCP_BRIDGE;
+                    // in Local mode or with the public QUIC-only helper, keep full dual-stack IPv6 working!
+                    if (isIpv6 && config.mode == BrasletConfig.MODE_ONLINE && !tcpBridgeDisabled) {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
                         cli.close()
@@ -191,10 +197,10 @@ class LocalSocks5Router(
     ) {
         var up: Socket? = null
         try {
-            // 1) LOCAL MODE: ALWAYS connect upstream FIRST before replying SOCKS5 OK (0x00).
-            //    This preserves honest TCP SYN failure semantics (identical to PC WinDivert), so apps like
-            //    Telegram immediately fail over from IP-blocked DCs to dns_config / fallback relays.
-            if (config.mode == BrasletConfig.MODE_LOCAL) {
+            // 1) LOCAL MODE (or ONLINE with public QUIC-only helper where TCP_BRIDGE is disabled):
+            //    Always connect upstream FIRST before replying SOCKS5 OK (0x00), preserving honest TCP failover
+            //    (Telegram dns_config) + proven TLS Record Split / OOB on both IPv4 & IPv6!
+            if (config.mode == BrasletConfig.MODE_LOCAL || tcpBridgeDisabled) {
                 val isTg = DomainRouter.isTelegramDcIp(dstHost) || (isIpv6 && DomainRouter.isTelegramDcIpv6(dstHost))
                 val connectTimeoutMs = if (isTg) 2500 else 5000
                 up = Socket()
@@ -278,20 +284,29 @@ class LocalSocks5Router(
                 val sni = tls?.sni ?: httpHost ?: ""
 
                 if (sni.isNotEmpty() && DomainRouter.isManagedDomain(sni, activeTcpDomains)) {
-                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                        euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
-                    )
-                    up = bridgeSock
-                    RuntimeStats.tcpBridgeConns.incrementAndGet()
-                    if (seenLogs.add("tcp:$sni")) {
-                        RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
+                    try {
+                        val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                            euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
+                        )
+                        up = bridgeSock
+                        RuntimeStats.tcpBridgeConns.incrementAndGet()
+                        if (seenLogs.add("tcp:$sni")) {
+                            RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
+                        }
+                        val upOut = up.getOutputStream()
+                        upOut.write(firstBuf)
+                        upOut.flush()
+                        RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
+                        pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                        return
+                    } catch (e: Exception) {
+                        if (e.message?.contains("TCP_BRIDGE_DISABLED") == true) {
+                            tcpBridgeDisabled = true
+                            RuntimeStats.log("[ИНФО] Сервер в режиме QUIC-only -> TCP автоматически через локальный обход.")
+                        } else {
+                            throw e
+                        }
                     }
-                    val upOut = up.getOutputStream()
-                    upOut.write(firstBuf)
-                    upOut.flush()
-                    RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
-                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
-                    return
                 }
 
                 up = Socket()
@@ -299,8 +314,14 @@ class LocalSocks5Router(
                 up.tcpNoDelay = true
                 up.connect(InetSocketAddress(dstHost, dstPort), 6000)
                 val upOut = up.getOutputStream()
-                upOut.write(firstBuf)
-                upOut.flush()
+                if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
+                    val useOob = !DomainRouter.isNoOobTlsSplit(tls.sni)
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = useOob)
+                    RuntimeStats.localTcpSplits.incrementAndGet()
+                } else {
+                    upOut.write(firstBuf)
+                    upOut.flush()
+                }
                 pipeBidirectional(cli, up, null)
                 return
             }
@@ -677,13 +698,16 @@ class LocalSocks5Router(
                 val payload = recvBuf.copyOfRange(headerEnd, len)
 
                 // 1) DNS (UDP 53):
-                //    - Online mode: suppress AAAA for managed domains so IPv4 QUIC-Braslet & TCP_BRIDGE run cleanly
-                //    - Local mode: keep AAAA (dual-stack IPv6 works!), suppress HTTPS/SVCB (h3) so browsers use TCP 443 bypass
+                //    - Online mode (private full server): suppress AAAA for managed domains so IPv4 QUIC-Braslet & TCP_BRIDGE run
+                //    - Online mode (public QUIC-only): suppress AAAA ONLY for QUIC-Braslet domains so YouTube/RuTracker/X hit QUIC-Braslet IPv4 while Instagram/Telegram keep IPv6!
+                //    - Local mode: keep AAAA, suppress HTTPS/SVCB (h3) so browsers use TCP 443 bypass
                 if (dstPort == 53) {
                     val q = DnsParser.parseQuestion(payload)
                     if (q != null && q.qclass == 1) {
-                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE &&
-                            DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
+                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE && (
+                            if (tcpBridgeDisabled) DomainRouter.isBrasletDomain(q.qname)
+                            else DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
+                        )
                         val suppressHttps = q.qtype == 65 && config.mode == BrasletConfig.MODE_LOCAL &&
                             DomainRouter.isLocalTcpBypass(q.qname)
                         if (suppressAaaa || suppressHttps) {
@@ -802,6 +826,14 @@ class LocalSocks5Router(
                             continue
                         }
 
+                        val forceRelay = DomainRouter.isForceRelayOnly(sni)
+                        // On public QUIC-only helper (64KB cap), do NOT hold relay-only geo domains on QUIC;
+                        // drop QUIC Initial so apps fall back cleanly to local TCP bypass (e.g. Instagram).
+                        if (tcpBridgeDisabled && (forceRelay || !DomainRouter.isBrasletDomain(sni))) {
+                            RuntimeStats.localQuicDrops.incrementAndGet()
+                            continue
+                        }
+
                         val relay = pickRelay(sni) ?: continue
                         val targetIp = resolveRemoteIpv4(sni, relay) ?: dstIp
                         var scid = ByteArray(0)
@@ -811,7 +843,6 @@ class LocalSocks5Router(
                         }
                         val fid = "a${nextFid.getAndIncrement()}"
                         val isVideo = DomainRouter.isPostHeaderVideo(sni)
-                        val forceRelay = DomainRouter.isForceRelayOnly(sni)
                         val newFlow = QuicBrasletFlow(
                             fid = fid,
                             sni = sni,

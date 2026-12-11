@@ -14,6 +14,8 @@ class BrasletCoreTest {
     @Test
     fun testDomainRoutingAndServiceToggles() {
         val defaultCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
+        assertTrue(defaultCfg.hasOnlineServer())
+        assertTrue(defaultCfg.isUsingPublicHelper())
         val active = defaultCfg.activeTcpBridgeDomains()
         assertTrue(DomainRouter.isBrasletDomain("www.youtube.com"))
         assertTrue(DomainRouter.isBrasletDomain("rr2---sn-abc.googlevideo.com"))

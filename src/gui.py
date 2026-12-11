@@ -35,7 +35,14 @@ from PyQt6.QtWidgets import (
 
 from . import APP_TITLE, APP_VERSION
 from .app_icon import make_qicon
-from .config import AppConfig, load_config, parse_endpoint, save_config
+from .config import (
+    PUBLIC_EU_ENDPOINT,
+    PUBLIC_QUIC_TOKEN,
+    AppConfig,
+    load_config,
+    parse_endpoint,
+    save_config,
+)
 from .engine import BrasletEngine
 from .relay_client import test_helper_connection
 from .updater import UpdateInfo, check_for_update, download_update_zip, stage_and_launch_windows_updater
@@ -326,10 +333,15 @@ class ServerSettingsDialog(QDialog):
         self.btn_ping.setObjectName("GhostBtn")
         self.btn_ping.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ping.clicked.connect(self._run_ping)
+        self.btn_public = QPushButton("Встроенный QUIC")
+        self.btn_public.setObjectName("GhostBtn")
+        self.btn_public.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_public.clicked.connect(self._fill_public_helper)
         self.lbl_ping = QLabel("")
         self.lbl_ping.setObjectName("ModeDesc")
         self.lbl_ping.setWordWrap(True)
         ping_row.addWidget(self.btn_ping)
+        ping_row.addWidget(self.btn_public)
         ping_row.addWidget(self.lbl_ping, 1)
         sc_lay.addLayout(ping_row)
         lay.addWidget(srv_card)
@@ -394,6 +406,14 @@ class ServerSettingsDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addWidget(btn_save)
         lay.addLayout(btns)
+
+    def _fill_public_helper(self) -> None:
+        self.in_eu.setText(PUBLIC_EU_ENDPOINT)
+        self.in_msk.setText("")
+        self.in_token.setText(PUBLIC_QUIC_TOKEN)
+        self.chk_tls.setChecked(True)
+        self.lbl_ping.setStyleSheet("color: #79C0FF;")
+        self.lbl_ping.setText("Подставлен публичный QUIC-помощник")
 
     def _run_ping(self) -> None:
         ep = parse_endpoint(self.in_eu.text().strip())
@@ -931,9 +951,15 @@ class QuicBrasletWindow(QMainWindow):
         for b in (self.btn_online, self.btn_local):
             b.style().unpolish(b)
             b.style().polish(b)
-        self.lbl_mode_desc.setText(MODE_INFO[mode]["desc"])
+        self.lbl_mode_desc.setText(
+            "Встроенный публичный QUIC-помощник (64 КБ лимит): YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую (+ локальный TCP). Для ChatGPT/Claude укажи свой сервер."
+            if (mode == "online" and self.cfg.is_using_public_helper())
+            else MODE_INFO[mode]["desc"]
+        )
         if mode == "online":
-            if self.cfg.has_online_server():
+            if self.cfg.is_using_public_helper():
+                self.lbl_server_badge.setText("Публичный QUIC-сервер (встроен)")
+            elif self.cfg.has_online_server():
                 self.lbl_server_badge.setText(f"Помощник: {self.cfg.eu_endpoint}")
             else:
                 self.lbl_server_badge.setText("Нажми «Сайты и сервер»")

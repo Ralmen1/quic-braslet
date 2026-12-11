@@ -687,6 +687,8 @@ class BrasletEngine:
             token,
             use_tls=use_tls,
             log_cb=self._log_cb,
+            relay_resolver=self.relay_eu,
+            tcp_bridge_disabled=self.config.is_using_public_helper(),
         )
         self.sni_bridge.start()
         iface = self.quic_proxy.bind_ip or "auto"

@@ -302,6 +302,12 @@ class BrasletHelperServer:
                         continue
                     if not (self.allow_private_targets or is_public_ipv4(ip_str)):
                         continue
+                    if fid not in flows and len(flows) >= 64:
+                        # Evict oldest flow so a single client cannot exhaust UDP descriptors
+                        oldest_fid = next(iter(flows))
+                        old_ev = flows.pop(oldest_fid, None)
+                        if old_ev:
+                            old_ev.close()
                     old = flows.pop(fid, None)
                     if old:
                         old.close()

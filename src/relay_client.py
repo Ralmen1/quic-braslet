@@ -305,6 +305,8 @@ class TokenSniBridge:
         token: str,
         use_tls: bool = True,
         log_cb: Any = None,
+        relay_resolver: TokenRelayClient | None = None,
+        tcp_bridge_disabled: bool = False,
     ) -> None:
         self.listen_ip = listen_ip
         self.helper_host = helper_host
@@ -312,11 +314,14 @@ class TokenSniBridge:
         self.token = token
         self.use_tls = use_tls
         self._log_cb = log_cb
+        self._relay_resolver = relay_resolver
+        self.tcp_bridge_disabled = tcp_bridge_disabled
         self._socks_list: list[socket.socket] = []
         self._running = False
         self.total_conns = 0
         self.total_bytes = 0
         self._seen_hosts: set[str] = set()
+        self._dns_cache: dict[str, tuple[str, float]] = {}
 
     def start(self, ports: tuple[int, ...] = (443, 80)) -> None:
         self._running = True
@@ -356,6 +361,51 @@ class TokenSniBridge:
     def _add_bytes(self, n: int) -> None:
         self.total_bytes += n
 
+    def _resolve_direct_ipv4(self, host: str) -> str | None:
+        now = time.monotonic()
+        cached = self._dns_cache.get(host)
+        if cached and (now - cached[1]) < 300.0:
+            return cached[0]
+        ip = None
+        if self._relay_resolver is not None:
+            try:
+                ip = self._relay_resolver.resolve_host(host, timeout=2.5)
+            except Exception:
+                ip = None
+        if not ip:
+            try:
+                ip = socket.gethostbyname(host)
+            except Exception:
+                ip = None
+        if ip and not ip.startswith("127."):
+            self._dns_cache[host] = (ip, now)
+            return ip
+        return None
+
+    @staticmethod
+    def _send_local_tls_split(up: socket.socket, initial: bytes, sni: str) -> None:
+        meta_no_oob = any(
+            sni == suf or sni.endswith("." + suf)
+            for suf in ("instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "threads.net")
+        )
+        idx = initial.find(sni.encode("ascii", "ignore"))
+        if len(initial) >= 12 and initial[0] == 0x16 and idx >= 5:
+            decl = struct.unpack("!H", initial[3:5])[0]
+            if 5 + decl <= len(initial):
+                sp = max(1, min(decl - 1, idx + max(1, len(sni) // 2) - 5))
+                r1 = initial[:3] + struct.pack("!H", sp) + initial[5 : 5 + sp]
+                r2 = initial[:3] + struct.pack("!H", decl - sp) + initial[5 + sp : 5 + decl] + initial[5 + decl :]
+                up.sendall(r1)
+                if not meta_no_oob:
+                    try:
+                        up.send(b"a", socket.MSG_OOB)
+                    except OSError:
+                        pass
+                time.sleep(0.005)
+                up.sendall(r2)
+                return
+        up.sendall(initial)
+
     def _handle_client(self, cli: socket.socket, port: int) -> None:
         up: socket.socket | None = None
         try:
@@ -376,23 +426,53 @@ class TokenSniBridge:
                 if not target_host:
                     return
 
-            up = _connect_helper_socket(self.helper_host, self.helper_port, use_tls=self.use_tls, timeout=8.0)
-            up.settimeout(8.0)
-            up.sendall(f"AUTH {self.token} TCP_BRIDGE {target_host} {port}\n".encode("utf-8"))
-            resp = _recv_line(up)
-            if not resp.startswith("OK"):
-                return
-            resolved_ip = resp.split(" ", 1)[1] if " " in resp else ""
+            use_local_fallback = self.tcp_bridge_disabled
+            resolved_ip = ""
+            if not use_local_fallback:
+                up = _connect_helper_socket(self.helper_host, self.helper_port, use_tls=self.use_tls, timeout=8.0)
+                up.settimeout(8.0)
+                up.sendall(f"AUTH {self.token} TCP_BRIDGE {target_host} {port}\n".encode("utf-8"))
+                resp = _recv_line(up)
+                if resp.startswith("OK"):
+                    resolved_ip = resp.split(" ", 1)[1] if " " in resp else ""
+                elif "TCP_BRIDGE_DISABLED" in resp:
+                    self.tcp_bridge_disabled = True
+                    use_local_fallback = True
+                    try:
+                        up.close()
+                    except Exception:
+                        pass
+                    up = None
+                else:
+                    return
 
-            self.total_conns += 1
-            if target_host not in self._seen_hosts:
-                self._seen_hosts.add(target_host)
-                safe_log(f"[TCP-МОСТ] {target_host}:{port} -> Zero-MITM IPv4 ({resolved_ip})", self._log_cb)
-
-            up.settimeout(None)
-            cli.settimeout(None)
-            up.sendall(initial)
-            self.total_bytes += len(initial)
+            if use_local_fallback:
+                direct_ip = self._resolve_direct_ipv4(target_host)
+                if not direct_ip:
+                    return
+                up = socket.create_connection((direct_ip, port), timeout=6.0)
+                up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.total_conns += 1
+                if target_host not in self._seen_hosts:
+                    self._seen_hosts.add(target_host)
+                    safe_log(f"[ЛОКАЛ-TCP] {target_host}:{port} -> TLS-разрез ({direct_ip})", self._log_cb)
+                up.settimeout(None)
+                cli.settimeout(None)
+                if port == 443:
+                    self._send_local_tls_split(up, initial, target_host)
+                else:
+                    up.sendall(initial)
+                self.total_bytes += len(initial)
+            else:
+                assert up is not None
+                self.total_conns += 1
+                if target_host not in self._seen_hosts:
+                    self._seen_hosts.add(target_host)
+                    safe_log(f"[TCP-МОСТ] {target_host}:{port} -> Zero-MITM IPv4 ({resolved_ip})", self._log_cb)
+                up.settimeout(None)
+                cli.settimeout(None)
+                up.sendall(initial)
+                self.total_bytes += len(initial)
 
             t1 = threading.Thread(target=_pipe_half, args=(cli, up, self._add_bytes), daemon=True)
             t2 = threading.Thread(target=_pipe_half, args=(up, cli, self._add_bytes), daemon=True)

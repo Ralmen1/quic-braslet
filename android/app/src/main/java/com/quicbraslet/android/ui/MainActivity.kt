@@ -519,10 +519,17 @@ class MainActivity : AppCompatActivity() {
             btnOnline.setTextColor(Color.parseColor("#79C0FF"))
             btnLocal.background = roundedBg("#0D1117", "#30363D", 10)
             btnLocal.setTextColor(Color.parseColor("#8B949E"))
-            lblServerBadge.text = if (cfg.hasOnlineServer()) "Помощник: ${cfg.euEndpoint}" else "Нажми «Сайты и сервер»"
-            lblModeDesc.text =
+            lblServerBadge.text = when {
+                cfg.isUsingPublicHelper() -> "Публичный QUIC-сервер (встроен)"
+                cfg.hasOnlineServer() -> "Помощник: ${cfg.euEndpoint}"
+                else -> "Нажми «Сайты и сервер»"
+            }
+            lblModeDesc.text = if (cfg.isUsingPublicHelper()) {
+                "Встроенный QUIC-помощник (64 КБ лимит): YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP (+ локальный TCP для Instagram/Telegram). Для ChatGPT/Claude укажи свой сервер."
+            } else {
                 "YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP. " +
-                "ChatGPT, Claude, Instagram, Flibusta и Discord работают через твой сервер-помощник."
+                    "ChatGPT, Claude, Instagram, Telegram, Flibusta и Discord работают через твой сервер-помощник."
+            }
         } else {
             btnLocal.background = roundedBg("#122B1E", "#3FB950", 10)
             btnLocal.setTextColor(Color.parseColor("#7EE787"))
@@ -853,6 +860,24 @@ class MainActivity : AppCompatActivity() {
         pingRow.addView(btnPing)
         pingRow.addView(lblPing)
         box.addView(pingRow)
+
+        val btnUsePublic = Button(this).apply {
+            text = "Вернуть встроенный публичный QUIC-сервер"
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#79C0FF"))
+            background = roundedBg("#0F2937", "#22D3EE", 8)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener {
+                inEu.setText(BrasletConfig.PUBLIC_EU_ENDPOINT)
+                inMsk.setText("")
+                inToken.setText(BrasletConfig.PUBLIC_QUIC_TOKEN)
+                chkTls.isChecked = true
+                lblPing.setTextColor(Color.parseColor("#79C0FF"))
+                lblPing.text = "Подставлен публичный QUIC-помощник"
+            }
+        }
+        box.addView(btnUsePublic)
 
         box.addView(label("Сайты через Zero-MITM помощник (Онлайн):"))
         val chkGpt = check("ChatGPT / OpenAI", cfg.enableChatGpt)

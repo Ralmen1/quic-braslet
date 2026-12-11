@@ -7,6 +7,10 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+# Built-in community QUIC-only helper (64 KB/15s ignition cap, TCP bridge disabled - cannot be abused as VPN)
+PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
+PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
+
 SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
     "chatgpt": (
         "chatgpt.com",
@@ -52,10 +56,10 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
 
 @dataclass
 class AppConfig:
-    mode: str = "local"  # "local" works out of the box with zero servers; "online" uses helper server
-    eu_endpoint: str = ""  # e.g. "helper.example.com:8443"
+    mode: str = "local"  # "local" works with zero servers; "online" uses built-in public QUIC helper or own server
+    eu_endpoint: str = PUBLIC_EU_ENDPOINT
     msk_endpoint: str = ""  # optional secondary helper for local Anycast PoP matching
-    token: str = ""
+    token: str = PUBLIC_QUIC_TOKEN
     use_tls: bool = True
     enable_chatgpt: bool = True
     enable_claude: bool = True
@@ -67,6 +71,9 @@ class AppConfig:
 
     def has_online_server(self) -> bool:
         return bool(parse_endpoint(self.eu_endpoint) and len(self.token.strip()) >= 8)
+
+    def is_using_public_helper(self) -> bool:
+        return self.eu_endpoint.strip() == PUBLIC_EU_ENDPOINT and self.token.strip() == PUBLIC_QUIC_TOKEN
 
     def active_tcp_bridge_domains(self) -> tuple[str, ...]:
         out: list[str] = []
@@ -128,11 +135,17 @@ def load_config() -> AppConfig:
         extra = data.get("extra_tcp_domains", [])
         if not isinstance(extra, list):
             extra = []
+        saved_eu = str(data.get("eu_endpoint", "")).strip()
+        saved_tok = str(data.get("token", "")).strip()
+        # Auto-populate built-in public QUIC helper if user never saved a custom server
+        if not saved_eu and not saved_tok:
+            saved_eu = PUBLIC_EU_ENDPOINT
+            saved_tok = PUBLIC_QUIC_TOKEN
         return AppConfig(
             mode=mode,
-            eu_endpoint=str(data.get("eu_endpoint", "")).strip(),
+            eu_endpoint=saved_eu,
             msk_endpoint=str(data.get("msk_endpoint", "")).strip(),
-            token=str(data.get("token", "")).strip(),
+            token=saved_tok,
             use_tls=bool(data.get("use_tls", True)),
             enable_chatgpt=bool(data.get("enable_chatgpt", True)),
             enable_claude=bool(data.get("enable_claude", True)),

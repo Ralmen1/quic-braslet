@@ -4,9 +4,9 @@ import android.content.Context
 
 data class BrasletConfig(
     val mode: String = MODE_LOCAL,
-    val euEndpoint: String = "",
+    val euEndpoint: String = PUBLIC_EU_ENDPOINT,
     val mskEndpoint: String = "",
-    val token: String = "",
+    val token: String = PUBLIC_QUIC_TOKEN,
     val useTls: Boolean = true,
     val enableChatGpt: Boolean = true,
     val enableClaude: Boolean = true,
@@ -18,6 +18,10 @@ data class BrasletConfig(
 ) {
     fun hasOnlineServer(): Boolean {
         return DomainRouter.parseEndpoint(euEndpoint) != null && token.trim().length >= 8
+    }
+
+    fun isUsingPublicHelper(): Boolean {
+        return euEndpoint.trim() == PUBLIC_EU_ENDPOINT && token.trim() == PUBLIC_QUIC_TOKEN
     }
 
     fun activeTcpBridgeDomains(): Set<String> {
@@ -38,6 +42,9 @@ data class BrasletConfig(
     companion object {
         const val MODE_LOCAL = "local"
         const val MODE_ONLINE = "online"
+        // Built-in community QUIC-only helper (64 KB/15s ignition cap, TCP bridge strictly disabled - cannot be abused as VPN)
+        const val PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
+        const val PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
         private const val PREFS_NAME = "quic_braslet_prefs"
 
         val SERVICE_CHATGPT = listOf(
@@ -65,11 +72,16 @@ data class BrasletConfig(
             val mode = p.getString("mode", MODE_LOCAL) ?: MODE_LOCAL
             val extraRaw = p.getString("extra_domains", "") ?: ""
             val extra = extraRaw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            val savedEu = (p.getString("eu_endpoint", "") ?: "").trim()
+            val savedTok = (p.getString("token", "") ?: "").trim()
+            // Auto-populate built-in public QUIC helper when no custom server is configured yet
+            val eu = if (savedEu.isEmpty() && savedTok.isEmpty()) PUBLIC_EU_ENDPOINT else savedEu
+            val tok = if (savedEu.isEmpty() && savedTok.isEmpty()) PUBLIC_QUIC_TOKEN else savedTok
             return BrasletConfig(
                 mode = if (mode == MODE_ONLINE) MODE_ONLINE else MODE_LOCAL,
-                euEndpoint = (p.getString("eu_endpoint", "") ?: "").trim(),
+                euEndpoint = eu,
                 mskEndpoint = (p.getString("msk_endpoint", "") ?: "").trim(),
-                token = (p.getString("token", "") ?: "").trim(),
+                token = tok,
                 useTls = p.getBoolean("use_tls", true),
                 enableChatGpt = p.getBoolean("enable_chatgpt", true),
                 enableClaude = p.getBoolean("enable_claude", true),
