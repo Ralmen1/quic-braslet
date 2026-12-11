@@ -238,12 +238,10 @@ class LocalSocks5Router(
                 val tls = TlsSniParser.parseTlsRecord(firstBuf)
                 val upOut = up.getOutputStream()
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    val useOob = !DomainRouter.isNoOobTlsSplit(tls.sni)
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = useOob)
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
-                        val tag = if (useOob) "TLS-разрез + OOB" else "TLS-разрез (Meta)"
-                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> $tag (0 серверов)")
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
                     }
                 } else {
                     upOut.write(firstBuf)
@@ -315,8 +313,7 @@ class LocalSocks5Router(
                 up.connect(InetSocketAddress(dstHost, dstPort), 6000)
                 val upOut = up.getOutputStream()
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    val useOob = !DomainRouter.isNoOobTlsSplit(tls.sni)
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = useOob)
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                 } else {
                     upOut.write(firstBuf)
@@ -581,7 +578,16 @@ class LocalSocks5Router(
             val ds = fl.directSock
             fl.directSock = null
             try { ds?.close() } catch (_: Exception) {}
-            RuntimeStats.log("[АВТООТКАТ] ${fl.sni}: $reason")
+            if (tcpBridgeDisabled) {
+                // On 64KB/15s public helper, do NOT hold dead QUIC flows in RELAY_ONLY; drop so app switches to TCP 443!
+                if (!fl.relayClosed) {
+                    fl.relay.closeFlow(fl.fid)
+                    fl.relayClosed = true
+                }
+                RuntimeStats.log("[АВТООТКАТ->TCP] ${fl.sni}: $reason")
+            } else {
+                RuntimeStats.log("[АВТООТКАТ] ${fl.sni}: $reason")
+            }
         }
 
         fun switchFlowToDirect(fl: QuicBrasletFlow) {
@@ -609,6 +615,11 @@ class LocalSocks5Router(
                                 fl.directRxTotal += rp.length
                                 RuntimeStats.directBytes.addAndGet(rp.length.toLong())
                                 sendBackToTun(fl.origDstIp, 443, rb, rp.length)
+                                // On 64KB/15s capped public helper (no ping-pong), close relay once direct path is proven!
+                                if (!fl.pingPongEnabled && !fl.relayClosed && fl.directRxTotal >= 4096L) {
+                                    fl.relay.closeFlow(fl.fid)
+                                    fl.relayClosed = true
+                                }
                             } catch (_: SocketTimeoutException) {
                                 val now = System.currentTimeMillis()
                                 if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
@@ -705,7 +716,7 @@ class LocalSocks5Router(
                     val q = DnsParser.parseQuestion(payload)
                     if (q != null && q.qclass == 1) {
                         val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE && (
-                            if (tcpBridgeDisabled) DomainRouter.isBrasletDomain(q.qname)
+                            if (tcpBridgeDisabled) DomainRouter.isBrasletDomain(q.qname) && !(relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))
                             else DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
                         )
                         val suppressHttps = q.qtype == 65 && config.mode == BrasletConfig.MODE_LOCAL &&
@@ -789,8 +800,34 @@ class LocalSocks5Router(
                         continue
                     }
 
-                    // ONLINE MODE: QUIC-Braslet (IPv4 only; drop IPv6 UDP 443 in Online mode)
-                    if (isUdpIpv6) continue
+                    // ONLINE MODE: QUIC-Braslet (IPv4). For IPv6 UDP 443, drop foreign QUIC so apps use TCP 443 bypass, keep RU QUIC.
+                    if (isUdpIpv6) {
+                        if ((payload[0].toInt() and 0x80) != 0) {
+                            val chunks = QuicInitialParser.extractCryptoFrames(payload)
+                            if (chunks.isNotEmpty()) {
+                                val pend = quicPending.getOrPut(fKey) {
+                                    ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
+                                }
+                                pend.first.add(payload)
+                                for ((off, c) in chunks) pend.second.add(off, c)
+                                val sni = pend.second.extractSni()
+                                if (sni == null) {
+                                    if (pend.first.size <= 4) continue
+                                    quicPending.remove(fKey)
+                                    continue
+                                }
+                                quicPending.remove(fKey)
+                                if (DomainRouter.isRuExcluded(sni)) {
+                                    val sess = getOrOpenDirect(dstIp, 443)
+                                    val addr = InetAddress.getByName(dstIp)
+                                    for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
+                                } else {
+                                    RuntimeStats.localQuicDrops.incrementAndGet()
+                                }
+                            }
+                        }
+                        continue
+                    }
                     val isLong = (payload[0].toInt() and 0x80) != 0
                     var fl = quicFlows[fKey]
                     if (fl == null) {
@@ -827,9 +864,13 @@ class LocalSocks5Router(
                         }
 
                         val forceRelay = DomainRouter.isForceRelayOnly(sni)
-                        // On public QUIC-only helper (64KB cap), do NOT hold relay-only geo domains on QUIC;
-                        // drop QUIC Initial so apps fall back cleanly to local TCP bypass (e.g. Instagram).
-                        if (tcpBridgeDisabled && (forceRelay || !DomainRouter.isBrasletDomain(sni))) {
+                        val isGoogleAnycastWithoutMsk = (relayMsk == null && DomainRouter.isGoogleAnycast(sni))
+                        // On public QUIC-only helper (64KB/15s cap) or without a local MSK helper:
+                        // - Do NOT send Google Anycast (youtubei/www.youtube/i.ytimg) or geo-only domains through EU QUIC,
+                        //   because Anycast Stateless Reset falls back to RELAY_ONLY and gets cut at 64KB/15s!
+                        // - Drop QUIC Initial so YouTube UI/API/thumbnails & Instagram fly over TCP 443 (TLS-split + OOB),
+                        //   while unicast googlevideo.com / rutracker / discord CDN / x.com use QUIC-Braslet (95-98% direct)!
+                        if (tcpBridgeDisabled && (forceRelay || isGoogleAnycastWithoutMsk || !DomainRouter.isBrasletDomain(sni))) {
                             RuntimeStats.localQuicDrops.incrementAndGet()
                             continue
                         }
@@ -843,6 +884,7 @@ class LocalSocks5Router(
                         }
                         val fid = "a${nextFid.getAndIncrement()}"
                         val isVideo = DomainRouter.isPostHeaderVideo(sni)
+                        val usePingPong = isVideo && !tcpBridgeDisabled
                         val newFlow = QuicBrasletFlow(
                             fid = fid,
                             sni = sni,
@@ -850,8 +892,8 @@ class LocalSocks5Router(
                             targetIp = targetIp,
                             relay = relay,
                             clientScid = scid,
-                            postHeaderMode = isVideo,
-                            pingPongEnabled = isVideo,
+                            postHeaderMode = usePingPong,
+                            pingPongEnabled = usePingPong,
                             stage = if (forceRelay) "RELAY_ONLY" else "IGNITION",
                         )
                         quicFlows[fKey] = newFlow
@@ -906,7 +948,7 @@ class LocalSocks5Router(
                             if (fl.directTxSinceRxAt == 0L) fl.directTxSinceRxAt = now
                         } catch (_: Exception) {
                         }
-                    } else {
+                    } else if (!fl.relayClosed) {
                         fl.relay.send(fl.fid, payload)
                         fl.relayBytesTotal += payload.size
                         RuntimeStats.relayBytes.addAndGet(payload.size.toLong())

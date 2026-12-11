@@ -384,10 +384,6 @@ class TokenSniBridge:
 
     @staticmethod
     def _send_local_tls_split(up: socket.socket, initial: bytes, sni: str) -> None:
-        meta_no_oob = any(
-            sni == suf or sni.endswith("." + suf)
-            for suf in ("instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "threads.net")
-        )
         idx = initial.find(sni.encode("ascii", "ignore"))
         if len(initial) >= 12 and initial[0] == 0x16 and idx >= 5:
             decl = struct.unpack("!H", initial[3:5])[0]
@@ -396,11 +392,10 @@ class TokenSniBridge:
                 r1 = initial[:3] + struct.pack("!H", sp) + initial[5 : 5 + sp]
                 r2 = initial[:3] + struct.pack("!H", decl - sp) + initial[5 + sp : 5 + decl] + initial[5 + decl :]
                 up.sendall(r1)
-                if not meta_no_oob:
-                    try:
-                        up.send(b"a", socket.MSG_OOB)
-                    except OSError:
-                        pass
+                try:
+                    up.send(b"a", socket.MSG_OOB)
+                except OSError:
+                    pass
                 time.sleep(0.005)
                 up.sendall(r2)
                 return
