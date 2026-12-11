@@ -21,3 +21,11 @@ bin/*.sys
 settings.json
 .env
 *.log
+
+# Android Gradle & downloaded AAR
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/local.properties
+*.apk

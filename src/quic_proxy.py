@@ -227,6 +227,7 @@ class QuicFlow:
     client_short_seen: int = 0
     switched_at: float = 0.0
     direct_rx_at_switch: int = 0
+    direct_tx_since_rx_at: float = 0.0
     direct_validated: bool = False
     ping_pong_count: int = 0
     stateless_resets_dropped: int = 0
@@ -435,6 +436,8 @@ class QuicBoosterProxy:
                 flow.direct_sock.sendto(data, (flow.target_ip, flow.target_port))
                 flow.stats.direct_tx += len(data)
                 self.totals.direct_tx += len(data)
+                if flow.direct_tx_since_rx_at == 0.0:
+                    flow.direct_tx_since_rx_at = now
             except OSError:
                 pass
         else:
@@ -493,15 +496,17 @@ class QuicBoosterProxy:
                 ds.close()
             except Exception:
                 pass
+        if flow.relay_closed:
+            flow.relay.open_flow(flow.fid, flow.target_ip, flow.target_port, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
+            flow.relay_closed = False
         safe_log(f"[АВТООТКАТ->РЕЛЕЙ] {flow.fid} {flow.sni}: {reason}", self._log_cb)
 
     def _direct_rx_loop(self, flow: QuicFlow, ds: socket.socket) -> None:
+        # Never self-exit on idle timeout while flow stays in self._flows (prevents zombie RX sockets on i.ytimg.com!)
         while self._running and flow.direct_sock is ds and flow.stage != "RELAY_ONLY":
             try:
                 data, _ = ds.recvfrom(65535)
             except socket.timeout:
-                if time.perf_counter() - flow.last_activity > 45.0:
-                    break
                 continue
             except OSError:
                 break
@@ -511,6 +516,7 @@ class QuicBoosterProxy:
                 self._fallback_to_relay_only(flow, f"перехвачен Stateless Reset ({len(data)}Б)")
                 break
             flow.last_activity = time.perf_counter()
+            flow.direct_tx_since_rx_at = 0.0
             flow.direct_validated = True
             flow.stats.direct_rx += len(data)
             self.totals.direct_rx += len(data)
@@ -532,24 +538,23 @@ class QuicBoosterProxy:
                     and fl.stats.direct_rx == fl.direct_rx_at_switch
                 ):
                     self._fallback_to_relay_only(fl, "таймаут прямого пути 1.0с")
-                if (
+                elif (
                     fl.stage == "DIRECT"
-                    and fl.direct_validated
-                    and not fl.ping_pong_enabled
-                    and not fl.relay_closed
-                    and (now - fl.switched_at) >= 5.0
+                    and fl.direct_tx_since_rx_at > 0.0
+                    and (now - fl.direct_tx_since_rx_at) >= 2.5
                 ):
-                    fl.relay.close_flow(fl.fid)
-                    fl.relay_closed = True
-                if now - fl.last_activity > 60.0:
+                    self._fallback_to_relay_only(fl, "зависание прямого пути 2.5с (NAT)")
+                # Expire truly idle flows after 180s (remove from _flows first, then close sockets cleanly)
+                if now - fl.last_activity > 180.0:
+                    with self._lock:
+                        self._flows.pop(key, None)
                     if not fl.relay_closed:
                         fl.relay.close_flow(fl.fid)
                         fl.relay_closed = True
-                    if fl.direct_sock:
+                    ds = fl.direct_sock
+                    fl.direct_sock = None
+                    if ds:
                         try:
-                            fl.direct_sock.close()
+                            ds.close()
                         except Exception:
                             pass
-                        fl.direct_sock = None
-                    with self._lock:
-                        self._flows.pop(key, None)

@@ -1,0 +1,133 @@
+package com.quicbraslet.android.core
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+class BrasletCoreTest {
+
+    @Test
+    fun testDomainRoutingAndServiceToggles() {
+        val defaultCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
+        val active = defaultCfg.activeTcpBridgeDomains()
+        assertTrue(DomainRouter.isBrasletDomain("www.youtube.com"))
+        assertTrue(DomainRouter.isBrasletDomain("rr2---sn-abc.googlevideo.com"))
+        assertTrue(DomainRouter.isBrasletDomain("cdn.discordapp.com"))
+        assertFalse(DomainRouter.isTcpBridgeDomain("cdn.discordapp.com", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("updates.discord.com", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("chatgpt.com", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("claude.ai", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("www.instagram.com", active))
+        assertFalse(DomainRouter.isManagedDomain("ya.ru", active))
+        assertFalse(DomainRouter.isManagedDomain("www.google.com", active))
+
+        val noGpt = defaultCfg.copy(enableChatGpt = false, extraDomains = listOf("gemini.google.com"))
+        val act2 = noGpt.activeTcpBridgeDomains()
+        assertFalse(DomainRouter.isTcpBridgeDomain("chatgpt.com", act2))
+        assertTrue(DomainRouter.isTcpBridgeDomain("claude.ai", act2))
+        assertTrue(DomainRouter.isTcpBridgeDomain("gemini.google.com", act2))
+        assertEquals("helper.example.com" to 8443, DomainRouter.parseEndpoint("helper.example.com:8443"))
+        assertEquals("helper.example.com" to 8443, DomainRouter.parseEndpoint("helper.example.com"))
+        assertNull(DomainRouter.parseEndpoint("bad:99999"))
+    }
+
+    @Test
+    fun testTlsClientHelloSniAndMidSplit() {
+        val host = "rutracker.org"
+        val rec = buildMinimalTlsClientHelloRecord(host)
+        val res = TlsSniParser.parseTlsRecord(rec)
+        assertNotNull(res)
+        assertEquals(host, res!!.sni)
+        assertTrue(res.sniMidOffset > 0 && res.sniMidOffset < rec.size)
+        val part1 = rec.copyOfRange(0, res.sniMidOffset)
+        val part2 = rec.copyOfRange(res.sniMidOffset, rec.size)
+        assertArrayEquals(rec, part1 + part2)
+    }
+
+    @Test
+    fun testDnsParserAndEmptyNoError() {
+        val q = byteArrayOf(
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x06, 'c'.code.toByte(), 'l'.code.toByte(), 'a'.code.toByte(), 'u'.code.toByte(), 'd'.code.toByte(), 'e'.code.toByte(),
+            0x02, 'a'.code.toByte(), 'i'.code.toByte(), 0x00,
+            0x00, 0x1C, 0x00, 0x01 // AAAA, IN
+        )
+        val parsed = DnsParser.parseQuestion(q)
+        assertNotNull(parsed)
+        assertEquals("claude.ai", parsed!!.qname)
+        assertEquals(28, parsed.qtype)
+        val empty = DnsParser.buildEmptyNoError(q, parsed.qEnd, hasEdns = false)
+        assertEquals(0x12.toByte(), empty[0])
+        assertEquals(0x34.toByte(), empty[1])
+        assertEquals(0, empty[7].toInt()) // ANCOUNT = 0
+    }
+
+    @Test
+    fun testStatelessResetAndDiscordVoice() {
+        val scid = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val validShort = byteArrayOf(0x41) + scid + ByteArray(20)
+        val foreignShort = byteArrayOf(0x41) + byteArrayOf(9, 9, 9, 9, 9, 9, 9, 9) + ByteArray(20)
+        assertFalse(QuicInitialParser.isStatelessReset(validShort, scid))
+        assertTrue(QuicInitialParser.isStatelessReset(foreignShort, scid))
+
+        assertTrue(DiscordVoiceHelper.isVoicePort(50012))
+        assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x00, 0x01, 0x00, 0x46) + ByteArray(70)))
+        assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)))
+        assertFalse(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x80.toByte(), 0x78) + ByteArray(80)))
+        val decoy = DiscordVoiceHelper.buildDecoyPacket()
+        assertEquals(1200, decoy.size)
+        assertEquals(0xC5.toByte(), decoy[0])
+    }
+
+    @Test
+    fun testQuicStreamReassemblerSpanMerge() {
+        val ch = buildMinimalTlsClientHelloBody("www.youtube.com")
+        val r = QuicInitialParser.StreamReassembler()
+        // Add out-of-order overlapping chunks simulating post-quantum Chrome CRYPTO frames
+        r.add(30, ch.copyOfRange(30, ch.size))
+        r.add(0, ch.copyOfRange(0, 40))
+        assertEquals("www.youtube.com", r.extractSni())
+    }
+
+    private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
+        val hb = host.toByteArray(Charsets.US_ASCII)
+        val sniExt = ByteArrayOutputStream().apply {
+            write(0x00); write(0x00) // ext type SNI
+            val listLen = hb.size + 3
+            val extLen = listLen + 2
+            write((extLen ushr 8) and 0xFF); write(extLen and 0xFF)
+            write((listLen ushr 8) and 0xFF); write(listLen and 0xFF)
+            write(0x00) // host_name
+            write((hb.size ushr 8) and 0xFF); write(hb.size and 0xFF)
+            write(hb)
+        }.toByteArray()
+
+        val body = ByteArrayOutputStream().apply {
+            write(0x03); write(0x03) // legacy version
+            write(ByteArray(32)) // random
+            write(0x00) // session id len
+            write(0x00); write(0x02); write(0x13); write(0x01) // cipher suite
+            write(0x01); write(0x00) // compression
+            write((sniExt.size ushr 8) and 0xFF); write(sniExt.size and 0xFF)
+            write(sniExt)
+        }.toByteArray()
+
+        return ByteArrayOutputStream().apply {
+            write(0x01) // ClientHello
+            write((body.size ushr 16) and 0xFF)
+            write((body.size ushr 8) and 0xFF)
+            write(body.size and 0xFF)
+            write(body)
+        }.toByteArray()
+    }
+
+    private fun buildMinimalTlsClientHelloRecord(host: String): ByteArray {
+        val ch = buildMinimalTlsClientHelloBody(host)
+        return byteArrayOf(0x16, 0x03, 0x01, ((ch.size ushr 8) and 0xFF).toByte(), (ch.size and 0xFF).toByte()) + ch
+    }
+}

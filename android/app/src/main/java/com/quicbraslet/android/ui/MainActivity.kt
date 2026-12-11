@@ -1,0 +1,647 @@
+package com.quicbraslet.android.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.quicbraslet.android.core.BrasletConfig
+import com.quicbraslet.android.core.DomainRouter
+import com.quicbraslet.android.core.HelperRelayClient
+import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.vpn.BrasletVpnService
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var cfg: BrasletConfig
+    private val handler = Handler(Looper.getMainLooper())
+
+    private lateinit var btnLocal: Button
+    private lateinit var btnOnline: Button
+    private lateinit var lblServerBadge: TextView
+    private lateinit var lblModeDesc: TextView
+    private lateinit var btnPower: Button
+    private lateinit var lblStatus: TextView
+    private lateinit var lblStatusSub: TextView
+
+    private lateinit var mTitle1: TextView
+    private lateinit var mVal1: TextView
+    private lateinit var mHint1: TextView
+    private lateinit var mTitle2: TextView
+    private lateinit var mVal2: TextView
+    private lateinit var mHint2: TextView
+    private lateinit var mTitle3: TextView
+    private lateinit var mVal3: TextView
+    private lateinit var mHint3: TextView
+
+    private lateinit var btnLogToggle: Button
+    private lateinit var logScroll: ScrollView
+    private lateinit var lblLogs: TextView
+
+    private var logVisible = false
+
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            launchVpnService()
+        } else {
+            Toast.makeText(this, "Нужно разрешение Android VPN для перехвата трафика.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private val statsListener: () -> Unit = {
+        handler.post { refreshUi() }
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            refreshUi()
+            handler.postDelayed(this, 800L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        cfg = BrasletConfig.load(this)
+        setContentView(buildRootView())
+        RuntimeStats.addListener(statsListener)
+        refreshUi()
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(tickRunnable)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(tickRunnable)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        RuntimeStats.removeListener(statsListener)
+        handler.removeCallbacks(tickRunnable)
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Int, strokeDp: Int = 1): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(strokeDp), Color.parseColor(strokeHex))
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    private fun buildRootView(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(24))
+        }
+        scroll.addView(root)
+
+        // Header
+        val hdrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "QUIC-Браслет"
+            setTextColor(Color.parseColor("#F0F6FC"))
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+        }
+        val badge = TextView(this).apply {
+            text = "v1.1.0"
+            setTextColor(Color.parseColor("#79C0FF"))
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            background = roundedBg("#1F2937", "#30363D", 8)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) }
+        }
+        hdrRow.addView(title)
+        hdrRow.addView(badge)
+        root.addView(hdrRow)
+
+        val subtitle = TextView(this).apply {
+            text = "Android (без root): Локальный SNI + QUIC Connection Migration"
+            setTextColor(Color.parseColor("#8B949E"))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(14))
+        }
+        root.addView(subtitle)
+
+        // Mode Card
+        val modeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#161B22", "#30363D", 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        val modeHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val lblModeTitle = TextView(this).apply {
+            text = "Режим подключения"
+            setTextColor(Color.parseColor("#8B949E"))
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        lblServerBadge = TextView(this).apply {
+            setTextColor(Color.parseColor("#6E7681"))
+            textSize = 10.5f
+        }
+        modeHdr.addView(lblModeTitle)
+        modeHdr.addView(lblServerBadge)
+        modeCard.addView(modeHdr)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8); bottomMargin = dp(8) }
+        }
+        btnLocal = Button(this).apply {
+            text = "Локальный"
+            isAllCaps = false
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener { selectMode(BrasletConfig.MODE_LOCAL) }
+        }
+        btnOnline = Button(this).apply {
+            text = "Онлайн"
+            isAllCaps = false
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(6) }
+            setOnClickListener { selectMode(BrasletConfig.MODE_ONLINE) }
+        }
+        btnRow.addView(btnLocal)
+        btnRow.addView(btnOnline)
+        modeCard.addView(btnRow)
+
+        lblModeDesc = TextView(this).apply {
+            setTextColor(Color.parseColor("#9DA7B3"))
+            textSize = 12f
+        }
+        modeCard.addView(lblModeDesc)
+        root.addView(modeCard)
+
+        // Power Card
+        val pwrCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = roundedBg("#161B22", "#30363D", 14)
+            setPadding(dp(16), dp(22), dp(16), dp(20))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        btnPower = Button(this).apply {
+            text = "Включить"
+            isAllCaps = false
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dp(136), dp(136))
+            setOnClickListener { toggleConnection() }
+        }
+        lblStatus = TextView(this).apply {
+            text = "Отключено"
+            setTextColor(Color.parseColor("#F0F6FC"))
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        lblStatusSub = TextView(this).apply {
+            setTextColor(Color.parseColor("#8B949E"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+        }
+        pwrCard.addView(btnPower)
+        pwrCard.addView(lblStatus)
+        pwrCard.addView(lblStatusSub)
+        root.addView(pwrCard)
+
+        // Metrics Strip (3 cards)
+        val metRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        fun makeMetricCard(marginStartDp: Int, marginEndDp: Int): Triple<TextView, TextView, TextView> {
+            val c = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg("#161B22", "#262C36", 12)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(marginStartDp)
+                    marginEnd = dp(marginEndDp)
+                }
+            }
+            val t = TextView(this).apply { setTextColor(Color.parseColor("#8B949E")); textSize = 11f }
+            val v = TextView(this).apply {
+                setTextColor(Color.parseColor("#F0F6FC")); textSize = 14.5f; setTypeface(null, Typeface.BOLD)
+            }
+            val h = TextView(this).apply { setTextColor(Color.parseColor("#6E7681")); textSize = 10f }
+            c.addView(t); c.addView(v); c.addView(h)
+            metRow.addView(c)
+            return Triple(t, v, h)
+        }
+        val m1 = makeMetricCard(0, 4); mTitle1 = m1.first; mVal1 = m1.second; mHint1 = m1.third
+        val m2 = makeMetricCard(4, 4); mTitle2 = m2.first; mVal2 = m2.second; mHint2 = m2.third
+        val m3 = makeMetricCard(4, 0); mTitle3 = m3.first; mVal3 = m3.second; mHint3 = m3.third
+        root.addView(metRow)
+
+        // Action bar (Log + Sites & Server settings)
+        val foot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        btnLogToggle = Button(this).apply {
+            text = "Журнал"
+            isAllCaps = false
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            background = roundedBg("#161B22", "#30363D", 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                logVisible = !logVisible
+                logScroll.visibility = if (logVisible) View.VISIBLE else View.GONE
+                text = if (logVisible) "Скрыть журнал" else "Журнал"
+            }
+        }
+        val btnSettings = Button(this).apply {
+            text = "Сайты и сервер"
+            isAllCaps = false
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            background = roundedBg("#161B22", "#30363D", 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(6) }
+            setOnClickListener { openSettingsDialog() }
+        }
+        foot.addView(btnLogToggle)
+        foot.addView(btnSettings)
+        root.addView(foot)
+
+        // Collapsible log box
+        lblLogs = TextView(this).apply {
+            setTextColor(Color.parseColor("#C9D1D9"))
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        logScroll = ScrollView(this).apply {
+            background = roundedBg("#0A0D12", "#262C36", 10)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(190))
+            addView(lblLogs)
+        }
+        root.addView(logScroll)
+
+        return scroll
+    }
+
+    private fun selectMode(mode: String) {
+        if (cfg.mode == mode) return
+        cfg = cfg.copy(mode = mode)
+        BrasletConfig.save(this, cfg)
+        refreshUi()
+        if (RuntimeStats.state == RuntimeStats.STATE_LOCAL || RuntimeStats.state == RuntimeStats.STATE_ONLINE) {
+            stopVpnService()
+            if (mode == BrasletConfig.MODE_ONLINE && !cfg.hasOnlineServer()) {
+                openSettingsDialog()
+                return
+            }
+            handler.postDelayed({ startWithConsentCheck() }, 350L)
+        }
+    }
+
+    private fun toggleConnection() {
+        when (RuntimeStats.state) {
+            RuntimeStats.STATE_OFF -> {
+                if (cfg.mode == BrasletConfig.MODE_ONLINE && !cfg.hasOnlineServer()) {
+                    openSettingsDialog()
+                    return
+                }
+                startWithConsentCheck()
+            }
+            RuntimeStats.STATE_LOCAL, RuntimeStats.STATE_ONLINE -> stopVpnService()
+        }
+    }
+
+    private fun startWithConsentCheck() {
+        val intent = VpnService.prepare(this)
+        if (intent != null) {
+            vpnConsentLauncher.launch(intent)
+        } else {
+            launchVpnService()
+        }
+    }
+
+    private fun launchVpnService() {
+        val intent = Intent(this, BrasletVpnService::class.java).setAction(BrasletVpnService.ACTION_START)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopVpnService() {
+        val intent = Intent(this, BrasletVpnService::class.java).setAction(BrasletVpnService.ACTION_STOP)
+        startService(intent)
+    }
+
+    private fun refreshUi() {
+        val isOnlineMode = cfg.mode == BrasletConfig.MODE_ONLINE
+        if (isOnlineMode) {
+            btnOnline.background = roundedBg("#0F2937", "#22D3EE", 10)
+            btnOnline.setTextColor(Color.parseColor("#79C0FF"))
+            btnLocal.background = roundedBg("#0D1117", "#30363D", 10)
+            btnLocal.setTextColor(Color.parseColor("#8B949E"))
+            lblServerBadge.text = if (cfg.hasOnlineServer()) "Помощник: ${cfg.euEndpoint}" else "Нажми «Сайты и сервер»"
+            lblModeDesc.text =
+                "YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP. " +
+                "ChatGPT, Claude, Instagram, Flibusta и Discord работают через твой сервер-помощник."
+        } else {
+            btnLocal.background = roundedBg("#122B1E", "#3FB950", 10)
+            btnLocal.setTextColor(Color.parseColor("#7EE787"))
+            btnOnline.background = roundedBg("#0D1117", "#30363D", 10)
+            btnOnline.setTextColor(Color.parseColor("#8B949E"))
+            lblServerBadge.text = "Сервер не требуется"
+            lblModeDesc.text =
+                "Автономный обход без root и без серверов (разрез SNI + Discord голос). " +
+                "Банки РФ и Госуслуги автоматически исключены из туннеля."
+        }
+
+        val st = RuntimeStats.state
+        val up = RuntimeStats.formatUptime(RuntimeStats.uptimeSeconds())
+        when (st) {
+            RuntimeStats.STATE_CONNECTING -> {
+                btnPower.text = "Запуск..."
+                btnPower.isEnabled = false
+                btnPower.background = roundedBg("#271E0B", "#D29922", 68, 4)
+                btnPower.setTextColor(Color.parseColor("#F2CC60"))
+                lblStatus.text = "Подключение..."
+                lblStatusSub.text = if (isOnlineMode) "Подключаюсь к помощнику..." else "Запускаю локальный VpnService..."
+            }
+            RuntimeStats.STATE_ONLINE -> {
+                btnPower.text = "Выключить"
+                btnPower.isEnabled = true
+                btnPower.background = roundedBg("#0C2530", "#22D3EE", 68, 4)
+                btnPower.setTextColor(Color.parseColor("#A5F3FC"))
+                lblStatus.text = "Активно: Онлайн"
+                lblStatusSub.text = "QUIC-Браслет + TCP-мост | $up"
+            }
+            RuntimeStats.STATE_LOCAL -> {
+                btnPower.text = "Выключить"
+                btnPower.isEnabled = true
+                btnPower.background = roundedBg("#102A1A", "#3FB950", 68, 4)
+                btnPower.setTextColor(Color.parseColor("#A7F3D0"))
+                lblStatus.text = "Активно: Локальный"
+                lblStatusSub.text = "Без серверов (SNI + голос) | $up"
+            }
+            else -> {
+                btnPower.text = "Включить"
+                btnPower.isEnabled = true
+                btnPower.background = roundedBg("#161B22", "#30363D", 68, 4)
+                btnPower.setTextColor(Color.parseColor("#F0F6FC"))
+                lblStatus.text = "Отключено"
+                lblStatusSub.text = RuntimeStats.lastError ?: if (isOnlineMode) "95-98% прямой IP + Zero-MITM" else "Без серверов - 0 КБ"
+            }
+        }
+
+        if (isOnlineMode) {
+            val dB = RuntimeStats.directBytes.get()
+            val rB = RuntimeStats.relayBytes.get()
+            val pct = if (dB + rB > 0) (100.0 * dB / (dB + rB)) else 0.0
+            mTitle1.text = "Напрямую"
+            mVal1.text = RuntimeStats.formatKb(dB)
+            mHint1.text = String.format(Locale.US, "%.0f%% твой IP", pct)
+            mTitle2.text = "Браслет"
+            mVal2.text = RuntimeStats.formatKb(rB)
+            mHint2.text = "потоки ${RuntimeStats.quicDirectFlows.get()}/${RuntimeStats.quicFlows.get()}"
+            mTitle3.text = "TCP-мост"
+            mVal3.text = RuntimeStats.formatKb(RuntimeStats.tcpBridgeBytes.get())
+            mHint3.text = "${RuntimeStats.tcpBridgeConns.get()} соед. | гол ${RuntimeStats.voiceBypassed.get()}"
+        } else {
+            mTitle1.text = "TCP-обход"
+            mVal1.text = RuntimeStats.localTcpSplits.get().toString()
+            mHint1.text = "QUIC->TCP: ${RuntimeStats.localQuicDrops.get()}"
+            mTitle2.text = "Discord голос"
+            mVal2.text = RuntimeStats.voiceBypassed.get().toString()
+            mHint2.text = "свой decoy"
+            mTitle3.text = "Сервер"
+            mVal3.text = "0 КБ"
+            mHint3.text = "автономно"
+        }
+
+        if (logVisible) {
+            lblLogs.text = RuntimeStats.getLogsText()
+            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun openSettingsDialog() {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        scroll.addView(box)
+
+        fun label(txt: String) = TextView(this).apply {
+            text = txt
+            setTextColor(Color.parseColor("#8B949E"))
+            textSize = 11.5f
+            setPadding(0, dp(8), 0, dp(3))
+        }
+
+        fun input(value: String, hintTxt: String, password: Boolean = false) = EditText(this).apply {
+            setText(value)
+            hint = hintTxt
+            setTextColor(Color.parseColor("#F0F6FC"))
+            setHintTextColor(Color.parseColor("#6E7681"))
+            textSize = 13f
+            background = roundedBg("#161B22", "#30363D", 8)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            inputType = if (password) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        }
+
+        fun check(txt: String, checked: Boolean) = CheckBox(this).apply {
+            text = txt
+            isChecked = checked
+            setTextColor(Color.parseColor("#E6EDF3"))
+            textSize = 13f
+        }
+
+        box.addView(label("Основной сервер-помощник (host:port):"))
+        val inEu = input(cfg.euEndpoint, "helper.example.com:8443")
+        box.addView(inEu)
+
+        box.addView(label("Доп. сервер Anycast (необязательно):"))
+        val inMsk = input(cfg.mskEndpoint, "ru-helper.example.com:8443")
+        box.addView(inMsk)
+
+        box.addView(label("Токен доступа (от 8 символов):"))
+        val inToken = input(cfg.token, "секретный токен", password = true)
+        box.addView(inToken)
+
+        val chkTls = check("Использовать TLS (рекомендуется)", cfg.useTls)
+        box.addView(chkTls)
+
+        // Live ping test row
+        val pingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val btnPing = Button(this).apply {
+            text = "Проверить связь"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor("#E6EDF3"))
+            background = roundedBg("#161B22", "#30363D", 8)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val lblPing = TextView(this).apply {
+            textSize = 11.5f
+            setPadding(dp(10), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnPing.setOnClickListener {
+            val ep = DomainRouter.parseEndpoint(inEu.text.toString())
+            val tok = inToken.text.toString().trim()
+            if (ep == null) {
+                lblPing.setTextColor(Color.parseColor("#F85149"))
+                lblPing.text = "Укажи host:port"
+                return@setOnClickListener
+            }
+            if (tok.length < 8) {
+                lblPing.setTextColor(Color.parseColor("#F85149"))
+                lblPing.text = "Токен короче 8 символов"
+                return@setOnClickListener
+            }
+            btnPing.isEnabled = false
+            lblPing.setTextColor(Color.parseColor("#D29922"))
+            lblPing.text = "Проверяю..."
+            val tls = chkTls.isChecked
+            Thread {
+                val (ok, msg) = HelperRelayClient.testConnection(ep.first, ep.second, tok, tls)
+                handler.post {
+                    btnPing.isEnabled = true
+                    lblPing.setTextColor(Color.parseColor(if (ok) "#3FB950" else "#F85149"))
+                    lblPing.text = msg
+                }
+            }.start()
+        }
+        pingRow.addView(btnPing)
+        pingRow.addView(lblPing)
+        box.addView(pingRow)
+
+        box.addView(label("Сайты через Zero-MITM помощник (Онлайн):"))
+        val chkGpt = check("ChatGPT / OpenAI", cfg.enableChatGpt)
+        val chkClaude = check("Claude / Anthropic", cfg.enableClaude)
+        val chkIg = check("Instagram", cfg.enableInstagram)
+        val chkDisc = check("Discord (чат и обновления)", cfg.enableDiscordTcp)
+        val chkBooks = check("Flibusta / ntc.party", cfg.enableBooksForums)
+        box.addView(chkGpt); box.addView(chkClaude); box.addView(chkIg); box.addView(chkDisc); box.addView(chkBooks)
+
+        box.addView(label("Свои домены (через запятую):"))
+        val inExtra = input(cfg.extraDomains.joinToString(", "), "gemini.google.com, spotify.com")
+        box.addView(inExtra)
+
+        AlertDialog.Builder(this)
+            .setTitle("Сайты и сервер-помощник")
+            .setView(scroll)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val euRaw = inEu.text.toString().trim()
+                val mskRaw = inMsk.text.toString().trim()
+                val tok = inToken.text.toString().trim()
+                val extra = inExtra.text.toString().split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                cfg = cfg.copy(
+                    euEndpoint = euRaw,
+                    mskEndpoint = mskRaw,
+                    token = tok,
+                    useTls = chkTls.isChecked,
+                    enableChatGpt = chkGpt.isChecked,
+                    enableClaude = chkClaude.isChecked,
+                    enableInstagram = chkIg.isChecked,
+                    enableDiscordTcp = chkDisc.isChecked,
+                    enableBooksForums = chkBooks.isChecked,
+                    extraDomains = extra,
+                )
+                BrasletConfig.save(this, cfg)
+                refreshUi()
+                if (RuntimeStats.state == RuntimeStats.STATE_ONLINE) {
+                    stopVpnService()
+                    handler.postDelayed({ startWithConsentCheck() }, 350L)
+                }
+            }
+            .show()
+    }
+}

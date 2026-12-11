@@ -1,0 +1,210 @@
+package com.quicbraslet.android.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import com.quicbraslet.android.R
+import com.quicbraslet.android.core.BrasletConfig
+import com.quicbraslet.android.core.DomainRouter
+import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.ui.MainActivity
+import hev.htproxy.TProxyService
+import java.io.File
+
+class BrasletVpnService : VpnService() {
+
+    private var tunInterface: ParcelFileDescriptor? = null
+    private var router: LocalSocks5Router? = null
+
+    @Volatile
+    private var starting = false
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopTunnel()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START, null -> {
+                if (!starting) {
+                    starting = true
+                    Thread(::startTunnel, "vpn-start").start()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun startTunnel() {
+        try {
+            stopTunnelInternal(silent = true)
+            val cfg = BrasletConfig.load(this)
+            RuntimeStats.reset()
+            RuntimeStats.state = RuntimeStats.STATE_CONNECTING
+            RuntimeStats.notifyListeners()
+
+            startForeground(NOTIF_ID, buildNotification("Подключение...", cfg.mode))
+
+            val socksPort = 10808
+            val localRouter = LocalSocks5Router(
+                config = cfg,
+                listenPort = socksPort,
+                protectSocket = { sock -> protect(sock) },
+                protectDatagram = { ds -> protect(ds) },
+            )
+            localRouter.start()
+            router = localRouter
+
+            val builder = Builder()
+                .setSession("QuicBraslet")
+                .setMtu(8500)
+                .addAddress("198.18.0.1", 32)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer("1.1.1.1")
+                .addDnsServer("8.8.8.8")
+
+            // Never loop our own sockets or interfere with Russian banking / government apps
+            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            for (pkg in DomainRouter.BYPASS_ANDROID_PACKAGES) {
+                try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
+            }
+
+            val pfd = builder.establish()
+                ?: throw IllegalStateException("Не удалось создать Android VpnService интерфейс.")
+            tunInterface = pfd
+
+            val confFile = File(cacheDir, "tproxy.yml")
+            confFile.writeText(
+                """
+                tunnel:
+                  mtu: 8500
+                  ipv4: 198.18.0.1
+                socks5:
+                  port: $socksPort
+                  address: 127.0.0.1
+                  udp: 'udp'
+                misc:
+                  task-stack-size: 81920
+                  connect-timeout: 8000
+                  read-write-timeout: 60000
+                  log-level: warn
+                """.trimIndent() + "\n"
+            )
+
+            val ok = TProxyService.TProxyStartService(confFile.absolutePath, pfd.fd)
+            if (!ok) {
+                throw IllegalStateException("Не удалось запустить нативный туннель hev-socks5-tunnel.")
+            }
+
+            RuntimeStats.startedAtMs = System.currentTimeMillis()
+            RuntimeStats.state = if (cfg.mode == BrasletConfig.MODE_ONLINE) {
+                RuntimeStats.STATE_ONLINE
+            } else {
+                RuntimeStats.STATE_LOCAL
+            }
+            val title = if (cfg.mode == BrasletConfig.MODE_ONLINE) {
+                "Активно: Онлайн (QUIC-Браслет)"
+            } else {
+                "Активно: Локальный (без серверов)"
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(title, cfg.mode))
+            RuntimeStats.log("[ГОТОВО] $title")
+            RuntimeStats.notifyListeners()
+        } catch (e: Exception) {
+            val msg = e.message ?: e.javaClass.simpleName
+            RuntimeStats.lastError = msg
+            RuntimeStats.log("[ОШИБКА] $msg")
+            stopTunnelInternal(silent = true)
+            RuntimeStats.state = RuntimeStats.STATE_OFF
+            RuntimeStats.notifyListeners()
+            stopSelf()
+        } finally {
+            starting = false
+        }
+    }
+
+    private fun stopTunnel() {
+        stopTunnelInternal(silent = false)
+        RuntimeStats.state = RuntimeStats.STATE_OFF
+        RuntimeStats.notifyListeners()
+    }
+
+    private fun stopTunnelInternal(silent: Boolean) {
+        try {
+            if (TProxyService.TProxyIsRunning()) {
+                TProxyService.TProxyStopService()
+            }
+        } catch (_: Exception) {}
+        try { router?.stop() } catch (_: Exception) {}
+        router = null
+        try { tunInterface?.close() } catch (_: Exception) {}
+        tunInterface = null
+        if (!silent) {
+            RuntimeStats.log("[СТОП] Отключено.")
+        }
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
+    }
+
+    override fun onRevoke() {
+        stopTunnel()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopTunnel()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(statusText: String, mode: String): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "QuicBraslet VPN",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(ch)
+        }
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, BrasletVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val sub = if (mode == BrasletConfig.MODE_ONLINE) {
+            "95-98% трафика напрямую + Zero-MITM помощник"
+        } else {
+            "Локальный разрез SNI + Discord голос"
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif)
+            .setContentTitle(statusText)
+            .setContentText(sub)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Выключить", stopIntent)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_START = "com.quicbraslet.android.START"
+        const val ACTION_STOP = "com.quicbraslet.android.STOP"
+        private const val CHANNEL_ID = "quic_braslet_vpn"
+        private const val NOTIF_ID = 1001
+    }
+}

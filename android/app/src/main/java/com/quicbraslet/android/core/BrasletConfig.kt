@@ -1,0 +1,201 @@
+package com.quicbraslet.android.core
+
+import android.content.Context
+
+data class BrasletConfig(
+    val mode: String = MODE_LOCAL,
+    val euEndpoint: String = "",
+    val mskEndpoint: String = "",
+    val token: String = "",
+    val useTls: Boolean = true,
+    val enableChatGpt: Boolean = true,
+    val enableClaude: Boolean = true,
+    val enableInstagram: Boolean = true,
+    val enableDiscordTcp: Boolean = true,
+    val enableBooksForums: Boolean = true,
+    val extraDomains: List<String> = emptyList(),
+) {
+    fun hasOnlineServer(): Boolean {
+        return DomainRouter.parseEndpoint(euEndpoint) != null && token.trim().length >= 8
+    }
+
+    fun activeTcpBridgeDomains(): Set<String> {
+        val out = LinkedHashSet<String>()
+        if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
+        if (enableClaude) out.addAll(SERVICE_CLAUDE)
+        if (enableInstagram) out.addAll(SERVICE_INSTAGRAM)
+        if (enableDiscordTcp) out.addAll(SERVICE_DISCORD_TCP)
+        if (enableBooksForums) out.addAll(SERVICE_BOOKS_FORUMS)
+        for (raw in extraDomains) {
+            val clean = raw.trim().lowercase().trimStart('.')
+            if (clean.isNotEmpty()) out.add(clean)
+        }
+        return out
+    }
+
+    companion object {
+        const val MODE_LOCAL = "local"
+        const val MODE_ONLINE = "online"
+        private const val PREFS_NAME = "quic_braslet_prefs"
+
+        val SERVICE_CHATGPT = listOf(
+            "chatgpt.com", "openai.com", "oaistatic.com",
+            "oaiusercontent.com", "auth0.openai.com", "challenges.cloudflare.com"
+        )
+        val SERVICE_CLAUDE = listOf(
+            "claude.ai", "claude.com", "anthropic.com", "challenges.cloudflare.com"
+        )
+        val SERVICE_INSTAGRAM = listOf(
+            "instagram.com", "cdninstagram.com", "fbcdn.net"
+        )
+        val SERVICE_DISCORD_TCP = listOf(
+            "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"
+        )
+        val SERVICE_BOOKS_FORUMS = listOf(
+            "flibusta.is", "ntc.party", "rutor.info"
+        )
+
+        fun load(context: Context): BrasletConfig {
+            val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val mode = p.getString("mode", MODE_LOCAL) ?: MODE_LOCAL
+            val extraRaw = p.getString("extra_domains", "") ?: ""
+            val extra = extraRaw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            return BrasletConfig(
+                mode = if (mode == MODE_ONLINE) MODE_ONLINE else MODE_LOCAL,
+                euEndpoint = (p.getString("eu_endpoint", "") ?: "").trim(),
+                mskEndpoint = (p.getString("msk_endpoint", "") ?: "").trim(),
+                token = (p.getString("token", "") ?: "").trim(),
+                useTls = p.getBoolean("use_tls", true),
+                enableChatGpt = p.getBoolean("enable_chatgpt", true),
+                enableClaude = p.getBoolean("enable_claude", true),
+                enableInstagram = p.getBoolean("enable_instagram", true),
+                enableDiscordTcp = p.getBoolean("enable_discord_tcp", true),
+                enableBooksForums = p.getBoolean("enable_books_forums", true),
+                extraDomains = extra,
+            )
+        }
+
+        fun save(context: Context, cfg: BrasletConfig) {
+            val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            p.edit()
+                .putString("mode", cfg.mode)
+                .putString("eu_endpoint", cfg.euEndpoint.trim())
+                .putString("msk_endpoint", cfg.mskEndpoint.trim())
+                .putString("token", cfg.token.trim())
+                .putBoolean("use_tls", cfg.useTls)
+                .putBoolean("enable_chatgpt", cfg.enableChatGpt)
+                .putBoolean("enable_claude", cfg.enableClaude)
+                .putBoolean("enable_instagram", cfg.enableInstagram)
+                .putBoolean("enable_discord_tcp", cfg.enableDiscordTcp)
+                .putBoolean("enable_books_forums", cfg.enableBooksForums)
+                .putString("extra_domains", cfg.extraDomains.joinToString(", "))
+                .apply()
+        }
+    }
+}
+
+object DomainRouter {
+    val BRASLET_QUIC_SUFFIXES = listOf(
+        "rutracker.org", "rutracker.cc", "rutracker.wiki",
+        "youtube.com", "youtu.be", "ytimg.com", "ggpht.com",
+        "yt3.googleusercontent.com", "youtubei.googleapis.com", "jnn-pa.googleapis.com",
+        "googlevideo.com",
+        "cdn.discordapp.com", "media.discordapp.net",
+        "images-ext-1.discordapp.net", "images-ext-2.discordapp.net",
+        "x.com", "twitter.com", "twimg.com"
+    )
+
+    val GOOGLE_ANYCAST_SUFFIXES = listOf(
+        "youtube.com", "youtu.be", "ytimg.com", "ggpht.com",
+        "googleusercontent.com", "gstatic.com", "googleapis.com", "google.com"
+    )
+
+    val GEO_FORCE_RELAY_ONLY_SUFFIXES = listOf(
+        "claude.ai", "claude.com", "anthropic.com", "challenges.cloudflare.com",
+        "chatgpt.com", "openai.com", "instagram.com"
+    )
+
+    val RU_EXCLUDE_SUFFIXES = listOf(
+        ".ru", ".su", ".xn--p1ai", ".by",
+        "yandex.com", "yandex.net", "vk.com", "vk.me", "vkuservideo.net",
+        "userapi.com", "ok.ru", "mail.ru", "sberbank.ru", "gosuslugi.ru",
+        "ozon.ru", "wildberries.ru", "tbank.ru", "avito.ru", "kinopoisk.ru", "2gis.ru"
+    )
+
+    val GOOGLE_SEARCH_SKIP = setOf(
+        "www.google.com", "google.com", "clients1.google.com", "clients2.google.com"
+    )
+
+    // Russian bank, government & marketplace apps excluded from VpnService automatically
+    val BYPASS_ANDROID_PACKAGES = listOf(
+        "ru.sberbankmobile",
+        "com.idamob.tinkoff.android",
+        "ru.vtb24.mobilebanking.android",
+        "ru.alfabank.mobile.android",
+        "ru.rostel",
+        "ru.ozon.app.android",
+        "com.wildberries.ru",
+        "ru.yandex.taxi",
+        "ru.yandex.yandexmaps",
+        "com.vkontakte.android",
+        "com.avito.android"
+    )
+
+    fun domainMatches(host: String, suffixes: Collection<String>): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty()) return false
+        for (s in suffixes) {
+            if (s.startsWith(".")) {
+                if (h.endsWith(s)) return true
+            } else if (h == s || h.endsWith(".$s")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isRuExcluded(host: String): Boolean = domainMatches(host, RU_EXCLUDE_SUFFIXES)
+
+    fun isBrasletDomain(host: String): Boolean = !isRuExcluded(host) && domainMatches(host, BRASLET_QUIC_SUFFIXES)
+
+    fun isTcpBridgeDomain(host: String, activeTcpDomains: Set<String>): Boolean {
+        if (isRuExcluded(host) || isBrasletDomain(host)) return false
+        return domainMatches(host, activeTcpDomains)
+    }
+
+    fun isManagedDomain(host: String, activeTcpDomains: Set<String>): Boolean {
+        return isBrasletDomain(host) || isTcpBridgeDomain(host, activeTcpDomains)
+    }
+
+    fun isLocalTcpBypass(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty() || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP) return false
+        return true
+    }
+
+    fun isGoogleAnycast(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        return domainMatches(h, GOOGLE_ANYCAST_SUFFIXES) && !h.contains("googlevideo.com")
+    }
+
+    fun isPostHeaderVideo(host: String): Boolean = domainMatches(host, listOf("googlevideo.com"))
+
+    fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+
+    fun parseEndpoint(raw: String, defaultPort: Int = 8443): Pair<String, Int>? {
+        var s = raw.trim()
+        if (s.isEmpty()) return null
+        val schemeIdx = s.indexOf("://")
+        if (schemeIdx >= 0) s = s.substring(schemeIdx + 3)
+        s = s.substringBefore("/").trim()
+        if (s.isEmpty()) return null
+        val colonIdx = s.lastIndexOf(':')
+        if (colonIdx > 0) {
+            val host = s.substring(0, colonIdx).trim()
+            val port = s.substring(colonIdx + 1).toIntOrNull() ?: return null
+            if (host.isEmpty() || port !in 1..65535) return null
+            return host to port
+        }
+        return s to defaultPort
+    }
+}

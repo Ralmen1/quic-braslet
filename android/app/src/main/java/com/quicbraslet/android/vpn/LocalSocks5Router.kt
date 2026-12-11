@@ -1,0 +1,766 @@
+package com.quicbraslet.android.vpn
+
+import com.quicbraslet.android.core.BrasletConfig
+import com.quicbraslet.android.core.DiscordVoiceHelper
+import com.quicbraslet.android.core.DnsParser
+import com.quicbraslet.android.core.DomainRouter
+import com.quicbraslet.android.core.HelperRelayClient
+import com.quicbraslet.android.core.QuicInitialParser
+import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.core.TlsSniParser
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * In-process RFC 1928 SOCKS5 server (TCP CONNECT + UDP ASSOCIATE) fed by hev-socks5-tunnel.
+ *
+ * - Local mode: pure non-root TLS mid-SNI split + native Discord Voice + QUIC-to-TCP fallback (0 server bytes)
+ * - Online mode: full RFC 9000 QUIC-Braslet (95-98% direct via protect(DatagramSocket)) + Stork protections
+ *   + Zero-MITM TCP_BRIDGE over TLS to helper_server.py + native Discord Voice
+ */
+class LocalSocks5Router(
+    private val config: BrasletConfig,
+    private val listenPort: Int = 10808,
+    private val protectSocket: (Socket) -> Boolean,
+    private val protectDatagram: (DatagramSocket) -> Boolean,
+) {
+    private val activeTcpDomains: Set<String> = config.activeTcpBridgeDomains()
+    private val pool = Executors.newCachedThreadPool()
+    private val seenLogs = ConcurrentHashMap.newKeySet<String>()
+    private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val nextFid = AtomicInteger(1)
+
+    @Volatile private var running = false
+    private var serverSocket: ServerSocket? = null
+    private var relayEu: HelperRelayClient? = null
+    private var relayMsk: HelperRelayClient? = null
+    private var euHost: String = ""
+    private var euPort: Int = 8443
+
+    fun start() {
+        if (config.mode == BrasletConfig.MODE_ONLINE) {
+            val eu = DomainRouter.parseEndpoint(config.euEndpoint)
+                ?: throw IllegalStateException("Укажи адрес сервера-помощника в «Сайты и сервер».")
+            if (config.token.trim().length < 8) {
+                throw IllegalStateException("Токен доступа должен быть не короче 8 символов.")
+            }
+            euHost = eu.first
+            euPort = eu.second
+            RuntimeStats.log("[1/3] Подключаю основной помощник ($euHost:$euPort)...")
+            relayEu = HelperRelayClient("EU", euHost, euPort, config.token.trim(), config.useTls, protectSocket)
+            RuntimeStats.log("      Основной помощник готов.")
+
+            val msk = DomainRouter.parseEndpoint(config.mskEndpoint)
+            if (msk != null) {
+                RuntimeStats.log("[2/3] Подключаю доп. помощник Anycast (${msk.first}:${msk.second})...")
+                try {
+                    relayMsk = HelperRelayClient("MSK", msk.first, msk.second, config.token.trim(), config.useTls, protectSocket)
+                    RuntimeStats.log("      Доп. помощник готов.")
+                } catch (e: Exception) {
+                    RuntimeStats.log("      Доп. помощник недоступен (${e.message}), работаю через основной.")
+                    relayMsk = null
+                }
+            }
+        } else {
+            RuntimeStats.log("[1/2] Локальный движок (разрез SNI + Discord голос, 0 серверов)...")
+        }
+
+        val ss = ServerSocket()
+        ss.reuseAddress = true
+        ss.bind(InetSocketAddress("127.0.0.1", listenPort), 128)
+        serverSocket = ss
+        running = true
+
+        pool.execute { acceptLoop(ss) }
+    }
+
+    fun stop() {
+        running = false
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+        try { relayEu?.close() } catch (_: Exception) {}
+        relayEu = null
+        try { relayMsk?.close() } catch (_: Exception) {}
+        relayMsk = null
+        pool.shutdownNow()
+    }
+
+    private fun acceptLoop(ss: ServerSocket) {
+        while (running && !ss.isClosed) {
+            try {
+                val cli = ss.accept()
+                pool.execute { handleSocksClient(cli) }
+            } catch (_: Exception) {
+                if (!running) break
+            }
+        }
+    }
+
+    private fun handleSocksClient(cli: Socket) {
+        try {
+            cli.tcpNoDelay = true
+            cli.soTimeout = 10000
+            val inp = cli.getInputStream()
+            val out = cli.getOutputStream()
+
+            // 1) Greeting: VER(1) NMETHODS(1) METHODS(N)
+            val ver = inp.read()
+            val nMethods = inp.read()
+            if (ver != 0x05 || nMethods <= 0) {
+                cli.close()
+                return
+            }
+            skipExact(inp, nMethods)
+            out.write(byteArrayOf(0x05, 0x00))
+            out.flush()
+
+            // 2) Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
+            val hdr = readExact(inp, 4) ?: run { cli.close(); return }
+            if (hdr[0].toInt() != 0x05) {
+                cli.close()
+                return
+            }
+            val cmd = hdr[1].toInt() and 0xFF
+            val atyp = hdr[3].toInt() and 0xFF
+            val dstHost = when (atyp) {
+                0x01 -> {
+                    val b = readExact(inp, 4) ?: run { cli.close(); return }
+                    InetAddress.getByAddress(b).hostAddress ?: ""
+                }
+                0x03 -> {
+                    val l = inp.read()
+                    if (l <= 0) { cli.close(); return }
+                    val b = readExact(inp, l) ?: run { cli.close(); return }
+                    String(b, Charsets.US_ASCII)
+                }
+                0x04 -> {
+                    val b = readExact(inp, 16) ?: run { cli.close(); return }
+                    InetAddress.getByAddress(b).hostAddress ?: ""
+                }
+                else -> { cli.close(); return }
+            }
+            val portBytes = readExact(inp, 2) ?: run { cli.close(); return }
+            val dstPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
+
+            when (cmd) {
+                0x01 -> handleTcpConnect(cli, inp, out, dstHost, dstPort)
+                0x03 -> handleUdpAssociate(cli, inp, out)
+                else -> {
+                    out.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                    cli.close()
+                }
+            }
+        } catch (_: Exception) {
+            try { cli.close() } catch (_: Exception) {}
+        }
+    }
+
+    // --- SOCKS5 TCP CONNECT ---
+
+    private fun handleTcpConnect(cli: Socket, inp: InputStream, out: OutputStream, dstHost: String, dstPort: Int) {
+        var up: Socket? = null
+        try {
+            // For HTTP/HTTPS ports, accept immediately so we can inspect TLS ClientHello SNI before choosing direct vs bridge
+            if (dstPort == 443 || dstPort == 80) {
+                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                cli.soTimeout = 4000
+                val firstBuf = readInitialClientChunk(inp)
+                if (firstBuf.isEmpty()) return
+                cli.soTimeout = 0
+
+                val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
+                val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
+                val sni = tls?.sni ?: httpHost ?: ""
+
+                if (config.mode == BrasletConfig.MODE_ONLINE && sni.isNotEmpty() &&
+                    DomainRouter.isManagedDomain(sni, activeTcpDomains)
+                ) {
+                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                        euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
+                    )
+                    up = bridgeSock
+                    RuntimeStats.tcpBridgeConns.incrementAndGet()
+                    if (seenLogs.add("tcp:$sni")) {
+                        RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
+                    }
+                    val upOut = up.getOutputStream()
+                    upOut.write(firstBuf)
+                    upOut.flush()
+                    RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
+                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                    return
+                }
+
+                // Direct protected socket (either untouched or Local mid-SNI split!)
+                up = Socket()
+                protectSocket(up)
+                up.tcpNoDelay = true
+                up.connect(InetSocketAddress(dstHost, dstPort), 8000)
+                val upOut = up.getOutputStream()
+
+                if (config.mode == BrasletConfig.MODE_LOCAL && tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
+                    val mid = tls.sniMidOffset.coerceIn(1, firstBuf.size - 1)
+                    upOut.write(firstBuf, 0, mid)
+                    upOut.flush()
+                    Thread.sleep(2)
+                    upOut.write(firstBuf, mid, firstBuf.size - mid)
+                    upOut.flush()
+                    RuntimeStats.localTcpSplits.incrementAndGet()
+                    if (seenLogs.add("loc:${tls.sni}")) {
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> разрез SNI (0 серверов)")
+                    }
+                } else {
+                    upOut.write(firstBuf)
+                    upOut.flush()
+                }
+                pipeBidirectional(cli, up, null)
+                return
+            }
+
+            // Non-HTTP/HTTPS TCP port -> straight direct protected socket
+            up = Socket()
+            protectSocket(up)
+            up.tcpNoDelay = true
+            up.connect(InetSocketAddress(dstHost, dstPort), 8000)
+            out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            out.flush()
+            cli.soTimeout = 0
+            pipeBidirectional(cli, up, null)
+        } catch (_: Exception) {
+        } finally {
+            try { cli.close() } catch (_: Exception) {}
+            try { up?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun readInitialClientChunk(inp: InputStream): ByteArray {
+        val buf = ByteArray(16384)
+        val n = try { inp.read(buf) } catch (_: Exception) { -1 }
+        if (n <= 0) return ByteArray(0)
+        // If TLS ClientHello spans multiple TCP reads (post-quantum MLKEM768), read full TLS record
+        if (n >= 5 && (buf[0].toInt() and 0xFF) == 0x16) {
+            val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+            val need = 5 + recLen
+            if (need in 6..16384 && n < need) {
+                val out = ByteArrayOutputStream(need)
+                out.write(buf, 0, n)
+                var got = n
+                while (got < need) {
+                    val r = try { inp.read(buf, 0, minOf(buf.size, need - got)) } catch (_: Exception) { -1 }
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    got += r
+                }
+                return out.toByteArray()
+            }
+        }
+        return buf.copyOf(n)
+    }
+
+    private fun parseHttpHost(data: ByteArray): String? {
+        val txt = String(data, 0, minOf(data.size, 1024), Charsets.US_ASCII)
+        for (line in txt.lineSequence()) {
+            if (line.startsWith("Host:", ignoreCase = true)) {
+                return line.substring(5).trim().substringBefore(":").lowercase()
+            }
+        }
+        return null
+    }
+
+    private fun pipeBidirectional(a: Socket, b: Socket, counter: ((Int) -> Unit)?) {
+        val t = Thread {
+            pipeOneWay(b, a, counter)
+        }
+        t.isDaemon = true
+        t.start()
+        pipeOneWay(a, b, counter)
+        try { t.join(500) } catch (_: Exception) {}
+    }
+
+    private fun pipeOneWay(src: Socket, dst: Socket, counter: ((Int) -> Unit)?) {
+        val buf = ByteArray(32768)
+        try {
+            val inp = src.getInputStream()
+            val out = dst.getOutputStream()
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                out.flush()
+                counter?.invoke(n)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { dst.shutdownOutput() } catch (_: Exception) {}
+        }
+    }
+
+    // --- SOCKS5 UDP ASSOCIATE (DNS + Discord Voice + Full QUIC-Braslet + Stork!) ---
+
+    private class DirectUdpSession(
+        val dstIp: String,
+        val dstPort: Int,
+        val sock: DatagramSocket,
+        @Volatile var lastActivity: Long = System.currentTimeMillis()
+    )
+
+    private class QuicBrasletFlow(
+        val fid: String,
+        val sni: String,
+        val origDstIp: String,
+        val targetIp: String,
+        val relay: HelperRelayClient,
+        val clientScid: ByteArray,
+        val postHeaderMode: Boolean,
+        @Volatile var pingPongEnabled: Boolean,
+        @Volatile var stage: String, // IGNITION | DIRECT | RELAY_ONLY
+        @Volatile var directSock: DatagramSocket? = null,
+        @Volatile var lastActivity: Long = System.currentTimeMillis(),
+        @Volatile var lastClientLongAt: Long = System.currentTimeMillis(),
+        @Volatile var serverShortSeen: Int = 0,
+        @Volatile var serverShortBytesPhase: Int = 0,
+        @Volatile var clientShortSeen: Int = 0,
+        @Volatile var switchedAt: Long = 0L,
+        @Volatile var directRxAtSwitch: Long = 0L,
+        @Volatile var directTxSinceRxAt: Long = 0L,
+        @Volatile var directRxTotal: Long = 0L,
+        @Volatile var relayBytesTotal: Long = 0L,
+        @Volatile var directValidated: Boolean = false,
+        @Volatile var pingPongCount: Int = 0,
+        @Volatile var relayClosed: Boolean = false,
+    )
+
+    private fun handleUdpAssociate(ctrlSock: Socket, ctrlIn: InputStream, ctrlOut: OutputStream) {
+        val udpRelay = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        udpRelay.soTimeout = 500
+        val uPort = udpRelay.localPort
+        // Reply BND.ADDR = 127.0.0.1, BND.PORT = uPort
+        ctrlOut.write(
+            byteArrayOf(
+                0x05, 0x00, 0x00, 0x01,
+                127, 0, 0, 1,
+                ((uPort ushr 8) and 0xFF).toByte(), (uPort and 0xFF).toByte()
+            )
+        )
+        ctrlOut.flush()
+        ctrlSock.soTimeout = 0
+
+        val assocAlive = AtomicBoolean(true)
+        val directMap = ConcurrentHashMap<String, DirectUdpSession>()
+        val quicFlows = ConcurrentHashMap<String, QuicBrasletFlow>()
+        val quicPending = ConcurrentHashMap<String, Pair<MutableList<ByteArray>, QuicInitialParser.StreamReassembler>>()
+        val localDropKeys = ConcurrentHashMap<String, Long>()
+        var tunPeer: InetSocketAddress? = null
+
+        fun sendBackToTun(srcIp: String, srcPort: Int, payload: ByteArray, len: Int = payload.size) {
+            val peer = tunPeer ?: return
+            val ipBytes = try { InetAddress.getByName(srcIp).address } catch (_: Exception) { return }
+            if (ipBytes.size != 4) return
+            val pkt = ByteArray(10 + len)
+            pkt[0] = 0; pkt[1] = 0; pkt[2] = 0; pkt[3] = 0x01
+            System.arraycopy(ipBytes, 0, pkt, 4, 4)
+            pkt[8] = ((srcPort ushr 8) and 0xFF).toByte()
+            pkt[9] = (srcPort and 0xFF).toByte()
+            System.arraycopy(payload, 0, pkt, 10, len)
+            try {
+                udpRelay.send(DatagramPacket(pkt, pkt.size, peer))
+            } catch (_: Exception) {
+            }
+        }
+
+        fun getOrOpenDirect(dstIp: String, dstPort: Int): DirectUdpSession {
+            val key = "$dstIp:$dstPort"
+            directMap[key]?.let {
+                it.lastActivity = System.currentTimeMillis()
+                return it
+            }
+            val ds = DatagramSocket()
+            protectDatagram(ds)
+            ds.soTimeout = 1000
+            val sess = DirectUdpSession(dstIp, dstPort, ds)
+            val prev = directMap.putIfAbsent(key, sess)
+            if (prev != null) {
+                ds.close()
+                return prev
+            }
+            pool.execute {
+                val rb = ByteArray(65535)
+                val rp = DatagramPacket(rb, rb.size)
+                try {
+                    while (running && assocAlive.get() && !ds.isClosed) {
+                        try {
+                            ds.receive(rp)
+                            sess.lastActivity = System.currentTimeMillis()
+                            sendBackToTun(dstIp, dstPort, rb, rp.length)
+                        } catch (_: SocketTimeoutException) {
+                            if (System.currentTimeMillis() - sess.lastActivity > 45_000L) break
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    directMap.remove(key)
+                    try { ds.close() } catch (_: Exception) {}
+                }
+            }
+            return sess
+        }
+
+        fun fallbackFlow(fl: QuicBrasletFlow, reason: String) {
+            if (fl.stage == "RELAY_ONLY") return
+            fl.stage = "RELAY_ONLY"
+            fl.pingPongEnabled = false
+            RuntimeStats.quicFallbacks.incrementAndGet()
+            val ds = fl.directSock
+            fl.directSock = null
+            try { ds?.close() } catch (_: Exception) {}
+            RuntimeStats.log("[АВТООТКАТ] ${fl.sni}: $reason")
+        }
+
+        fun switchFlowToDirect(fl: QuicBrasletFlow) {
+            if (fl.stage == "DIRECT" || fl.stage == "RELAY_ONLY") return
+            if (fl.directSock == null) {
+                val ds = DatagramSocket()
+                protectDatagram(ds)
+                ds.soTimeout = 500
+                fl.directSock = ds
+                pool.execute {
+                    val rb = ByteArray(65535)
+                    val rp = DatagramPacket(rb, rb.size)
+                    try {
+                        while (running && assocAlive.get() && fl.directSock === ds && fl.stage != "RELAY_ONLY") {
+                            try {
+                                ds.receive(rp)
+                                // Intercept Stateless Reset BEFORE it kills browser/app QUIC session!
+                                if (QuicInitialParser.isStatelessReset(rb, fl.clientScid, rp.length)) {
+                                    fallbackFlow(fl, "перехвачен Stateless Reset")
+                                    break
+                                }
+                                fl.lastActivity = System.currentTimeMillis()
+                                fl.directTxSinceRxAt = 0L
+                                fl.directValidated = true
+                                fl.directRxTotal += rp.length
+                                RuntimeStats.directBytes.addAndGet(rp.length.toLong())
+                                sendBackToTun(fl.origDstIp, 443, rb, rp.length)
+                            } catch (_: SocketTimeoutException) {
+                                val now = System.currentTimeMillis()
+                                if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
+                                    fallbackFlow(fl, "таймаут прямого пути 1.0с")
+                                    break
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { ds.close() } catch (_: Exception) {}
+                    }
+                }
+            }
+            fl.stage = "DIRECT"
+            fl.switchedAt = System.currentTimeMillis()
+            fl.directRxAtSwitch = fl.directRxTotal
+            if (fl.pingPongCount == 0) {
+                RuntimeStats.quicDirectFlows.incrementAndGet()
+                val kb = fl.relayBytesTotal / 1024.0
+                RuntimeStats.log(String.format("[НАПРЯМУЮ] %s -> браслет %.1f КБ, дальше прямой IP", fl.sni, kb))
+            }
+        }
+
+        // Watchdog thread for TCP control socket close + idle flow cleanup
+        pool.execute {
+            try {
+                while (running && assocAlive.get()) {
+                    if (ctrlIn.read() == -1) break
+                }
+            } catch (_: Exception) {
+            } finally {
+                assocAlive.set(false)
+                try { udpRelay.close() } catch (_: Exception) {}
+            }
+        }
+
+        val recvBuf = ByteArray(65535)
+        val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+        try {
+            while (running && assocAlive.get()) {
+                try {
+                    udpRelay.receive(recvPkt)
+                } catch (_: SocketTimeoutException) {
+                    // Periodic maintenance on QUIC flows (1.0s silence fallback & relay cleanup)
+                    val now = System.currentTimeMillis()
+                    for ((k, fl) in quicFlows) {
+                        if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
+                            fallbackFlow(fl, "таймаут прямого пути 1.0с")
+                        } else if (fl.stage == "DIRECT" && fl.directTxSinceRxAt > 0L && now - fl.directTxSinceRxAt >= 2500L) {
+                            fallbackFlow(fl, "зависание прямого пути 2.5с (NAT)")
+                        }
+                        if (now - fl.lastActivity > 180_000L) {
+                            quicFlows.remove(k)
+                            if (!fl.relayClosed) {
+                                fl.relay.closeFlow(fl.fid)
+                                fl.relayClosed = true
+                            }
+                            val ds = fl.directSock
+                            fl.directSock = null
+                            try { ds?.close() } catch (_: Exception) {}
+                        }
+                    }
+                    continue
+                }
+                tunPeer = InetSocketAddress(recvPkt.address, recvPkt.port)
+                val len = recvPkt.length
+                if (len < 10 || recvBuf[2].toInt() != 0) continue // Ignore fragmented SOCKS5 UDP
+                val atyp = recvBuf[3].toInt() and 0xFF
+                val headerEnd: Int
+                val dstIp: String
+                if (atyp == 0x01 && len >= 10) {
+                    dstIp = InetAddress.getByAddress(recvBuf.copyOfRange(4, 8)).hostAddress ?: continue
+                    headerEnd = 10
+                } else {
+                    continue // IPv4 only for QUIC/DNS
+                }
+                val dstPort = ((recvBuf[headerEnd - 2].toInt() and 0xFF) shl 8) or (recvBuf[headerEnd - 1].toInt() and 0xFF)
+                val payloadLen = len - headerEnd
+                if (payloadLen <= 0) continue
+                val payload = recvBuf.copyOfRange(headerEnd, len)
+
+                // 1) DNS (UDP 53): suppress AAAA (and HTTPS in local mode) for managed domains
+                if (dstPort == 53) {
+                    val q = DnsParser.parseQuestion(payload)
+                    if (q != null && q.qclass == 1 && DomainRouter.isManagedDomain(q.qname, activeTcpDomains)) {
+                        if (q.qtype == 28 || (config.mode == BrasletConfig.MODE_LOCAL && q.qtype == 65)) {
+                            val empty = DnsParser.buildEmptyNoError(payload, q.qEnd, q.hasEdns)
+                            sendBackToTun(dstIp, 53, empty)
+                            continue
+                        }
+                    }
+                    val sess = getOrOpenDirect(dstIp, 53)
+                    sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 53))
+                    continue
+                }
+
+                // 2) Native Discord Voice bypass (0 bytes on server!)
+                if (DiscordVoiceHelper.isVoicePort(dstPort)) {
+                    val sess = getOrOpenDirect(dstIp, dstPort)
+                    val addr = InetAddress.getByName(dstIp)
+                    if (DiscordVoiceHelper.isDiscoveryOrStun(payload)) {
+                        val decoy = DiscordVoiceHelper.buildDecoyPacket()
+                        repeat(DiscordVoiceHelper.DECOY_REPEATS) {
+                            sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
+                        }
+                        RuntimeStats.voiceBypassed.incrementAndGet()
+                        if (seenLogs.add("voice:$dstIp")) {
+                            RuntimeStats.log("[DISCORD-ГОЛОС] Обход голоса ($dstIp:$dstPort) -> локально")
+                        }
+                    }
+                    sess.sock.send(DatagramPacket(payload, payload.size, addr, dstPort))
+                    continue
+                }
+
+                // 3) UDP 443 (QUIC / HTTP/3)
+                if (dstPort == 443) {
+                    val fKey = "$dstIp:443"
+                    if (config.mode == BrasletConfig.MODE_LOCAL) {
+                        if (localDropKeys.containsKey(fKey)) {
+                            RuntimeStats.localQuicDrops.incrementAndGet()
+                            continue
+                        }
+                        if ((payload[0].toInt() and 0x80) != 0) {
+                            val chunks = QuicInitialParser.extractCryptoFrames(payload)
+                            if (chunks.isNotEmpty()) {
+                                val reasm = QuicInitialParser.StreamReassembler()
+                                for ((off, c) in chunks) reasm.add(off, c)
+                                val sni = reasm.extractSni()
+                                if (sni != null && DomainRouter.isManagedDomain(sni, activeTcpDomains)) {
+                                    localDropKeys[fKey] = System.currentTimeMillis()
+                                    RuntimeStats.localQuicDrops.incrementAndGet()
+                                    continue
+                                }
+                            }
+                        }
+                        val sess = getOrOpenDirect(dstIp, 443)
+                        sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
+                        continue
+                    }
+
+                    // ONLINE MODE: QUIC-Braslet!
+                    val isLong = (payload[0].toInt() and 0x80) != 0
+                    var fl = quicFlows[fKey]
+                    if (fl == null) {
+                        if (!isLong) {
+                            val sess = getOrOpenDirect(dstIp, 443)
+                            sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
+                            continue
+                        }
+                        val chunks = QuicInitialParser.extractCryptoFrames(payload)
+                        if (chunks.isEmpty()) {
+                            val sess = getOrOpenDirect(dstIp, 443)
+                            sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
+                            continue
+                        }
+                        val pend = quicPending.getOrPut(fKey) {
+                            ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
+                        }
+                        pend.first.add(payload)
+                        for ((off, c) in chunks) pend.second.add(off, c)
+                        val sni = pend.second.extractSni()
+                        if (sni == null) {
+                            if (pend.first.size > 10) quicPending.remove(fKey)
+                            continue
+                        }
+                        quicPending.remove(fKey)
+
+                        if (DomainRouter.isRuExcluded(sni) || sni in DomainRouter.GOOGLE_SEARCH_SKIP ||
+                            !DomainRouter.isManagedDomain(sni, activeTcpDomains)
+                        ) {
+                            val sess = getOrOpenDirect(dstIp, 443)
+                            val addr = InetAddress.getByName(dstIp)
+                            for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
+                            continue
+                        }
+
+                        val relay = pickRelay(sni) ?: continue
+                        val targetIp = resolveRemoteIpv4(sni, relay) ?: dstIp
+                        var scid = ByteArray(0)
+                        for (bp in pend.first) {
+                            scid = QuicInitialParser.extractClientScid(bp)
+                            if (scid.isNotEmpty()) break
+                        }
+                        val fid = "a${nextFid.getAndIncrement()}"
+                        val isVideo = DomainRouter.isPostHeaderVideo(sni)
+                        val forceRelay = DomainRouter.isForceRelayOnly(sni)
+                        val newFlow = QuicBrasletFlow(
+                            fid = fid,
+                            sni = sni,
+                            origDstIp = dstIp,
+                            targetIp = targetIp,
+                            relay = relay,
+                            clientScid = scid,
+                            postHeaderMode = isVideo,
+                            pingPongEnabled = isVideo,
+                            stage = if (forceRelay) "RELAY_ONLY" else "IGNITION",
+                        )
+                        quicFlows[fKey] = newFlow
+                        RuntimeStats.quicFlows.incrementAndGet()
+                        relay.openFlow(fid, targetIp, 443) { rx ->
+                            newFlow.lastActivity = System.currentTimeMillis()
+                            if (rx.isNotEmpty() && (rx[0].toInt() and 0x80) == 0) {
+                                newFlow.serverShortSeen++
+                                newFlow.serverShortBytesPhase += rx.size
+                            }
+                            newFlow.relayBytesTotal += rx.size
+                            RuntimeStats.relayBytes.addAndGet(rx.size.toLong())
+                            sendBackToTun(dstIp, 443, rx)
+                        }
+                        if (seenLogs.add("quic:$sni")) {
+                            RuntimeStats.log("[БРАСЛЕТ] $sni ($targetIp) через ${relay.name}")
+                        }
+                        for (i in 0 until pend.first.size - 1) {
+                            val bp = pend.first[i]
+                            relay.send(fid, bp)
+                            newFlow.relayBytesTotal += bp.size
+                            RuntimeStats.relayBytes.addAndGet(bp.size.toLong())
+                        }
+                        fl = newFlow
+                    }
+
+                    val now = System.currentTimeMillis()
+                    fl.lastActivity = now
+                    if (isLong) fl.lastClientLongAt = now else fl.clientShortSeen++
+
+                    if (fl.stage == "IGNITION" && !isLong) {
+                        val ready = if (fl.postHeaderMode) {
+                            fl.serverShortBytesPhase >= 3200
+                        } else {
+                            (fl.serverShortSeen >= 1 && fl.clientShortSeen >= 2) ||
+                                (fl.relayBytesTotal >= 2000 && now - fl.lastClientLongAt >= 220L)
+                        }
+                        if (ready) switchFlowToDirect(fl)
+                    } else if (fl.stage == "DIRECT" && fl.pingPongEnabled && fl.directValidated && !isLong &&
+                        payload.size in 260..1050 && now - fl.switchedAt >= 150L
+                    ) {
+                        fl.stage = "IGNITION"
+                        fl.serverShortBytesPhase = 0
+                        fl.pingPongCount++
+                    }
+
+                    val ds = fl.directSock
+                    if (fl.stage == "DIRECT" && ds != null) {
+                        try {
+                            ds.send(DatagramPacket(payload, payload.size, InetAddress.getByName(fl.targetIp), 443))
+                            RuntimeStats.directBytes.addAndGet(payload.size.toLong())
+                            if (fl.directTxSinceRxAt == 0L) fl.directTxSinceRxAt = now
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        fl.relay.send(fl.fid, payload)
+                        fl.relayBytesTotal += payload.size
+                        RuntimeStats.relayBytes.addAndGet(payload.size.toLong())
+                    }
+                    continue
+                }
+
+                // 4) Any other UDP port -> direct protected socket
+                val sess = getOrOpenDirect(dstIp, dstPort)
+                sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), dstPort))
+            }
+        } catch (_: Exception) {
+        } finally {
+            assocAlive.set(false)
+            try { udpRelay.close() } catch (_: Exception) {}
+            try { ctrlSock.close() } catch (_: Exception) {}
+            for ((_, s) in directMap) try { s.sock.close() } catch (_: Exception) {}
+            for ((_, fl) in quicFlows) {
+                if (!fl.relayClosed) fl.relay.closeFlow(fl.fid)
+                try { fl.directSock?.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun pickRelay(sni: String): HelperRelayClient? {
+        if (relayMsk != null && DomainRouter.isGoogleAnycast(sni)) return relayMsk
+        return relayEu
+    }
+
+    private fun resolveRemoteIpv4(host: String, relay: HelperRelayClient): String? {
+        val key = "${relay.name}:$host"
+        val now = System.currentTimeMillis()
+        dnsCache[key]?.let { (ip, ts) -> if (now - ts < 300_000L) return ip }
+        val ip = relay.resolveHost(host, 2000L)
+        if (ip != null) dnsCache[key] = ip to now
+        return ip
+    }
+
+    private fun readExact(inp: InputStream, n: Int): ByteArray? {
+        val b = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = inp.read(b, off, n - off)
+            if (r <= 0) return null
+            off += r
+        }
+        return b
+    }
+
+    private fun skipExact(inp: InputStream, n: Int) {
+        var left = n
+        while (left > 0) {
+            val r = inp.read()
+            if (r == -1) return
+            left--
+        }
+    }
+}
