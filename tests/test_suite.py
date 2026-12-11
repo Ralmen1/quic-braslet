@@ -1,0 +1,366 @@
+"""Unit and live loopback integration test suite for QuicBraslet (client + helper_server)."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from server.helper_server import BrasletHelperServer, domain_allowed, is_public_ipv4
+from src import engine as eng
+from src import quic_core as q
+from src.config import AppConfig, parse_endpoint
+from src.quic_proxy import extract_scid_from_quic_initial, is_stateless_reset_packet
+from src.relay_client import TokenRelayClient, TokenSniBridge
+
+
+def test_windivert_filters_and_checksums() -> None:
+    dll = eng.load_windivert()
+    err_str = ctypes.c_char_p()
+    err_pos = ctypes.c_uint(0)
+    out_buf = ctypes.create_string_buffer(2048)
+    for name, flt in (("ONLINE", eng.DIVERT_FILTER_ONLINE), ("LOCAL", eng.DIVERT_FILTER_LOCAL)):
+        ok = dll.WinDivertHelperCompileFilter(
+            flt, eng.WINDIVERT_LAYER_NETWORK, out_buf, len(out_buf),
+            ctypes.byref(err_str), ctypes.byref(err_pos),
+        )
+        assert ok == 1, f"{name} filter compile failed at {err_pos.value}: {err_str.value}"
+
+    pkt = eng.build_ipv4_udp_packet("198.51.100.10", 443, "192.0.2.10", 54321, b"quic_payload")
+    addr = eng.WinDivertAddress()
+    addr.IfIdx = 1
+    buf = (ctypes.c_ubyte * len(pkt)).from_buffer(pkt)
+    assert dll.WinDivertHelperCalcChecksums(buf, len(pkt), ctypes.byref(addr), 0) == 1
+    assert eng.parse_ipv4_udp(bytes(pkt)) == ("198.51.100.10", 443, "192.0.2.10", 54321, b"quic_payload")
+
+    src6 = socket.inet_pton(socket.AF_INET6, "fe80::1")
+    dst6 = socket.inet_pton(socket.AF_INET6, "fe80::2")
+    pkt6 = eng.build_ipv6_udp_packet(src6, 53, dst6, 55555, b"dns_v6_test")
+    addr6 = eng.make_inbound_addr(addr, is_ipv6=True)
+    buf6 = (ctypes.c_ubyte * len(pkt6)).from_buffer(pkt6)
+    assert dll.WinDivertHelperCalcChecksums(buf6, len(pkt6), ctypes.byref(addr6), 0) == 1
+    assert eng.parse_ipv6_udp(bytes(pkt6)) == (src6, 53, dst6, 55555, b"dns_v6_test")
+    print("[PASS] 1/9 WinDivert 2.2 ONLINE + LOCAL filters & IPv4/IPv6 checksums")
+
+
+def test_local_paws_and_sni_split() -> None:
+    dll = eng.load_windivert()
+    ch, _, _ = q.build_tls13_client_hello("rutracker.org", os.urandom(8), X25519PrivateKey.generate())
+    tls_rec = b"\x16\x03\x01" + struct.pack("!H", len(ch)) + ch
+    ts_val = 1000000
+    tcp_opts = b"\x01\x01\x08\x0a" + struct.pack("!II", ts_val, 500)
+    thl = 20 + len(tcp_opts)
+    ip_hdr = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0x00, 20 + thl + len(tls_rec), 0x2222, 0x4000, 128, 6, 0,
+        socket.inet_aton("192.0.2.10"), socket.inet_aton("198.51.100.20"),
+    )
+    tcp_hdr = struct.pack("!HHIIBBHHH", 52222, 443, 5000, 9000, ((thl // 4) << 4), 0x18, 64240, 0, 0) + tcp_opts
+    orig = ip_hdr + tcp_hdr + tls_rec
+
+    parsed = eng.parse_ipv4_tcp_tls(orig)
+    assert parsed is not None
+    ihl, p_thl, _sip, _sp, _dip, _dp, payload, sni, sni_mid = parsed
+    assert sni == "rutracker.org" and eng.is_local_tcp_bypass(sni)
+    assert not eng.is_local_tcp_bypass("ya.ru")
+    assert not eng.is_local_tcp_bypass("www.google.com")
+
+    ip_id = [100]
+    pkts = eng.build_paws_fake_and_sni_split_packets(orig, ihl, p_thl, payload, sni, sni_mid, lambda: ip_id.__setitem__(0, ip_id[0] + 1) or ip_id[0])
+    assert len(pkts) == 4
+    pkt_fake, pkt_r1, _pkt_ftail, pkt_r2 = pkts
+    assert struct.unpack("!I", bytes(pkt_fake[44:48]))[0] == ts_val - 600000
+    assert bytes(pkt_r1[52:]) + bytes(pkt_r2[52:]) == tls_rec
+    addr = eng.WinDivertAddress()
+    addr.IfIdx = 1
+    for p in pkts:
+        b = (ctypes.c_ubyte * len(p)).from_buffer(p)
+        assert dll.WinDivertHelperCalcChecksums(b, len(p), ctypes.byref(addr), 0) == 1
+    print("[PASS] 2/9 Local pure-Python RFC 7323 PAWS fake + SNI mid-split")
+
+
+def test_tcp_rst_and_dns_synthesis() -> None:
+    ch, _, _ = q.build_tls13_client_hello("claude.ai", os.urandom(8), X25519PrivateKey.generate())
+    tls_rec = b"\x16\x03\x01" + struct.pack("!H", len(ch)) + ch
+    ip_hdr = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0x00, 40 + len(tls_rec), 0x1111, 0x4000, 128, 6, 0,
+        socket.inet_aton("192.0.2.10"), socket.inet_aton("198.51.100.30"),
+    )
+    tcp_hdr = struct.pack("!HHIIBBHHH", 51234, 443, 1000, 2000, (5 << 4), 0x18, 64240, 0, 0)
+    rst = eng.build_tcp_rst_ack_packet(ip_hdr + tcp_hdr + tls_rec)
+    assert rst is not None and len(rst) == 40 and rst[33] == 0x14
+
+    qa = b"\x55\x66\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06claude\x02ai\x00" + struct.pack("!HH", 1, 1)
+    pa = eng.parse_dns_question(qa)
+    assert pa is not None and pa[1] == "claude.ai"
+    assert eng.build_dns_a_response(qa, pa[4], eng.LOCAL_LOOPBACK_IP)[-4:] == socket.inet_aton("127.0.0.3")
+
+    qh3 = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07youtube\x03com\x00" + struct.pack("!HH", 65, 1)
+    ph3 = eng.parse_dns_question(qh3)
+    assert ph3 is not None and b"\x02h3" in eng.build_dns_https_h3_response(qh3, ph3[4])
+    print("[PASS] 3/9 Inbound TCP RST+ACK & DNS A / HTTPS(h3) / AAAA synthesis")
+
+
+def test_routing_and_custom_domains() -> None:
+    assert eng.is_braslet_domain("www.youtube.com")
+    assert eng.is_braslet_domain("cdn.discordapp.com")
+    assert not eng.is_tcp_bridge_domain("cdn.discordapp.com")
+    assert eng.is_tcp_bridge_domain("updates.discord.com")
+    assert eng.is_tcp_bridge_domain("claude.ai")
+    assert eng.is_tcp_bridge_domain("flibusta.is")
+    assert eng.is_tcp_bridge_domain("sub.customsite.org", ("customsite.org",))
+    assert not eng.is_managed_domain("www.google.com")
+    assert not eng.is_managed_domain("ya.ru")
+    assert parse_endpoint("helper.example.com:8443") == ("helper.example.com", 8443)
+    assert parse_endpoint("helper.example.com") == ("helper.example.com", 8443)
+    assert parse_endpoint("bad:99999") is None
+    print("[PASS] 4/9 Surgical domain routing & custom TCP bridge domains")
+
+
+def test_stateless_reset_and_discord_voice() -> None:
+    dcid = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+    scid = b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11"
+    dgrams, _, _, _ = q.build_mutated_initial_packets("baseline", "example.com", dcid, scid, X25519PrivateKey.generate())
+    assert extract_scid_from_quic_initial(dgrams[0]) == scid
+    assert not is_stateless_reset_packet(b"\x41" + scid + os.urandom(24), scid)
+    assert is_stateless_reset_packet(b"\x41" + os.urandom(8) + os.urandom(20), scid)
+
+    assert eng.is_discord_voice_port(50012)
+    assert eng.is_discord_voice_discovery_or_stun(b"\x00\x01\x00\x46" + b"\x00" * 70)
+    assert eng.is_discord_voice_discovery_or_stun(b"\x00\x01\x00\x00\x21\x12\xa4\x42" + os.urandom(12))
+    assert not eng.is_discord_voice_discovery_or_stun(b"\x80\x78" + os.urandom(80))
+    decoy = eng.build_discord_voice_decoy()
+    assert len(decoy) == 1200 and decoy[:5] == b"\xc5\x00\x00\x00\x01"
+    print("[PASS] 5/9 RFC 9000 Stateless Reset detection & native Discord Voice decoy")
+
+
+def test_helper_ssrf_and_allowlist() -> None:
+    assert is_public_ipv4("1.1.1.1")
+    assert is_public_ipv4("8.8.8.8")
+    for private_ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0"):
+        assert not is_public_ipv4(private_ip), f"SSRF check failed for {private_ip}"
+    assert domain_allowed("api.claude.ai", ("claude.ai",))
+    assert not domain_allowed("evil.com", ("claude.ai",))
+    print("[PASS] 6/9 Helper Server SSRF IP filter & domain allowlist")
+
+
+def test_live_helper_quic_mux_and_auth() -> None:
+    """Spin up real BrasletHelperServer + UDP echo target on loopback and test TokenRelayClient end-to-end."""
+    # Local UDP echo server simulating QUIC target
+    echo_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    echo_sock.bind(("127.0.0.1", 0))
+    echo_port = echo_sock.getsockname()[1]
+    echo_stop = threading.Event()
+
+    def _echo_loop() -> None:
+        echo_sock.settimeout(0.2)
+        while not echo_stop.is_set():
+            try:
+                data, addr = echo_sock.recvfrom(4096)
+                echo_sock.sendto(b"ECHO:" + data, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    threading.Thread(target=_echo_loop, daemon=True).start()
+
+    ready_port: list[int] = []
+    loop_box: list[asyncio.AbstractEventLoop] = []
+    stop_ev = threading.Event()
+
+    def _srv_thread() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop_box.append(loop)
+        helper = BrasletHelperServer(
+            token="test_secret_token_12345",
+            max_quic_kb=4,  # Tight 4KB anti-abuse cap
+            max_quic_sec=10.0,
+            quic_ports=(echo_port,),
+            allow_private_targets=True,
+        )
+
+        async def _run() -> None:
+            srv = await asyncio.start_server(helper.handle_client, "127.0.0.1", 0)
+            ready_port.append(srv.sockets[0].getsockname()[1])
+            while not stop_ev.is_set():
+                await asyncio.sleep(0.05)
+            srv.close()
+            await srv.wait_closed()
+
+        loop.run_until_complete(_run())
+        loop.close()
+
+    t = threading.Thread(target=_srv_thread, daemon=True)
+    t.start()
+    for _ in range(50):
+        if ready_port:
+            break
+        time.sleep(0.05)
+    assert ready_port, "Helper server did not start"
+    srv_port = ready_port[0]
+
+    try:
+        # 1) Wrong token MUST be rejected
+        try:
+            TokenRelayClient("BAD", "127.0.0.1", srv_port, "wrong_token_999", use_tls=False)
+            raise AssertionError("Wrong token should have been rejected!")
+        except RuntimeError as e:
+            assert "UNAUTHORIZED" in str(e)
+
+        # 2) Valid token -> UDP relay echo works!
+        rc = TokenRelayClient("EU", "127.0.0.1", srv_port, "test_secret_token_12345", use_tls=False)
+        received: list[bytes] = []
+        rx_ev = threading.Event()
+
+        def _on_rx(d: bytes) -> None:
+            received.append(d)
+            rx_ev.set()
+
+        rc.open_flow("f1", "127.0.0.1", echo_port, _on_rx)
+        rc.send("f1", b"hello_quic_braslet")
+        assert rx_ev.wait(2.0) and received == [b"ECHO:hello_quic_braslet"]
+
+        # 3) Anti-abuse 4KB byte cap enforced!
+        rc.send("f1", b"X" * 5000)
+        time.sleep(0.15)
+        rx_ev.clear()
+        rc.send("f1", b"after_cap")
+        assert not rx_ev.wait(0.25), "Anti-abuse byte cap should have closed the flow!"
+
+        # 4) Remote IPv4 DNS works!
+        dns_ip = rc.resolve_host("localhost", timeout=2.0)
+        assert dns_ip == "127.0.0.1"
+        rc.close()
+    finally:
+        stop_ev.set()
+        echo_stop.set()
+        echo_sock.close()
+        t.join(timeout=2.0)
+    print("[PASS] 7/9 Live Helper Server QUIC_MUX + auth rejection + anti-abuse cap + remote DNS")
+
+
+def test_live_helper_tcp_sni_bridge() -> None:
+    """Spin up real BrasletHelperServer + TCP target + TokenSniBridge and verify Zero-MITM SNI tunneling."""
+    # Local TCP server simulating origin HTTPS port 443
+    origin_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    origin_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    origin_srv.bind(("127.0.0.1", 0))
+    origin_srv.listen(4)
+    origin_port = origin_srv.getsockname()[1]
+    origin_stop = threading.Event()
+    seen_initial: list[bytes] = []
+
+    def _origin_loop() -> None:
+        origin_srv.settimeout(0.2)
+        while not origin_stop.is_set():
+            try:
+                c, _ = origin_srv.accept()
+                data = c.recv(4096)
+                seen_initial.append(data)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                c.close()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    threading.Thread(target=_origin_loop, daemon=True).start()
+
+    ready_port: list[int] = []
+    stop_ev = threading.Event()
+
+    def _srv_thread() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        helper = BrasletHelperServer(
+            token="tcp_bridge_secret_777",
+            tcp_ports=(origin_port, 80, 443),
+            allow_private_targets=True,
+        )
+
+        async def _run() -> None:
+            srv = await asyncio.start_server(helper.handle_client, "127.0.0.1", 0)
+            ready_port.append(srv.sockets[0].getsockname()[1])
+            while not stop_ev.is_set():
+                await asyncio.sleep(0.05)
+            srv.close()
+            await srv.wait_closed()
+
+        loop.run_until_complete(_run())
+        loop.close()
+
+    t = threading.Thread(target=_srv_thread, daemon=True)
+    t.start()
+    for _ in range(50):
+        if ready_port:
+            break
+        time.sleep(0.05)
+    assert ready_port
+    srv_port = ready_port[0]
+
+    # Bind TokenSniBridge on an ephemeral loopback IP/port (testing HTTP Host extraction path -> origin_port)
+    bridge = TokenSniBridge("127.0.0.9", "127.0.0.1", srv_port, "tcp_bridge_secret_777", use_tls=False)
+    bridge.start(ports=(origin_port,))
+    try:
+        cli = socket.create_connection(("127.0.0.9", origin_port), timeout=4.0)
+        cli.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        resp = cli.recv(4096)
+        cli.close()
+        assert b"200 OK" in resp and bridge.total_conns == 1
+        assert seen_initial and b"Host: localhost" in seen_initial[0]
+    finally:
+        bridge.stop()
+        stop_ev.set()
+        origin_stop.set()
+        origin_srv.close()
+        t.join(timeout=2.0)
+    print("[PASS] 8/9 Live Helper Server Zero-MITM TCP_BRIDGE end-to-end")
+
+
+def test_gui_and_dual_mode_engine_helpers() -> None:
+    from src import gui
+
+    assert gui.format_kb(512.0) == "512 КБ"
+    assert gui.format_kb(2048.0) == "2.00 МБ"
+    assert gui.format_uptime(3665) == "01:01:05"
+
+    cfg_local = AppConfig(mode="local")
+    e_loc = eng.BrasletEngine(cfg_local)
+    assert e_loc.get_stats()["mode"] == "local"
+    qa_yt = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07youtube\x03com\x00" + struct.pack("!HH", 1, 1)
+    qaaaa_yt = b"\x12\x35\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07youtube\x03com\x00" + struct.pack("!HH", 28, 1)
+    assert e_loc._build_dns_reply_if_boosted(qa_yt) is None
+    assert e_loc._build_dns_reply_if_boosted(qaaaa_yt) is not None
+
+    cfg_on = AppConfig(mode="online", eu_endpoint="helper.example.com:8443", token="strong_token_123")
+    assert cfg_on.has_online_server()
+    e_on = eng.BrasletEngine(cfg_on)
+    assert e_on._build_dns_reply_if_boosted(qa_yt) is not None
+    print("[PASS] 9/9 Dual-mode BrasletEngine DNS/stats & GUI helpers")
+
+
+if __name__ == "__main__":
+    test_windivert_filters_and_checksums()
+    test_local_paws_and_sni_split()
+    test_tcp_rst_and_dns_synthesis()
+    test_routing_and_custom_domains()
+    test_stateless_reset_and_discord_voice()
+    test_helper_ssrf_and_allowlist()
+    test_live_helper_quic_mux_and_auth()
+    test_live_helper_tcp_sni_bridge()
+    test_gui_and_dual_mode_engine_helpers()
+    print("\nALL 9 QUICBRASLET OPEN-SOURCE TESTS PASSED!")

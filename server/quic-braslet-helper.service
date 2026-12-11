@@ -1,0 +1,16 @@
+[Unit]
+Description=QuicBraslet Helper Server (QUIC Ignition + Zero-MITM IPv4 TCP Bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/quic-braslet
+Environment=BRASLET_TOKEN=CHANGE_ME_TO_A_STRONG_RANDOM_TOKEN
+ExecStart=/usr/bin/python3 /opt/quic-braslet/helper_server.py --listen 0.0.0.0 --port 8443 --cert /opt/quic-braslet/cert.pem --key /opt/quic-braslet/key.pem --max-quic-kb 64 --max-quic-sec 15
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

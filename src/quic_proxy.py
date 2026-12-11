@@ -1,0 +1,555 @@
+"""Zero-MITM UDP QUIC Connection Migration Proxy (QUIC-Braslet + Stork Protections).
+
+How it works (RFC 9000 NAT Rebinding / Connection Migration):
+1. Browser sends QUIC Initial packets to local UDP 127.0.0.3:443.
+2. Public RFC 9001 Initial envelope is decrypted (using public salt + DCID; zero TLS secrets!)
+   to extract the exact SNI hostname even across post-quantum multi-packet MLKEM768 ClientHello.
+3. Stage 1 (Ignition, ~5-13 KB): Initial & Handshake packets go via helper relay.
+4. Stage 2 (Direct): Flow switches to a direct UDP socket on the user's physical network
+   interface; server performs RFC 9000 path validation and streams 95-98% directly to client IP.
+5. Stork protections:
+   - Stateless Reset interception (RFC 9000 sec 10.3) without killing browser QUIC session
+   - 1.0s direct-path silence timeout -> automatic fallback to RELAY_ONLY
+   - Post-Header + Ping-Pong migration for chunked video streams (googlevideo.com)
+   - Remote IPv4 DNS on chosen relay (prevents loopback recursion & ensures PoP consistency)
+"""
+
+from __future__ import annotations
+
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import quic_core as q
+from .relay_client import parse_sni_from_client_hello, safe_log
+
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+GEO_POST_HEADER_SUFFIXES = (
+    "googlevideo.com",
+)
+
+GEO_FORCE_RELAY_ONLY_SUFFIXES = (
+    "claude.ai",
+    "claude.com",
+    "anthropic.com",
+    "challenges.cloudflare.com",
+    "chatgpt.com",
+    "openai.com",
+    "instagram.com",
+)
+
+GOOGLE_ANYCAST_SUFFIXES = (
+    "youtube.com",
+    "ytimg.com",
+    "ggpht.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "googleapis.com",
+    "google.com",
+    "youtu.be",
+)
+
+
+def _match_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
+    h = host.lower().rstrip(".")
+    return any(h == s or h.endswith("." + s) for s in suffixes)
+
+
+def detect_physical_interface() -> tuple[str, int]:
+    """Auto-detect active physical IPv4 interface (skipping TUN/VPN/Loopback adapters) on Windows."""
+    if sys.platform != "win32":
+        return "", 0
+    try:
+        ps = (
+            "Get-NetIPInterface -AddressFamily IPv4 | "
+            "Where-Object {$_.ConnectionState -eq 'Connected' -and "
+            "$_.InterfaceAlias -notmatch 'happ|xray|Tailscale|Radmin|Loopback|vEthernet|WireGuard|Wintun|TUN'} | "
+            "Sort-Object InterfaceMetric | Select-Object -First 1 | ForEach-Object { "
+            "$idx=$_.InterfaceIndex; "
+            "$ip=(Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $idx | Select-Object -First 1).IPAddress; "
+            "Write-Output \"$ip $idx\" }"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            text=True,
+            timeout=6,
+            creationflags=CREATE_NO_WINDOW,
+        ).strip()
+        parts = out.split()
+        if len(parts) == 2:
+            return parts[0], int(parts[1])
+    except Exception:
+        pass
+    return "", 0
+
+
+def extract_scid_from_quic_initial(datagram: bytes) -> bytes:
+    """Read client Source Connection ID (SCID) from a QUIC Long Header packet."""
+    if len(datagram) < 8 or not (datagram[0] & 0x80):
+        return b""
+    dcid_len = datagram[5]
+    scid_len_pos = 6 + dcid_len
+    if scid_len_pos >= len(datagram):
+        return b""
+    scid_len = datagram[scid_len_pos]
+    if scid_len == 0 or scid_len > 20 or scid_len_pos + 1 + scid_len > len(datagram):
+        return b""
+    return datagram[scid_len_pos + 1 : scid_len_pos + 1 + scid_len]
+
+
+def is_stateless_reset_packet(datagram: bytes, expected_scid: bytes) -> bool:
+    """RFC 9000 section 10.3: Short Header >= 21B whose DCID prefix != client's SCID."""
+    if not expected_scid or not datagram:
+        return False
+    if (datagram[0] & 0x80) != 0:
+        return False
+    if len(datagram) < max(21, 1 + len(expected_scid) + 16):
+        return False
+    return datagram[1 : 1 + len(expected_scid)] != expected_scid
+
+
+def extract_crypto_from_quic_initial(datagram: bytes) -> list[tuple[int, bytes]]:
+    """Decrypt public RFC 9001 QUIC Initial packet(s) and return list of (offset, crypto_bytes)."""
+    if len(datagram) < 25 or not (datagram[0] & 0x80):
+        return []
+    version = struct.unpack("!I", datagram[1:5])[0]
+    if version not in (q.QUIC_V1, q.QUIC_V2):
+        return []
+    dcid_len = datagram[5]
+    if 6 + dcid_len >= len(datagram):
+        return []
+    dcid = datagram[6 : 6 + dcid_len]
+    c_init, _ = q.derive_initial_keys(dcid, version)
+    pkts = q.decrypt_datagram(datagram, 8, c_init)
+    chunks: list[tuple[int, bytes]] = []
+    for p in pkts:
+        if p.pkt_type == "initial":
+            for fr in q.parse_frames(p.payload):
+                if fr["type"] == "CRYPTO":
+                    chunks.append((fr["offset"], fr["data"]))
+    return chunks
+
+
+def _scan_sni_in_bytes(buf: bytes) -> str | None:
+    """Fallback scanner for SNI TLS extension (0x0000) inside partial post-quantum CRYPTO chunks."""
+    n = len(buf)
+    i = 0
+    while i + 9 < n:
+        if buf[i] == 0x00 and buf[i + 1] == 0x00 and buf[i + 6] == 0x00:
+            ext_len = (buf[i + 2] << 8) | buf[i + 3]
+            list_len = (buf[i + 4] << 8) | buf[i + 5]
+            name_len = (buf[i + 7] << 8) | buf[i + 8]
+            if (
+                4 <= name_len <= 253
+                and list_len == name_len + 3
+                and ext_len == list_len + 2
+                and i + 9 + name_len <= n
+            ):
+                raw = buf[i + 9 : i + 9 + name_len]
+                try:
+                    host = raw.decode("ascii").lower()
+                except UnicodeDecodeError:
+                    i += 1
+                    continue
+                if "." in host and all(c.isalnum() or c in ".-_" for c in host):
+                    return host
+        i += 1
+    return None
+
+
+def extract_sni_from_reasm(reasm: q.StreamReassembler) -> str | None:
+    buf = reasm.contiguous()
+    if len(buf) >= 42 and buf[0] == 0x01:
+        sni = parse_sni_from_client_hello(buf)
+        if sni:
+            return sni
+    items = sorted(reasm._chunks.items(), key=lambda kv: kv[0])
+    spans: list[bytes] = []
+    cur_start = -1
+    cur_buf = bytearray()
+    for off, chunk in items:
+        if cur_start < 0:
+            cur_start = off
+            cur_buf = bytearray(chunk)
+        elif off <= cur_start + len(cur_buf):
+            overlap = (cur_start + len(cur_buf)) - off
+            if overlap < len(chunk):
+                cur_buf.extend(chunk[overlap:])
+        else:
+            spans.append(bytes(cur_buf))
+            cur_start = off
+            cur_buf = bytearray(chunk)
+    if cur_start >= 0:
+        spans.append(bytes(cur_buf))
+    for sp in spans:
+        if len(sp) >= 42 and sp[0] == 0x01:
+            sni = parse_sni_from_client_hello(sp)
+            if sni:
+                return sni
+        sni = _scan_sni_in_bytes(sp)
+        if sni:
+            return sni
+    return None
+
+
+@dataclass
+class FlowStats:
+    relay_tx: int = 0
+    relay_rx: int = 0
+    direct_tx: int = 0
+    direct_rx: int = 0
+
+
+@dataclass
+class QuicFlow:
+    fid: str
+    client_addr: tuple[str, int]
+    sni: str
+    target_ip: str
+    target_port: int
+    relay: Any
+    client_scid: bytes = b""
+    post_header_mode: bool = False
+    ping_pong_enabled: bool = False
+    direct_sock: socket.socket | None = None
+    stage: str = "IGNITION"
+    created_at: float = field(default_factory=time.perf_counter)
+    last_activity: float = field(default_factory=time.perf_counter)
+    last_client_long_at: float = field(default_factory=time.perf_counter)
+    server_short_seen: int = 0
+    server_short_bytes_phase: int = 0
+    client_short_seen: int = 0
+    switched_at: float = 0.0
+    direct_rx_at_switch: int = 0
+    direct_validated: bool = False
+    ping_pong_count: int = 0
+    stateless_resets_dropped: int = 0
+    relay_closed: bool = False
+    stats: FlowStats = field(default_factory=FlowStats)
+
+
+class QuicBoosterProxy:
+    def __init__(
+        self,
+        listen_ip: str = "127.0.0.3",
+        listen_port: int = 443,
+        bind_ip: str = "",
+        bind_if_index: int = 0,
+        switch_delay_ms: int = 220,
+        log_cb: Any = None,
+    ) -> None:
+        self.listen_ip = listen_ip
+        self.listen_port = listen_port
+        self._log_cb = log_cb
+        if not bind_ip and not bind_if_index:
+            bind_ip, bind_if_index = detect_physical_interface()
+        self.bind_ip = bind_ip
+        self.bind_if_index = bind_if_index
+        self.switch_delay_s = switch_delay_ms / 1000.0
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if sys.platform == "win32":
+            try:
+                self.sock.ioctl(0x9800000C, False)  # Disable SIO_UDP_CONNRESET
+            except Exception:
+                pass
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        self.sock.bind((listen_ip, listen_port))
+        self.sock.settimeout(0.2)
+
+        self._lock = threading.Lock()
+        self._flows: dict[tuple[str, int], QuicFlow] = {}
+        self._pending: dict[tuple[str, int], tuple[list[bytes], q.StreamReassembler, float]] = {}
+        self._dns_cache: dict[str, tuple[str, float]] = {}
+        self._next_fid = 1
+        self._running = False
+        self.totals = FlowStats()
+        self.total_flows_created = 0
+        self.total_switched_direct = 0
+        self.total_fallbacks = 0
+        self.total_resets_intercepted = 0
+        self.relay_eu: Any = None
+        self.relay_msk: Any = None
+
+    def _choose_relay(self, sni: str) -> Any:
+        if self.relay_msk and _match_suffix(sni, GOOGLE_ANYCAST_SUFFIXES) and "googlevideo.com" not in sni:
+            return self.relay_msk
+        assert self.relay_eu is not None
+        return self.relay_eu
+
+    def _resolve(self, host: str, relay: Any = None) -> str | None:
+        now = time.perf_counter()
+        cache_key = f"{getattr(relay, 'name', 'LOC')}:{host}"
+        cached = self._dns_cache.get(cache_key)
+        if cached and now - cached[1] < 300:
+            return cached[0]
+        if relay is not None:
+            remote_ip = relay.resolve_host(host, timeout=2.0)
+            if remote_ip and not remote_ip.startswith("127.") and remote_ip != "0.0.0.0":
+                self._dns_cache[cache_key] = (remote_ip, now)
+                return remote_ip
+        return None
+
+    def start_with_relays(self, relay_eu: Any, relay_msk: Any = None, background: bool = True) -> None:
+        self.relay_eu = relay_eu
+        self.relay_msk = relay_msk
+        self._running = True
+        threading.Thread(target=self._maintenance_loop, daemon=True, name="quic-maint").start()
+        if background:
+            threading.Thread(target=self._serve_loop, daemon=True, name="quic-udp").start()
+        else:
+            self._serve_loop()
+
+    def stop(self) -> None:
+        self._running = False
+        with self._lock:
+            for fl in list(self._flows.values()):
+                if not fl.relay_closed:
+                    fl.relay.close_flow(fl.fid)
+                if fl.direct_sock:
+                    try:
+                        fl.direct_sock.close()
+                    except Exception:
+                        pass
+            self._flows.clear()
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def _serve_loop(self) -> None:
+        while self._running:
+            try:
+                data, client_addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                continue
+            except OSError as e:
+                if not self._running:
+                    break
+                if getattr(e, "winerror", 0) in (10054, 10040):
+                    continue
+                break
+            self._handle_client_packet(client_addr, data)
+
+    def _handle_client_packet(self, client_addr: tuple[str, int], data: bytes) -> None:
+        now = time.perf_counter()
+        is_long = bool(data and (data[0] & 0x80))
+
+        with self._lock:
+            flow = self._flows.get(client_addr)
+
+        if flow is None:
+            pend = self._pending.get(client_addr)
+            if pend is None:
+                reasm = q.StreamReassembler()
+                buffered: list[bytes] = []
+            else:
+                buffered, reasm, _ = pend
+            buffered.append(data)
+            for off, cdata in extract_crypto_from_quic_initial(data):
+                reasm.add(off, cdata)
+            sni = extract_sni_from_reasm(reasm)
+            if not sni:
+                if len(buffered) <= 10:
+                    self._pending[client_addr] = (buffered, reasm, now)
+                else:
+                    self._pending.pop(client_addr, None)
+                return
+            self._pending.pop(client_addr, None)
+            relay = self._choose_relay(sni)
+            ip = self._resolve(sni, relay=relay)
+            if not ip:
+                safe_log(f"[БРАСЛЕТ] Не удалось найти IP для {sni}", self._log_cb)
+                return
+            c_scid = b""
+            for b_pkt in buffered:
+                c_scid = extract_scid_from_quic_initial(b_pkt)
+                if c_scid:
+                    break
+            is_geo = _match_suffix(sni, GEO_POST_HEADER_SUFFIXES)
+            force_relay_only = _match_suffix(sni, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+            with self._lock:
+                fid = f"f{self._next_fid}"
+                self._next_fid += 1
+                self.total_flows_created += 1
+                flow = QuicFlow(
+                    fid=fid,
+                    client_addr=client_addr,
+                    sni=sni,
+                    target_ip=ip,
+                    target_port=443,
+                    relay=relay,
+                    client_scid=c_scid,
+                    post_header_mode=is_geo,
+                    ping_pong_enabled=is_geo,
+                    stage="RELAY_ONLY" if force_relay_only else "IGNITION",
+                )
+                self._flows[client_addr] = flow
+            relay.open_flow(fid, ip, 443, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
+            mode_tag = "RELAY-ONLY" if force_relay_only else ("POST-HEADER+PP" if is_geo else "POST-HS")
+            safe_log(f"[БРАСЛЕТ] {fid} {sni} ({ip}) через {relay.name} [{mode_tag}]", self._log_cb)
+            for b_pkt in buffered[:-1]:
+                flow.relay.send(flow.fid, b_pkt)
+                flow.stats.relay_tx += len(b_pkt)
+                self.totals.relay_tx += len(b_pkt)
+
+        flow.last_activity = now
+        if is_long:
+            flow.last_client_long_at = now
+        else:
+            flow.client_short_seen += 1
+
+        if flow.stage == "IGNITION" and not is_long:
+            if flow.post_header_mode:
+                ready = flow.server_short_bytes_phase >= 3200
+            else:
+                ready = (flow.server_short_seen >= 1 and flow.client_short_seen >= 2) or (
+                    flow.stats.relay_rx >= 2000 and (now - flow.last_client_long_at) >= self.switch_delay_s
+                )
+            if ready:
+                self._switch_to_direct(flow)
+
+        elif (
+            flow.stage == "DIRECT"
+            and flow.ping_pong_enabled
+            and flow.direct_validated
+            and not is_long
+            and 260 <= len(data) <= 1050
+            and (now - flow.switched_at) >= 0.15
+        ):
+            flow.stage = "IGNITION"
+            flow.server_short_bytes_phase = 0
+            flow.ping_pong_count += 1
+
+        if flow.stage == "DIRECT" and flow.direct_sock is not None:
+            try:
+                flow.direct_sock.sendto(data, (flow.target_ip, flow.target_port))
+                flow.stats.direct_tx += len(data)
+                self.totals.direct_tx += len(data)
+            except OSError:
+                pass
+        else:
+            flow.relay.send(flow.fid, data)
+            flow.stats.relay_tx += len(data)
+            self.totals.relay_tx += len(data)
+
+    def _on_relay_rx(self, flow: QuicFlow, data: bytes) -> None:
+        flow.last_activity = time.perf_counter()
+        if data and not (data[0] & 0x80):
+            flow.server_short_seen += 1
+            flow.server_short_bytes_phase += len(data)
+        flow.stats.relay_rx += len(data)
+        self.totals.relay_rx += len(data)
+        try:
+            self.sock.sendto(data, flow.client_addr)
+        except OSError:
+            pass
+
+    def _switch_to_direct(self, flow: QuicFlow) -> None:
+        if flow.stage in ("DIRECT", "RELAY_ONLY"):
+            return
+        if flow.direct_sock is None:
+            ds = q.create_udp_socket(bind_ip=self.bind_ip, bind_if_index=self.bind_if_index)
+            if sys.platform == "win32":
+                try:
+                    ds.ioctl(0x9800000C, False)
+                except Exception:
+                    pass
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+            ds.settimeout(0.5)
+            flow.direct_sock = ds
+            threading.Thread(
+                target=self._direct_rx_loop, args=(flow, ds), daemon=True, name=f"direct-{flow.fid}"
+            ).start()
+        flow.stage = "DIRECT"
+        flow.switched_at = time.perf_counter()
+        flow.direct_rx_at_switch = flow.stats.direct_rx
+        if flow.ping_pong_count == 0:
+            self.total_switched_direct += 1
+            safe_log(
+                f"[НАПРЯМУЮ] {flow.fid} {flow.sni} -> браслет {(flow.stats.relay_tx + flow.stats.relay_rx)/1024:.1f} КБ, дальше прямой IP",
+                self._log_cb,
+            )
+
+    def _fallback_to_relay_only(self, flow: QuicFlow, reason: str) -> None:
+        if flow.stage == "RELAY_ONLY":
+            return
+        flow.stage = "RELAY_ONLY"
+        flow.ping_pong_enabled = False
+        self.total_fallbacks += 1
+        ds = flow.direct_sock
+        flow.direct_sock = None
+        if ds is not None:
+            try:
+                ds.close()
+            except Exception:
+                pass
+        safe_log(f"[АВТООТКАТ->РЕЛЕЙ] {flow.fid} {flow.sni}: {reason}", self._log_cb)
+
+    def _direct_rx_loop(self, flow: QuicFlow, ds: socket.socket) -> None:
+        while self._running and flow.direct_sock is ds and flow.stage != "RELAY_ONLY":
+            try:
+                data, _ = ds.recvfrom(65535)
+            except socket.timeout:
+                if time.perf_counter() - flow.last_activity > 45.0:
+                    break
+                continue
+            except OSError:
+                break
+            if is_stateless_reset_packet(data, flow.client_scid):
+                flow.stateless_resets_dropped += 1
+                self.total_resets_intercepted += 1
+                self._fallback_to_relay_only(flow, f"перехвачен Stateless Reset ({len(data)}Б)")
+                break
+            flow.last_activity = time.perf_counter()
+            flow.direct_validated = True
+            flow.stats.direct_rx += len(data)
+            self.totals.direct_rx += len(data)
+            try:
+                self.sock.sendto(data, flow.client_addr)
+            except OSError:
+                break
+
+    def _maintenance_loop(self) -> None:
+        while self._running:
+            time.sleep(0.25)
+            now = time.perf_counter()
+            with self._lock:
+                flows = list(self._flows.items())
+            for key, fl in flows:
+                if (
+                    fl.stage == "DIRECT"
+                    and (now - fl.switched_at) >= 1.0
+                    and fl.stats.direct_rx == fl.direct_rx_at_switch
+                ):
+                    self._fallback_to_relay_only(fl, "таймаут прямого пути 1.0с")
+                if (
+                    fl.stage == "DIRECT"
+                    and fl.direct_validated
+                    and not fl.ping_pong_enabled
+                    and not fl.relay_closed
+                    and (now - fl.switched_at) >= 5.0
+                ):
+                    fl.relay.close_flow(fl.fid)
+                    fl.relay_closed = True
+                if now - fl.last_activity > 60.0:
+                    if not fl.relay_closed:
+                        fl.relay.close_flow(fl.fid)
+                        fl.relay_closed = True
+                    if fl.direct_sock:
+                        try:
+                            fl.direct_sock.close()
+                        except Exception:
+                            pass
+                        fl.direct_sock = None
+                    with self._lock:
+                        self._flows.pop(key, None)

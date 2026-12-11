@@ -1,0 +1,52 @@
+name: Build & Test Windows Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch official WinDivert 2.2.2
+        run: python scripts/fetch_windivert.py
+
+      - name: Run unit and loopback integration tests
+        run: python tests/test_suite.py
+
+      - name: Build portable QuicBraslet.exe
+        run: python scripts/build_exe.py
+
+      - name: Package portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/QuicBraslet/* -DestinationPath QuicBraslet-windows-x64.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuicBraslet-windows-x64
+          path: QuicBraslet-windows-x64.zip
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QuicBraslet-windows-x64.zip

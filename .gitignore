@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Build artifacts & local drivers (downloaded in CI or via scripts/fetch_windivert.py)
+build/
+dist/
+assets/*.ico
+bin/*.dll
+bin/*.sys
+
+# Local secrets & runtime configs
+*.pem
+*.key
+*.crt
+settings.json
+.env
+*.log
