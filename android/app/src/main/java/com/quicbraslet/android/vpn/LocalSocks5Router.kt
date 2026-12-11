@@ -368,16 +368,17 @@ class LocalSocks5Router(
             return null
         }
         if (n <= 0) return null
-        // Verify genuine TLS Handshake ClientHello header (avoids false positives on random 64B MTProto headers!)
-        val isTlsClientHello = n >= 6 &&
+        // BoringSSL / Conscrypt / curl often writes the 5-byte TLS record header in a separate TCP write
+        // before the ClientHello body (e.g. 5 bytes then 512 bytes)! Detect both n == 5 and n >= 6.
+        val isTlsRecordHeader = n >= 5 &&
             (buf[0].toInt() and 0xFF) == 0x16 &&
             (buf[1].toInt() and 0xFF) == 0x03 &&
             (buf[2].toInt() and 0xFF) in 0x00..0x04 &&
-            (buf[5].toInt() and 0xFF) == 0x01
-        if (isTlsClientHello) {
+            (n == 5 || (buf[5].toInt() and 0xFF) == 0x01)
+        if (isTlsRecordHeader) {
             val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
             val need = 5 + recLen
-            if (need in 6..16384 && n < need) {
+            if (need in 48..16384 && n < need) {
                 val out = ByteArrayOutputStream(need)
                 out.write(buf, 0, n)
                 var got = n
@@ -386,6 +387,11 @@ class LocalSocks5Router(
                     if (r <= 0) break
                     out.write(buf, 0, r)
                     got += r
+                    // After reading byte 5, verify it really is Handshake ClientHello (0x01)
+                    if (got >= 6 && n == 5) {
+                        val soFar = out.toByteArray()
+                        if ((soFar[5].toInt() and 0xFF) != 0x01) return soFar
+                    }
                 }
                 return out.toByteArray()
             }
