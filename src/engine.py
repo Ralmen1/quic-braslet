@@ -145,16 +145,26 @@ def is_braslet_domain(host: str) -> bool:
     return (not is_ru_excluded(host)) and domain_matches(host, BRASLET_QUIC_SUFFIXES)
 
 
-def is_tcp_bridge_domain(host: str, extra_domains: tuple[str, ...] = ()) -> bool:
+def is_tcp_bridge_domain(
+    host: str,
+    extra_domains: tuple[str, ...] = (),
+    active_domains: tuple[str, ...] | None = None,
+) -> bool:
     if is_ru_excluded(host) or is_braslet_domain(host):
         return False
+    if active_domains is not None:
+        return bool(active_domains) and domain_matches(host, active_domains)
     return domain_matches(host, DEFAULT_TCP_BRIDGE_SUFFIXES) or (
         bool(extra_domains) and domain_matches(host, extra_domains)
     )
 
 
-def is_managed_domain(host: str, extra_domains: tuple[str, ...] = ()) -> bool:
-    return is_braslet_domain(host) or is_tcp_bridge_domain(host, extra_domains)
+def is_managed_domain(
+    host: str,
+    extra_domains: tuple[str, ...] = (),
+    active_domains: tuple[str, ...] | None = None,
+) -> bool:
+    return is_braslet_domain(host) or is_tcp_bridge_domain(host, extra_domains, active_domains)
 
 
 def is_local_tcp_bypass(sni: str) -> bool:
@@ -544,6 +554,7 @@ class BrasletEngine:
         self.config = config
         self.mode = config.mode
         self.extra_domains = tuple(config.extra_tcp_domains)
+        self.active_tcp_domains = config.active_tcp_bridge_domains()
         self._log_cb = log_cb
         self.dll = load_windivert()
         self.handle: int | None = None
@@ -830,7 +841,7 @@ class BrasletEngine:
             return None
 
         if self.mode == "local":
-            if is_managed_domain(qname, self.extra_domains) and qtype in (28, 65):
+            if is_managed_domain(qname, active_domains=self.active_tcp_domains) and qtype in (28, 65):
                 self.total_dns_aaaa_drop += 1
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
@@ -847,7 +858,7 @@ class BrasletEngine:
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
 
-        if is_tcp_bridge_domain(qname, self.extra_domains):
+        if is_tcp_bridge_domain(qname, active_domains=self.active_tcp_domains):
             if qtype == 1:
                 self.total_dns_a += 1
                 return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
@@ -903,7 +914,7 @@ class BrasletEngine:
             self._local_quic_pending[key] = (reasm, now)
             return False
         self._local_quic_pending.pop(key, None)
-        if is_managed_domain(sni, self.extra_domains):
+        if is_managed_domain(sni, active_domains=self.active_tcp_domains):
             self._local_quic_drop_flows[key] = now
             self.total_local_quic_drops += 1
             return True

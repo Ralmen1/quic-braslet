@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from typing import Any
 
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,6 +34,7 @@ from . import APP_TITLE, APP_VERSION
 from .app_icon import make_qicon
 from .config import AppConfig, load_config, parse_endpoint, save_config
 from .engine import BrasletEngine
+from .relay_client import test_helper_connection
 
 MUTEX_NAME = "Global\\QuicBrasletOpenSourceSingleInstance"
 
@@ -236,26 +239,36 @@ def format_uptime(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+class TestPingSignals(QObject):
+    done = pyqtSignal(bool, str)
+
+
 class ServerSettingsDialog(QDialog):
     def __init__(self, cfg: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Настройки сервера-помощника (Онлайн)")
-        self.setFixedWidth(440)
+        self.setWindowTitle("Сайты и сервер-помощник (Онлайн)")
+        self.setFixedWidth(480)
         self.cfg = cfg
+        self._ping_sig = TestPingSignals()
+        self._ping_sig.done.connect(self._on_ping_done)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
 
-        hint = QLabel(
-            "Укажи адрес и токен своего сервера helper_server.py (запуск на любом Linux VPS за 1 команду - см. README)."
-        )
-        hint.setObjectName("ModeDesc")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        # Card 1: Helper server connection
+        srv_card = QFrame()
+        srv_card.setObjectName("Card")
+        sc_lay = QVBoxLayout(srv_card)
+        sc_lay.setContentsMargins(14, 12, 14, 12)
+        sc_lay.setSpacing(8)
+
+        lbl_s_hdr = QLabel("Подключение к серверу-помощнику (helper_server.py)")
+        lbl_s_hdr.setObjectName("MetricTitle")
+        sc_lay.addWidget(lbl_s_hdr)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
 
         self.in_eu = QLineEdit(cfg.eu_endpoint)
         self.in_eu.setPlaceholderText("helper.example.com:8443")
@@ -270,23 +283,80 @@ class ServerSettingsDialog(QDialog):
         self.in_token.setPlaceholderText("минимум 8 символов")
         form.addRow("Токен доступа:", self.in_token)
 
+        opts_row = QHBoxLayout()
         self.chk_show = QCheckBox("Показать токен")
         self.chk_show.toggled.connect(
             lambda checked: self.in_token.setEchoMode(
                 QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
             )
         )
-        form.addRow("", self.chk_show)
-
-        self.chk_tls = QCheckBox("Использовать TLS (рекомендуется)")
+        self.chk_tls = QCheckBox("TLS")
         self.chk_tls.setChecked(cfg.use_tls)
-        form.addRow("", self.chk_tls)
+        opts_row.addWidget(self.chk_show)
+        opts_row.addSpacing(12)
+        opts_row.addWidget(self.chk_tls)
+        opts_row.addStretch()
+        form.addRow("", opts_row)
+        sc_lay.addLayout(form)
+
+        ping_row = QHBoxLayout()
+        self.btn_ping = QPushButton("Проверить связь")
+        self.btn_ping.setObjectName("GhostBtn")
+        self.btn_ping.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ping.clicked.connect(self._run_ping)
+        self.lbl_ping = QLabel("")
+        self.lbl_ping.setObjectName("ModeDesc")
+        self.lbl_ping.setWordWrap(True)
+        ping_row.addWidget(self.btn_ping)
+        ping_row.addWidget(self.lbl_ping, 1)
+        sc_lay.addLayout(ping_row)
+        lay.addWidget(srv_card)
+
+        # Card 2: Built-in Zero-MITM services (ChatGPT, Claude, IG, Discord, Flibusta, Custom)
+        svc_card = QFrame()
+        svc_card.setObjectName("Card")
+        vc_lay = QVBoxLayout(svc_card)
+        vc_lay.setContentsMargins(14, 12, 14, 12)
+        vc_lay.setSpacing(8)
+
+        lbl_v_hdr = QLabel("Какие сайты открывать через Zero-MITM помощник (без VPN)")
+        lbl_v_hdr.setObjectName("MetricTitle")
+        vc_lay.addWidget(lbl_v_hdr)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+        self.chk_chatgpt = QCheckBox("ChatGPT / OpenAI")
+        self.chk_chatgpt.setChecked(cfg.enable_chatgpt)
+        self.chk_claude = QCheckBox("Claude / Anthropic")
+        self.chk_claude.setChecked(cfg.enable_claude)
+        self.chk_instagram = QCheckBox("Instagram")
+        self.chk_instagram.setChecked(cfg.enable_instagram)
+        self.chk_discord = QCheckBox("Discord (чат и обновления)")
+        self.chk_discord.setChecked(cfg.enable_discord_tcp)
+        self.chk_books = QCheckBox("Flibusta / ntc.party")
+        self.chk_books.setChecked(cfg.enable_books_forums)
+
+        grid.addWidget(self.chk_chatgpt, 0, 0)
+        grid.addWidget(self.chk_claude, 0, 1)
+        grid.addWidget(self.chk_instagram, 1, 0)
+        grid.addWidget(self.chk_discord, 1, 1)
+        grid.addWidget(self.chk_books, 2, 0)
+        vc_lay.addLayout(grid)
+
+        lbl_extra = QLabel("Свои домены (через запятую):")
+        lbl_extra.setObjectName("MetricTitle")
+        vc_lay.addWidget(lbl_extra)
 
         self.in_extra = QLineEdit(", ".join(cfg.extra_tcp_domains))
-        self.in_extra.setPlaceholderText("example.org, site.net")
-        form.addRow("Свои домены (TCP):", self.in_extra)
+        self.in_extra.setPlaceholderText("gemini.google.com, spotify.com, example.org")
+        vc_lay.addWidget(self.in_extra)
 
-        lay.addLayout(form)
+        note = QLabel("YouTube, RuTracker, Discord CDN и X идут через QUIC-Браслет (95-98% напрямую).")
+        note.setObjectName("MetricHint")
+        note.setWordWrap(True)
+        vc_lay.addWidget(note)
+        lay.addWidget(svc_card)
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -299,6 +369,33 @@ class ServerSettingsDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addWidget(btn_save)
         lay.addLayout(btns)
+
+    def _run_ping(self) -> None:
+        ep = parse_endpoint(self.in_eu.text().strip())
+        tok = self.in_token.text().strip()
+        if not ep:
+            self.lbl_ping.setStyleSheet("color: #F85149;")
+            self.lbl_ping.setText("Укажи адрес сервера (host:port)")
+            return
+        if len(tok) < 8:
+            self.lbl_ping.setStyleSheet("color: #F85149;")
+            self.lbl_ping.setText("Токен короче 8 символов")
+            return
+        self.btn_ping.setEnabled(False)
+        self.lbl_ping.setStyleSheet("color: #D29922;")
+        self.lbl_ping.setText("Проверяю связь...")
+        use_tls = self.chk_tls.isChecked()
+
+        def _worker() -> None:
+            ok, msg = test_helper_connection(ep[0], ep[1], tok, use_tls=use_tls, timeout=5.0)
+            self._ping_sig.done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ping_done(self, ok: bool, msg: str) -> None:
+        self.btn_ping.setEnabled(True)
+        self.lbl_ping.setStyleSheet("color: #3FB950;" if ok else "color: #F85149;")
+        self.lbl_ping.setText(msg)
 
     def _on_save(self) -> None:
         eu_raw = self.in_eu.text().strip()
@@ -317,6 +414,11 @@ class ServerSettingsDialog(QDialog):
         self.cfg.msk_endpoint = msk_raw
         self.cfg.token = tok
         self.cfg.use_tls = self.chk_tls.isChecked()
+        self.cfg.enable_chatgpt = self.chk_chatgpt.isChecked()
+        self.cfg.enable_claude = self.chk_claude.isChecked()
+        self.cfg.enable_instagram = self.chk_instagram.isChecked()
+        self.cfg.enable_discord_tcp = self.chk_discord.isChecked()
+        self.cfg.enable_books_forums = self.chk_books.isChecked()
         self.cfg.extra_tcp_domains = [
             d.strip().lower() for d in self.in_extra.text().split(",") if d.strip()
         ]
@@ -483,7 +585,7 @@ class QuicBrasletWindow(QMainWindow):
         self.btn_log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_log_toggle.clicked.connect(self._toggle_log)
 
-        self.btn_settings = QPushButton("Сервер...")
+        self.btn_settings = QPushButton("Сайты и сервер")
         self.btn_settings.setObjectName("GhostBtn")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings)
@@ -619,9 +721,9 @@ class QuicBrasletWindow(QMainWindow):
         self.lbl_mode_desc.setText(MODE_INFO[mode]["desc"])
         if mode == "online":
             if self.cfg.has_online_server():
-                self.lbl_server_badge.setText(f"Сервер: {self.cfg.eu_endpoint}")
+                self.lbl_server_badge.setText(f"Помощник: {self.cfg.eu_endpoint}")
             else:
-                self.lbl_server_badge.setText("Сервер не задан (нажми Сервер...)")
+                self.lbl_server_badge.setText("Нажми «Сайты и сервер»")
         else:
             self.lbl_server_badge.setText("Сервер не требуется")
         self._update_metrics_labels(None)

@@ -50,9 +50,11 @@
 ## Интерфейс: два режима в одном окне
 
 <p align="center">
-  <img src="docs/preview_online.png" alt="QuicBraslet - Онлайн режим" width="380" />
-  &nbsp;&nbsp;
-  <img src="docs/preview_local.png" alt="QuicBraslet - Локальный режим" width="380" />
+  <img src="docs/preview_online.png" alt="QuicBraslet - Онлайн режим" width="290" />
+  &nbsp;
+  <img src="docs/preview_local.png" alt="QuicBraslet - Локальный режим" width="290" />
+  &nbsp;
+  <img src="docs/preview_settings.png" alt="QuicBraslet - Сайты и сервер-помощник" width="290" />
 </p>
 
 | Режим | Когда включать | Что открывает |
@@ -66,7 +68,7 @@
 
 - **Работает в обычном Chrome / Edge / Firefox и десктопном Discord** — никаких отдельных браузеров, прокси в настройках Windows или корневых сертификатов.
 - **Тяжёлые сайты (QUIC-Браслет):** YouTube (1080p/4K), RuTracker, Discord CDN, X (Twitter).
-- **Геоблоки и TCP-сайты (Онлайн):** Claude (`claude.ai`), ChatGPT (`chatgpt.com`), Instagram, Flibusta, ntc.party, обновления Discord (`updates.discord.com`), плюс можно добавить **любые свои домены** прямо в окне `Сервер...`.
+- **Геоблоки и TCP-сайты (Онлайн):** Claude (`claude.ai`), ChatGPT (`chatgpt.com`), Instagram, Flibusta, ntc.party, обновления Discord (`updates.discord.com`), плюс галочки включения/отключения и **любые свои домены** прямо в окне `Сайты и сервер`.
 - **Не трогается вообще:** `.ru`, `.рф`, `.by`, банки, Госуслуги, Яндекс, VK, Ozon, WB, поиск Google.
 
 ---
@@ -85,7 +87,7 @@
 python3 server/helper_server.py --port 8443 --token "ПРИДУМАЙ_СВОЙ_ТОКЕН_ОТ_8_СИМВОЛОВ"
 ```
 
-Затем в окне `QuicBraslet` нажми **Сервер...** -> впиши `IP_сервера:8443` и свой токен -> переключи на **Онлайн**.
+Затем в окне `QuicBraslet` нажми **Сайты и сервер** -> впиши `IP_сервера:8443` и свой токен -> нажми **Проверить связь**, отметь нужные сайты (`ChatGPT`, `Claude`, `Instagram`, свои домены) и переключи на **Онлайн**.
 
 ---
 

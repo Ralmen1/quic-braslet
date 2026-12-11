@@ -348,9 +348,15 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
 
     cfg_on = AppConfig(mode="online", eu_endpoint="helper.example.com:8443", token="strong_token_123")
     assert cfg_on.has_online_server()
+    assert "chatgpt.com" in cfg_on.active_tcp_bridge_domains()
+    assert "claude.ai" in cfg_on.active_tcp_bridge_domains()
+    cfg_no_gpt = AppConfig(mode="online", enable_chatgpt=False, enable_instagram=False, extra_tcp_domains=["gemini.google.com"])
+    act = cfg_no_gpt.active_tcp_bridge_domains()
+    assert "chatgpt.com" not in act and "instagram.com" not in act
+    assert "claude.ai" in act and "gemini.google.com" in act
     e_on = eng.BrasletEngine(cfg_on)
     assert e_on._build_dns_reply_if_boosted(qa_yt) is not None
-    print("[PASS] 9/9 Dual-mode BrasletEngine DNS/stats & GUI helpers")
+    print("[PASS] 9/9 Dual-mode BrasletEngine DNS/stats, service toggles & GUI helpers")
 
 
 if __name__ == "__main__":

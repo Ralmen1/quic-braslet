@@ -270,6 +270,30 @@ def _pipe_half(src: socket.socket, dst: socket.socket, counter_cb: Any = None) -
             pass
 
 
+def test_helper_connection(
+    host: str,
+    port: int,
+    token: str,
+    use_tls: bool = True,
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
+    """Quick live diagnostic: authenticate with helper_server.py, measure RTT and test remote IPv4 DNS."""
+    t0 = time.perf_counter()
+    rc: TokenRelayClient | None = None
+    try:
+        rc = TokenRelayClient("TEST", host, port, token, use_tls=use_tls, timeout=timeout)
+        rtt_ms = int((time.perf_counter() - t0) * 1000)
+        dns_ip = rc.resolve_host("chatgpt.com", timeout=2.5)
+        if dns_ip:
+            return True, f"Связь ОК ({rtt_ms} мс, IPv4 DNS готов)"
+        return True, f"Связь ОК ({rtt_ms} мс)"
+    except Exception as e:
+        return False, f"Ошибка: {e}"
+    finally:
+        if rc is not None:
+            rc.close()
+
+
 class TokenSniBridge:
     """Zero-MITM local TCP SNI bridge (127.0.0.3:443 & :80) -> helper_server.py TCP_BRIDGE."""
 
