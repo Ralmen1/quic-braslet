@@ -753,7 +753,18 @@ class LocalSocks5Router(
                 // 3) UDP 443 (QUIC / HTTP/3)
                 if (dstPort == 443) {
                     val fKey = "$dstIp:443"
-                    if (config.mode == BrasletConfig.MODE_LOCAL) {
+                    // Detect Meta mvfst custom QUIC (version 0xFACEB0xx) or legacy QUIC drafts (0xFF0000xx) -> drop so Instagram switches to TCP 443!
+                    val isMetaOrDraftQuic = payload.size >= 5 && (payload[0].toInt() and 0x80) != 0 && (
+                        ((payload[1].toInt() and 0xFF) == 0xFA && (payload[2].toInt() and 0xFF) == 0xCE && (payload[3].toInt() and 0xFF) == 0xB0) ||
+                            ((payload[1].toInt() and 0xFF) == 0xFF && (payload[2].toInt() and 0xFF) == 0x00 && (payload[3].toInt() and 0xFF) == 0x00)
+                    )
+                    if (isMetaOrDraftQuic) {
+                        localDropKeys[fKey] = System.currentTimeMillis()
+                        RuntimeStats.localQuicDrops.incrementAndGet()
+                        continue
+                    }
+
+                    if (config.mode == BrasletConfig.MODE_LOCAL || isUdpIpv6) {
                         val dropTs = localDropKeys[fKey]
                         if (dropTs != null) {
                             if (System.currentTimeMillis() - dropTs < 60_000L) {
@@ -775,7 +786,6 @@ class LocalSocks5Router(
                                 val sni = pend.second.extractSni()
                                 if (sni == null) {
                                     if (pend.first.size <= 4) continue
-                                    // Unreadable QUIC Initial after 4 packets -> forward buffered packets
                                     quicPending.remove(fKey)
                                     val sess = getOrOpenDirect(dstIp, 443)
                                     val addr = InetAddress.getByName(dstIp)
@@ -788,7 +798,7 @@ class LocalSocks5Router(
                                     RuntimeStats.localQuicDrops.incrementAndGet()
                                     continue
                                 }
-                                // Russian / excluded site -> keep native fast QUIC
+                                // Russian / excluded site -> keep native fast QUIC (both IPv4 & IPv6)
                                 val sess = getOrOpenDirect(dstIp, 443)
                                 val addr = InetAddress.getByName(dstIp)
                                 for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
@@ -800,34 +810,7 @@ class LocalSocks5Router(
                         continue
                     }
 
-                    // ONLINE MODE: QUIC-Braslet (IPv4). For IPv6 UDP 443, drop foreign QUIC so apps use TCP 443 bypass, keep RU QUIC.
-                    if (isUdpIpv6) {
-                        if ((payload[0].toInt() and 0x80) != 0) {
-                            val chunks = QuicInitialParser.extractCryptoFrames(payload)
-                            if (chunks.isNotEmpty()) {
-                                val pend = quicPending.getOrPut(fKey) {
-                                    ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
-                                }
-                                pend.first.add(payload)
-                                for ((off, c) in chunks) pend.second.add(off, c)
-                                val sni = pend.second.extractSni()
-                                if (sni == null) {
-                                    if (pend.first.size <= 4) continue
-                                    quicPending.remove(fKey)
-                                    continue
-                                }
-                                quicPending.remove(fKey)
-                                if (DomainRouter.isRuExcluded(sni)) {
-                                    val sess = getOrOpenDirect(dstIp, 443)
-                                    val addr = InetAddress.getByName(dstIp)
-                                    for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
-                                } else {
-                                    RuntimeStats.localQuicDrops.incrementAndGet()
-                                }
-                            }
-                        }
-                        continue
-                    }
+                    // ONLINE MODE (IPv4): QUIC-Braslet!
                     val isLong = (payload[0].toInt() and 0x80) != 0
                     var fl = quicFlows[fKey]
                     if (fl == null) {

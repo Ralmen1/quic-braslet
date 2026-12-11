@@ -244,10 +244,12 @@ class QuicBoosterProxy:
         bind_if_index: int = 0,
         switch_delay_ms: int = 220,
         log_cb: Any = None,
+        public_quic_only: bool = False,
     ) -> None:
         self.listen_ip = listen_ip
         self.listen_port = listen_port
         self._log_cb = log_cb
+        self.public_quic_only = public_quic_only
         if not bind_ip and not bind_if_index:
             bind_ip, bind_if_index = detect_physical_interface()
         self.bind_ip = bind_ip
@@ -378,6 +380,15 @@ class QuicBoosterProxy:
                     break
             is_geo = _match_suffix(sni, GEO_POST_HEADER_SUFFIXES)
             force_relay_only = _match_suffix(sni, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+            is_google_anycast_no_msk = (
+                self.relay_msk is None
+                and _match_suffix(sni, GOOGLE_ANYCAST_SUFFIXES)
+                and "googlevideo.com" not in sni
+            )
+            if self.public_quic_only and (force_relay_only or is_google_anycast_no_msk):
+                # Drop QUIC on 64KB/15s public helper so browser switches cleanly to TCP 443 local TLS-split+OOB
+                return
+            use_ping_pong = is_geo and not self.public_quic_only
             with self._lock:
                 fid = f"f{self._next_fid}"
                 self._next_fid += 1
@@ -390,8 +401,8 @@ class QuicBoosterProxy:
                     target_port=443,
                     relay=relay,
                     client_scid=c_scid,
-                    post_header_mode=is_geo,
-                    ping_pong_enabled=is_geo,
+                    post_header_mode=use_ping_pong,
+                    ping_pong_enabled=use_ping_pong,
                     stage="RELAY_ONLY" if force_relay_only else "IGNITION",
                 )
                 self._flows[client_addr] = flow
@@ -440,7 +451,7 @@ class QuicBoosterProxy:
                     flow.direct_tx_since_rx_at = now
             except OSError:
                 pass
-        else:
+        elif not flow.relay_closed:
             flow.relay.send(flow.fid, data)
             flow.stats.relay_tx += len(data)
             self.totals.relay_tx += len(data)
@@ -520,6 +531,9 @@ class QuicBoosterProxy:
             flow.direct_validated = True
             flow.stats.direct_rx += len(data)
             self.totals.direct_rx += len(data)
+            if not flow.ping_pong_enabled and not flow.relay_closed and flow.stats.direct_rx >= 4096:
+                flow.relay.close_flow(flow.fid)
+                flow.relay_closed = True
             try:
                 self.sock.sendto(data, flow.client_addr)
             except OSError:

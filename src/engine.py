@@ -678,6 +678,7 @@ class BrasletEngine:
             listen_ip=LOCAL_LOOPBACK_IP,
             listen_port=443,
             log_cb=self._log_cb,
+            public_quic_only=self.config.is_using_public_helper(),
         )
         self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
         self.sni_bridge = TokenSniBridge(
@@ -853,6 +854,13 @@ class BrasletEngine:
                 self.total_dns_a += 1
                 return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
             if qtype == 65:
+                # On public 64KB EU-only helper without MSK relay, keep Google Anycast on TCP 443 (local TLS-split+OOB)
+                if self.config.is_using_public_helper() and self.relay_msk is None and (
+                    qname.endswith(("youtube.com", "youtu.be", "ytimg.com", "ggpht.com", "googleapis.com", "googleusercontent.com"))
+                    and "googlevideo.com" not in qname
+                ):
+                    self.total_dns_aaaa_drop += 1
+                    return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
                 self.total_dns_h3 += 1
                 return build_dns_https_h3_response(payload, q_end, has_edns=(arcount > 0))
             if qtype == 28:
