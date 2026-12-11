@@ -156,14 +156,16 @@ class LocalSocks5Router(
 
             when (cmd) {
                 0x01 -> {
-                    if (atyp == 0x04) {
-                        // Reject IPv6 TCP immediately so Happy Eyeballs switches to IPv4 in <1ms (prevents carrier IPv6 leak)
+                    val isIpv6 = (atyp == 0x04)
+                    val allowTgIpv6 = (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isTelegramDcIpv6(dstHost))
+                    if (isIpv6 && !allowTgIpv6) {
+                        // Reject IPv6 TCP immediately so Happy Eyeballs switches to IPv4 in <1ms
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
                         cli.close()
                         return
                     }
-                    handleTcpConnect(cli, inp, out, dstHost, dstPort)
+                    handleTcpConnect(cli, inp, out, dstHost, dstPort, isIpv6)
                 }
                 0x03 -> handleUdpAssociate(cli, inp, out)
                 else -> {
@@ -179,71 +181,58 @@ class LocalSocks5Router(
 
     // --- SOCKS5 TCP CONNECT ---
 
-    private fun handleTcpConnect(cli: Socket, inp: InputStream, out: OutputStream, dstHost: String, dstPort: Int) {
+    private fun handleTcpConnect(
+        cli: Socket,
+        inp: InputStream,
+        out: OutputStream,
+        dstHost: String,
+        dstPort: Int,
+        isIpv6: Boolean = false,
+    ) {
         var up: Socket? = null
         try {
-            // For HTTP/HTTPS ports, accept immediately so we can inspect TLS ClientHello SNI before choosing direct vs bridge
-            if (dstPort == 443 || dstPort == 80) {
-                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                out.flush()
-                cli.soTimeout = 4000
-                val firstBuf = readInitialClientChunk(inp)
-                if (firstBuf.isEmpty()) return
-                cli.soTimeout = 0
-
-                val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
-                val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
-                val sni = tls?.sni ?: httpHost ?: ""
-                val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
-
-                if (config.mode == BrasletConfig.MODE_ONLINE && (
-                        isTgIp || (sni.isNotEmpty() && DomainRouter.isManagedDomain(sni, activeTcpDomains))
-                    )
-                ) {
-                    val targetForBridge = if (sni.isNotEmpty()) sni else dstHost
-                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                        euHost, euPort, config.token.trim(), config.useTls, targetForBridge, dstPort, protectSocket
-                    )
-                    up = bridgeSock
-                    RuntimeStats.tcpBridgeConns.incrementAndGet()
-                    if (seenLogs.add("tcp:$targetForBridge")) {
-                        RuntimeStats.log("[TCP-МОСТ] $targetForBridge:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
-                    }
-                    val upOut = up.getOutputStream()
-                    upOut.write(firstBuf)
-                    upOut.flush()
-                    RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
-                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
-                    return
-                }
-
-                // Direct protected socket (either untouched or Local TLS-Record Split + TCP OOB!)
+            // 1) LOCAL MODE: ALWAYS connect upstream FIRST before replying SOCKS5 OK (0x00).
+            //    This preserves honest TCP SYN failure semantics (identical to PC WinDivert), so apps like
+            //    Telegram immediately fail over from IP-blocked DCs to dns_config / fallback relays.
+            if (config.mode == BrasletConfig.MODE_LOCAL) {
+                val isTg = DomainRouter.isTelegramDcIp(dstHost) || (isIpv6 && DomainRouter.isTelegramDcIpv6(dstHost))
+                val connectTimeoutMs = if (isTg) 2500 else 5000
                 up = Socket()
                 protectSocket(up)
                 up.tcpNoDelay = true
-                up.connect(InetSocketAddress(dstHost, dstPort), 8000)
-                val upOut = up.getOutputStream()
+                try {
+                    up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
+                } catch (_: Exception) {
+                    try {
+                        out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                        out.flush()
+                    } catch (_: Exception) {}
+                    return
+                }
+                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
 
-                if (config.mode == BrasletConfig.MODE_LOCAL && tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, tls.sniMidOffset)
-                    if (splitPair != null) {
-                        val (rec1, rec2) = splitPair
-                        upOut.write(rec1)
-                        upOut.flush()
-                        // Non-root TCP OOB byte (RFC 793 URG): ignored by TLS servers (SO_OOBINLINE=false), breaks DPI SNI!
-                        try { up.sendUrgentData(0x61) } catch (_: Exception) {}
-                        Thread.sleep(4)
-                        upOut.write(rec2)
-                        upOut.flush()
-                    } else {
-                        val mid = tls.sniMidOffset.coerceIn(1, firstBuf.size - 1)
-                        upOut.write(firstBuf, 0, mid)
-                        upOut.flush()
-                        try { up.sendUrgentData(0x61) } catch (_: Exception) {}
-                        Thread.sleep(4)
-                        upOut.write(firstBuf, mid, firstBuf.size - mid)
-                        upOut.flush()
-                    }
+                // Non-443 ports (including 80, 5222, 8443) and Telegram DC IPs (raw MTProto / Fake-TLS) pass untouched
+                if (dstPort != 443 || isTg) {
+                    cli.soTimeout = 0
+                    pipeBidirectional(cli, up, null)
+                    return
+                }
+
+                // Port 443 in Local mode: inspect first client packet safely without killing idle/server-first sockets
+                cli.soTimeout = 8000
+                val firstBuf = readInitialClientChunk(inp)
+                cli.soTimeout = 0
+                if (firstBuf == null) return
+                if (firstBuf.isEmpty()) {
+                    pipeBidirectional(cli, up, null)
+                    return
+                }
+
+                val tls = TlsSniParser.parseTlsRecord(firstBuf)
+                val upOut = up.getOutputStream()
+                if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
+                    sendTlsRecordSplitWithOob(up, upOut, firstBuf, tls.sniMidOffset)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
@@ -256,11 +245,69 @@ class LocalSocks5Router(
                 return
             }
 
-            // Non-HTTP/HTTPS TCP port -> direct protected socket (Telegram DC 80/443 already handled above)
+            // 2) ONLINE MODE: for HTTP/HTTPS ports, accept immediately so we can inspect TLS ClientHello SNI before choosing direct vs bridge
+            if (dstPort == 443 || dstPort == 80) {
+                val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
+                if (isTgIp) {
+                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                        euHost, euPort, config.token.trim(), config.useTls, dstHost, dstPort, protectSocket
+                    )
+                    up = bridgeSock
+                    out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                    cli.soTimeout = 0
+                    RuntimeStats.tcpBridgeConns.incrementAndGet()
+                    if (seenLogs.add("tcp:$dstHost")) {
+                        RuntimeStats.log("[TCP-МОСТ] $dstHost:$dstPort -> Telegram DC ($resolvedIp)")
+                    }
+                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                    return
+                }
+
+                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                cli.soTimeout = 6000
+                val firstBuf = readInitialClientChunk(inp)
+                if (firstBuf == null || firstBuf.isEmpty()) return
+                cli.soTimeout = 0
+
+                val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
+                val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
+                val sni = tls?.sni ?: httpHost ?: ""
+
+                if (sni.isNotEmpty() && DomainRouter.isManagedDomain(sni, activeTcpDomains)) {
+                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                        euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
+                    )
+                    up = bridgeSock
+                    RuntimeStats.tcpBridgeConns.incrementAndGet()
+                    if (seenLogs.add("tcp:$sni")) {
+                        RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
+                    }
+                    val upOut = up.getOutputStream()
+                    upOut.write(firstBuf)
+                    upOut.flush()
+                    RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
+                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                    return
+                }
+
+                up = Socket()
+                protectSocket(up)
+                up.tcpNoDelay = true
+                up.connect(InetSocketAddress(dstHost, dstPort), 6000)
+                val upOut = up.getOutputStream()
+                upOut.write(firstBuf)
+                upOut.flush()
+                pipeBidirectional(cli, up, null)
+                return
+            }
+
+            // Non-HTTP/HTTPS TCP port -> direct protected socket
             up = Socket()
             protectSocket(up)
             up.tcpNoDelay = true
-            up.connect(InetSocketAddress(dstHost, dstPort), 8000)
+            up.connect(InetSocketAddress(dstHost, dstPort), 6000)
             out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             out.flush()
             cli.soTimeout = 0
@@ -272,12 +319,50 @@ class LocalSocks5Router(
         }
     }
 
-    private fun readInitialClientChunk(inp: InputStream): ByteArray {
+    private fun sendTlsRecordSplitWithOob(up: Socket, upOut: OutputStream, firstBuf: ByteArray, sniMidOffset: Int) {
+        val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, sniMidOffset)
+        if (splitPair != null) {
+            val (rec1, rec2) = splitPair
+            upOut.write(rec1)
+            upOut.flush()
+            // Non-root TCP OOB byte (RFC 793 URG): ignored by TLS servers (SO_OOBINLINE=false), breaks DPI SNI!
+            try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+            Thread.sleep(4)
+            upOut.write(rec2)
+            upOut.flush()
+        } else {
+            val mid = sniMidOffset.coerceIn(1, firstBuf.size - 1)
+            upOut.write(firstBuf, 0, mid)
+            upOut.flush()
+            try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+            Thread.sleep(4)
+            upOut.write(firstBuf, mid, firstBuf.size - mid)
+            upOut.flush()
+        }
+    }
+
+    /**
+     * Read initial client bytes for SNI inspection.
+     * Returns null on clean EOF, empty ByteArray on SocketTimeoutException (do not drop idle socket!),
+     * or full TLS ClientHello record when genuine TLS 1.x ClientHello header is detected.
+     */
+    private fun readInitialClientChunk(inp: InputStream): ByteArray? {
         val buf = ByteArray(16384)
-        val n = try { inp.read(buf) } catch (_: Exception) { -1 }
-        if (n <= 0) return ByteArray(0)
-        // If TLS ClientHello spans multiple TCP reads (post-quantum MLKEM768), read full TLS record
-        if (n >= 5 && (buf[0].toInt() and 0xFF) == 0x16) {
+        val n = try {
+            inp.read(buf)
+        } catch (_: SocketTimeoutException) {
+            return ByteArray(0)
+        } catch (_: Exception) {
+            return null
+        }
+        if (n <= 0) return null
+        // Verify genuine TLS Handshake ClientHello header (avoids false positives on random 64B MTProto headers!)
+        val isTlsClientHello = n >= 6 &&
+            (buf[0].toInt() and 0xFF) == 0x16 &&
+            (buf[1].toInt() and 0xFF) == 0x03 &&
+            (buf[2].toInt() and 0xFF) in 0x00..0x04 &&
+            (buf[5].toInt() and 0xFF) == 0x01
+        if (isTlsClientHello) {
             val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
             val need = 5 + recLen
             if (need in 6..16384 && n < need) {
@@ -313,7 +398,7 @@ class LocalSocks5Router(
         t.isDaemon = true
         t.start()
         pipeOneWay(a, b, counter)
-        try { t.join(5000) } catch (_: Exception) {}
+        try { t.join() } catch (_: Exception) {}
     }
 
     private fun pipeOneWay(src: Socket, dst: Socket, counter: ((Int) -> Unit)?) {

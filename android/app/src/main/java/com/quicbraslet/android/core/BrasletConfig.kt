@@ -202,6 +202,20 @@ object DomainRouter {
         return false
     }
 
+    /** Match official Telegram Messenger IPv6 datacenter prefixes (2001:67c:4e8::/48, 2001:b28:f23*::/48, 2a0a:f280::/32). */
+    fun isTelegramDcIpv6(ip: String): Boolean {
+        val clean = ip.lowercase().substringBefore("%")
+        val groups = clean.split(":")
+        if (groups.size < 3) return false
+        val g0 = groups[0].trimStart('0').ifEmpty { "0" }
+        val g1 = groups[1].trimStart('0').ifEmpty { "0" }
+        val g2 = groups[2].trimStart('0').ifEmpty { "0" }
+        if (g0 == "2001" && g1 == "67c" && g2 == "4e8") return true
+        if (g0 == "2001" && g1 == "b28" && g2.startsWith("f23")) return true
+        if (g0 == "2a0a" && g1 == "f280") return true
+        return false
+    }
+
     fun parseEndpoint(raw: String, defaultPort: Int = 8443): Pair<String, Int>? {
         var s = raw.trim()
         if (s.isEmpty()) return null

@@ -37,6 +37,13 @@ class BrasletCoreTest {
         assertFalse(DomainRouter.isTelegramDcIp("1.1.1.1"))
         assertFalse(DomainRouter.isTelegramDcIp("not-an-ip"))
 
+        assertTrue(DomainRouter.isTelegramDcIpv6("2001:67c:4e8:f002:0:0:0:a"))
+        assertTrue(DomainRouter.isTelegramDcIpv6("2001:067c:04e8:f004::a"))
+        assertTrue(DomainRouter.isTelegramDcIpv6("2001:b28:f23d:f001::a"))
+        assertTrue(DomainRouter.isTelegramDcIpv6("2a0a:f280:0:0:0:0:0:1"))
+        assertFalse(DomainRouter.isTelegramDcIpv6("2606:4700:4700::1111"))
+        assertFalse(DomainRouter.isTelegramDcIpv6("2a00:1450:4001:810::200e"))
+
         val noGpt = defaultCfg.copy(enableChatGpt = false, enableTelegram = false, extraDomains = listOf("gemini.google.com"))
         val act2 = noGpt.activeTcpBridgeDomains()
         assertFalse(DomainRouter.isTcpBridgeDomain("chatgpt.com", act2))

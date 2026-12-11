@@ -153,7 +153,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         val badge = TextView(this).apply {
-            text = "v1.1.1"
+            text = "v1.1.2"
             setTextColor(Color.parseColor("#79C0FF"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
