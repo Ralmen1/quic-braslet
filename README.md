@@ -7,7 +7,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=Скачать&color=22d3ee&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#быстрый-старт)
-[![Android](https://img.shields.io/badge/Android-8%20%E2%80%94%2015%20(без%20root)-3fb950?style=for-the-badge)](#android-приложение-без-root)
+[![Android](https://img.shields.io/badge/Android-10%20%E2%80%94%2015%20(без%20root)-3fb950?style=for-the-badge)](#android-приложение-без-root)
 [![Zero MITM](https://img.shields.io/badge/Zero--MITM-Без%20подмены%20SSL-3fb950?style=for-the-badge)](#простыми-словами-как-это-работает)
 [![License](https://img.shields.io/badge/License-MIT-30363d?style=for-the-badge)](LICENSE)
 
@@ -82,7 +82,7 @@
 3. Нажми **Включить** — **Локальный режим** заработает сразу.
 
 ### Android-приложение (без root)
-1. Скачай **`QuicBraslet-android.apk`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установи на телефон (Android 8–15, root не требуется).
+1. Скачай **`QuicBraslet-android.apk`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установи на телефон (Android 10–15, root не требуется).
 2. Работает через системный Android `VpnService` + нативный `hev-socks5-tunnel`:
    - **Локальный режим (без сервера):** разрез TLS ClientHello по SNI + локальный обход Discord Voice. Российские банки (Сбер, Т-Банк, ВТБ, Альфа, Госуслуги, Ozon, WB) автоматически исключены из VPN-туннеля.
    - **Онлайн режим (с твоим `helper_server.py`):** полноценный **QUIC-Браслет** (95–98% YouTube / RuTracker / Discord CDN напрямую по Wi-Fi или 4G/5G через `VpnService.protect()`) + Zero-MITM TCP-мост для **ChatGPT, Claude, Instagram, Flibusta** и любых своих доменов.
