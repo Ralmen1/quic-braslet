@@ -59,6 +59,36 @@ object TlsSniParser {
         return TlsSniResult(sni, mid)
     }
 
+    /**
+     * Split a single TLS ClientHello record into two RFC 5246/8446-compliant TLS Plaintext records
+     * right across the middle of the SNI hostname (paired with TCP OOB for non-root DPI bypass).
+     */
+    fun splitTlsRecordAt(record: ByteArray, splitOffsetInRecord: Int): Pair<ByteArray, ByteArray>? {
+        if (record.size < 12 || (record[0].toInt() and 0xFF) != 0x16) return null
+        val declaredLen = ((record[3].toInt() and 0xFF) shl 8) or (record[4].toInt() and 0xFF)
+        if (5 + declaredLen > record.size) return null
+        val sp = (splitOffsetInRecord - 5).coerceIn(1, declaredLen - 1)
+        val len1 = sp
+        val len2 = declaredLen - sp
+        val extraTail = record.size - (5 + declaredLen)
+
+        val r1 = ByteArray(5 + len1)
+        r1[0] = record[0]; r1[1] = record[1]; r1[2] = record[2]
+        r1[3] = ((len1 ushr 8) and 0xFF).toByte()
+        r1[4] = (len1 and 0xFF).toByte()
+        System.arraycopy(record, 5, r1, 5, len1)
+
+        val r2 = ByteArray(5 + len2 + extraTail)
+        r2[0] = record[0]; r2[1] = record[1]; r2[2] = record[2]
+        r2[3] = ((len2 ushr 8) and 0xFF).toByte()
+        r2[4] = (len2 and 0xFF).toByte()
+        System.arraycopy(record, 5 + len1, r2, 5, len2)
+        if (extraTail > 0) {
+            System.arraycopy(record, 5 + declaredLen, r2, 5 + len2, extraTail)
+        }
+        return r1 to r2
+    }
+
     private fun indexOfBytes(haystack: ByteArray, limit: Int, needle: ByteArray): Int {
         if (needle.isEmpty() || limit < needle.size) return -1
         val last = limit - needle.size

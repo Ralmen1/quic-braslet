@@ -153,7 +153,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         val badge = TextView(this).apply {
-            text = "v1.1.0"
+            text = "v1.1.1"
             setTextColor(Color.parseColor("#79C0FF"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
@@ -606,9 +606,10 @@ class MainActivity : AppCompatActivity() {
         val chkGpt = check("ChatGPT / OpenAI", cfg.enableChatGpt)
         val chkClaude = check("Claude / Anthropic", cfg.enableClaude)
         val chkIg = check("Instagram", cfg.enableInstagram)
+        val chkTg = check("Telegram (чаты и медиа, IP-блок)", cfg.enableTelegram)
         val chkDisc = check("Discord (чат и обновления)", cfg.enableDiscordTcp)
         val chkBooks = check("Flibusta / ntc.party", cfg.enableBooksForums)
-        box.addView(chkGpt); box.addView(chkClaude); box.addView(chkIg); box.addView(chkDisc); box.addView(chkBooks)
+        box.addView(chkGpt); box.addView(chkClaude); box.addView(chkIg); box.addView(chkTg); box.addView(chkDisc); box.addView(chkBooks)
 
         box.addView(label("Свои домены (через запятую):"))
         val inExtra = input(cfg.extraDomains.joinToString(", "), "gemini.google.com, spotify.com")
@@ -631,6 +632,7 @@ class MainActivity : AppCompatActivity() {
                     enableChatGpt = chkGpt.isChecked,
                     enableClaude = chkClaude.isChecked,
                     enableInstagram = chkIg.isChecked,
+                    enableTelegram = chkTg.isChecked,
                     enableDiscordTcp = chkDisc.isChecked,
                     enableBooksForums = chkBooks.isChecked,
                     extraDomains = extra,

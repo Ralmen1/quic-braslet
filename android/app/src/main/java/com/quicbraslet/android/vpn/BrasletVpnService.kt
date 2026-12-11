@@ -67,8 +67,16 @@ class BrasletVpnService : VpnService() {
                 .setMtu(8500)
                 .addAddress("198.18.0.1", 32)
                 .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
                 .addDnsServer("8.8.8.8")
+                .addDnsServer("1.1.1.1")
+
+            // Capture IPv6 routes too so dual-stack mobile carriers (4G/5G) cannot bypass VpnService via IPv6
+            var hasIpv6 = false
+            try {
+                builder.addAddress("fc00::1", 128)
+                builder.addRoute("::", 0)
+                hasIpv6 = true
+            } catch (_: Exception) {}
 
             // Never loop our own sockets or interfere with Russian banking / government apps
             try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
@@ -80,12 +88,13 @@ class BrasletVpnService : VpnService() {
                 ?: throw IllegalStateException("Не удалось создать Android VpnService интерфейс.")
             tunInterface = pfd
 
+            val ipv6Line = if (hasIpv6) "\n                  ipv6: 'fc00::1'" else ""
             val confFile = File(cacheDir, "tproxy.yml")
             confFile.writeText(
                 """
                 tunnel:
                   mtu: 8500
-                  ipv4: 198.18.0.1
+                  ipv4: 198.18.0.1$ipv6Line
                 socks5:
                   port: $socksPort
                   address: 127.0.0.1
@@ -93,7 +102,8 @@ class BrasletVpnService : VpnService() {
                 misc:
                   task-stack-size: 81920
                   connect-timeout: 8000
-                  read-write-timeout: 60000
+                  tcp-read-write-timeout: 300000
+                  udp-read-write-timeout: 60000
                   log-level: warn
                 """.trimIndent() + "\n"
             )

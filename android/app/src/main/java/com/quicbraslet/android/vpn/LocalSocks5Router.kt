@@ -74,7 +74,7 @@ class LocalSocks5Router(
                 }
             }
         } else {
-            RuntimeStats.log("[1/2] Локальный движок (разрез SNI + Discord голос, 0 серверов)...")
+            RuntimeStats.log("[1/2] Локальный движок (TLS-разрез + OOB + Discord голос, 0 серверов)...")
         }
 
         val ss = ServerSocket()
@@ -155,7 +155,16 @@ class LocalSocks5Router(
             val dstPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
 
             when (cmd) {
-                0x01 -> handleTcpConnect(cli, inp, out, dstHost, dstPort)
+                0x01 -> {
+                    if (atyp == 0x04) {
+                        // Reject IPv6 TCP immediately so Happy Eyeballs switches to IPv4 in <1ms (prevents carrier IPv6 leak)
+                        out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                        out.flush()
+                        cli.close()
+                        return
+                    }
+                    handleTcpConnect(cli, inp, out, dstHost, dstPort)
+                }
                 0x03 -> handleUdpAssociate(cli, inp, out)
                 else -> {
                     out.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -185,17 +194,20 @@ class LocalSocks5Router(
                 val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
                 val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
                 val sni = tls?.sni ?: httpHost ?: ""
+                val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
 
-                if (config.mode == BrasletConfig.MODE_ONLINE && sni.isNotEmpty() &&
-                    DomainRouter.isManagedDomain(sni, activeTcpDomains)
+                if (config.mode == BrasletConfig.MODE_ONLINE && (
+                        isTgIp || (sni.isNotEmpty() && DomainRouter.isManagedDomain(sni, activeTcpDomains))
+                    )
                 ) {
+                    val targetForBridge = if (sni.isNotEmpty()) sni else dstHost
                     val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                        euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
+                        euHost, euPort, config.token.trim(), config.useTls, targetForBridge, dstPort, protectSocket
                     )
                     up = bridgeSock
                     RuntimeStats.tcpBridgeConns.incrementAndGet()
-                    if (seenLogs.add("tcp:$sni")) {
-                        RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
+                    if (seenLogs.add("tcp:$targetForBridge")) {
+                        RuntimeStats.log("[TCP-МОСТ] $targetForBridge:$dstPort -> Zero-MITM IPv4 ($resolvedIp)")
                     }
                     val upOut = up.getOutputStream()
                     upOut.write(firstBuf)
@@ -205,7 +217,7 @@ class LocalSocks5Router(
                     return
                 }
 
-                // Direct protected socket (either untouched or Local mid-SNI split!)
+                // Direct protected socket (either untouched or Local TLS-Record Split + TCP OOB!)
                 up = Socket()
                 protectSocket(up)
                 up.tcpNoDelay = true
@@ -213,15 +225,28 @@ class LocalSocks5Router(
                 val upOut = up.getOutputStream()
 
                 if (config.mode == BrasletConfig.MODE_LOCAL && tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    val mid = tls.sniMidOffset.coerceIn(1, firstBuf.size - 1)
-                    upOut.write(firstBuf, 0, mid)
-                    upOut.flush()
-                    Thread.sleep(2)
-                    upOut.write(firstBuf, mid, firstBuf.size - mid)
-                    upOut.flush()
+                    val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, tls.sniMidOffset)
+                    if (splitPair != null) {
+                        val (rec1, rec2) = splitPair
+                        upOut.write(rec1)
+                        upOut.flush()
+                        // Non-root TCP OOB byte (RFC 793 URG): ignored by TLS servers (SO_OOBINLINE=false), breaks DPI SNI!
+                        try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+                        Thread.sleep(4)
+                        upOut.write(rec2)
+                        upOut.flush()
+                    } else {
+                        val mid = tls.sniMidOffset.coerceIn(1, firstBuf.size - 1)
+                        upOut.write(firstBuf, 0, mid)
+                        upOut.flush()
+                        try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+                        Thread.sleep(4)
+                        upOut.write(firstBuf, mid, firstBuf.size - mid)
+                        upOut.flush()
+                    }
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
-                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> разрез SNI (0 серверов)")
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
                     }
                 } else {
                     upOut.write(firstBuf)
@@ -231,7 +256,7 @@ class LocalSocks5Router(
                 return
             }
 
-            // Non-HTTP/HTTPS TCP port -> straight direct protected socket
+            // Non-HTTP/HTTPS TCP port -> direct protected socket (Telegram DC 80/443 already handled above)
             up = Socket()
             protectSocket(up)
             up.tcpNoDelay = true
@@ -288,7 +313,7 @@ class LocalSocks5Router(
         t.isDaemon = true
         t.start()
         pipeOneWay(a, b, counter)
-        try { t.join(500) } catch (_: Exception) {}
+        try { t.join(5000) } catch (_: Exception) {}
     }
 
     private fun pipeOneWay(src: Socket, dst: Socket, counter: ((Int) -> Unit)?) {
@@ -537,11 +562,17 @@ class LocalSocks5Router(
                 if (payloadLen <= 0) continue
                 val payload = recvBuf.copyOfRange(headerEnd, len)
 
-                // 1) DNS (UDP 53): suppress AAAA (and HTTPS in local mode) for managed domains
+                // 1) DNS (UDP 53): suppress AAAA (and HTTPS/SVCB in local mode) so IPv4 bypass runs cleanly
                 if (dstPort == 53) {
                     val q = DnsParser.parseQuestion(payload)
-                    if (q != null && q.qclass == 1 && DomainRouter.isManagedDomain(q.qname, activeTcpDomains)) {
-                        if (q.qtype == 28 || (config.mode == BrasletConfig.MODE_LOCAL && q.qtype == 65)) {
+                    if (q != null && q.qclass == 1) {
+                        val suppressAaaa = q.qtype == 28 && (
+                            DomainRouter.isManagedDomain(q.qname, activeTcpDomains) ||
+                                (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isLocalTcpBypass(q.qname))
+                        )
+                        val suppressHttps = q.qtype == 65 && config.mode == BrasletConfig.MODE_LOCAL &&
+                            DomainRouter.isLocalTcpBypass(q.qname)
+                        if (suppressAaaa || suppressHttps) {
                             val empty = DnsParser.buildEmptyNoError(payload, q.qEnd, q.hasEdns)
                             sendBackToTun(dstIp, 53, empty)
                             continue
@@ -574,21 +605,45 @@ class LocalSocks5Router(
                 if (dstPort == 443) {
                     val fKey = "$dstIp:443"
                     if (config.mode == BrasletConfig.MODE_LOCAL) {
-                        if (localDropKeys.containsKey(fKey)) {
-                            RuntimeStats.localQuicDrops.incrementAndGet()
-                            continue
+                        val dropTs = localDropKeys[fKey]
+                        if (dropTs != null) {
+                            if (System.currentTimeMillis() - dropTs < 60_000L) {
+                                RuntimeStats.localQuicDrops.incrementAndGet()
+                                continue
+                            } else {
+                                localDropKeys.remove(fKey)
+                            }
                         }
                         if ((payload[0].toInt() and 0x80) != 0) {
                             val chunks = QuicInitialParser.extractCryptoFrames(payload)
                             if (chunks.isNotEmpty()) {
-                                val reasm = QuicInitialParser.StreamReassembler()
-                                for ((off, c) in chunks) reasm.add(off, c)
-                                val sni = reasm.extractSni()
-                                if (sni != null && DomainRouter.isManagedDomain(sni, activeTcpDomains)) {
+                                // Reassemble multi-packet post-quantum (MLKEM768) Chrome QUIC Initials before checking SNI
+                                val pend = quicPending.getOrPut(fKey) {
+                                    ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
+                                }
+                                pend.first.add(payload)
+                                for ((off, c) in chunks) pend.second.add(off, c)
+                                val sni = pend.second.extractSni()
+                                if (sni == null) {
+                                    if (pend.first.size <= 4) continue
+                                    // Unreadable QUIC Initial after 4 packets -> forward buffered packets
+                                    quicPending.remove(fKey)
+                                    val sess = getOrOpenDirect(dstIp, 443)
+                                    val addr = InetAddress.getByName(dstIp)
+                                    for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
+                                    continue
+                                }
+                                quicPending.remove(fKey)
+                                if (DomainRouter.isLocalTcpBypass(sni)) {
                                     localDropKeys[fKey] = System.currentTimeMillis()
                                     RuntimeStats.localQuicDrops.incrementAndGet()
                                     continue
                                 }
+                                // Russian / excluded site -> keep native fast QUIC
+                                val sess = getOrOpenDirect(dstIp, 443)
+                                val addr = InetAddress.getByName(dstIp)
+                                for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
+                                continue
                             }
                         }
                         val sess = getOrOpenDirect(dstIp, 443)

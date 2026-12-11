@@ -336,12 +336,15 @@ class ServerSettingsDialog(QDialog):
         self.chk_discord.setChecked(cfg.enable_discord_tcp)
         self.chk_books = QCheckBox("Flibusta / ntc.party")
         self.chk_books.setChecked(cfg.enable_books_forums)
+        self.chk_telegram = QCheckBox("Telegram (веб / t.me)")
+        self.chk_telegram.setChecked(cfg.enable_telegram)
 
         grid.addWidget(self.chk_chatgpt, 0, 0)
         grid.addWidget(self.chk_claude, 0, 1)
         grid.addWidget(self.chk_instagram, 1, 0)
         grid.addWidget(self.chk_discord, 1, 1)
         grid.addWidget(self.chk_books, 2, 0)
+        grid.addWidget(self.chk_telegram, 2, 1)
         vc_lay.addLayout(grid)
 
         lbl_extra = QLabel("Свои домены (через запятую):")
@@ -417,6 +420,7 @@ class ServerSettingsDialog(QDialog):
         self.cfg.enable_chatgpt = self.chk_chatgpt.isChecked()
         self.cfg.enable_claude = self.chk_claude.isChecked()
         self.cfg.enable_instagram = self.chk_instagram.isChecked()
+        self.cfg.enable_telegram = self.chk_telegram.isChecked()
         self.cfg.enable_discord_tcp = self.chk_discord.isChecked()
         self.cfg.enable_books_forums = self.chk_books.isChecked()
         self.cfg.extra_tcp_domains = [

@@ -27,6 +27,14 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "cdninstagram.com",
         "fbcdn.net",
     ),
+    "telegram": (
+        "telegram.org",
+        "t.me",
+        "tdesktop.com",
+        "telegra.ph",
+        "telesco.pe",
+        "telegram.me",
+    ),
     "discord_tcp": (
         "discord.com",
         "discord.gg",
@@ -52,6 +60,7 @@ class AppConfig:
     enable_chatgpt: bool = True
     enable_claude: bool = True
     enable_instagram: bool = True
+    enable_telegram: bool = True
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
     extra_tcp_domains: list[str] = field(default_factory=list)
@@ -67,6 +76,8 @@ class AppConfig:
             out.extend(SERVICE_DOMAIN_GROUPS["claude"])
         if self.enable_instagram:
             out.extend(SERVICE_DOMAIN_GROUPS["instagram"])
+        if self.enable_telegram:
+            out.extend(SERVICE_DOMAIN_GROUPS["telegram"])
         if self.enable_discord_tcp:
             out.extend(SERVICE_DOMAIN_GROUPS["discord_tcp"])
         if self.enable_books_forums:
@@ -126,6 +137,7 @@ def load_config() -> AppConfig:
             enable_chatgpt=bool(data.get("enable_chatgpt", True)),
             enable_claude=bool(data.get("enable_claude", True)),
             enable_instagram=bool(data.get("enable_instagram", True)),
+            enable_telegram=bool(data.get("enable_telegram", True)),
             enable_discord_tcp=bool(data.get("enable_discord_tcp", True)),
             enable_books_forums=bool(data.get("enable_books_forums", True)),
             extra_tcp_domains=[str(d).strip().lower() for d in extra if str(d).strip()],

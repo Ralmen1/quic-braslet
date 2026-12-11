@@ -11,6 +11,7 @@ data class BrasletConfig(
     val enableChatGpt: Boolean = true,
     val enableClaude: Boolean = true,
     val enableInstagram: Boolean = true,
+    val enableTelegram: Boolean = true,
     val enableDiscordTcp: Boolean = true,
     val enableBooksForums: Boolean = true,
     val extraDomains: List<String> = emptyList(),
@@ -24,6 +25,7 @@ data class BrasletConfig(
         if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
         if (enableClaude) out.addAll(SERVICE_CLAUDE)
         if (enableInstagram) out.addAll(SERVICE_INSTAGRAM)
+        if (enableTelegram) out.addAll(SERVICE_TELEGRAM)
         if (enableDiscordTcp) out.addAll(SERVICE_DISCORD_TCP)
         if (enableBooksForums) out.addAll(SERVICE_BOOKS_FORUMS)
         for (raw in extraDomains) {
@@ -48,6 +50,9 @@ data class BrasletConfig(
         val SERVICE_INSTAGRAM = listOf(
             "instagram.com", "cdninstagram.com", "fbcdn.net"
         )
+        val SERVICE_TELEGRAM = listOf(
+            "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me"
+        )
         val SERVICE_DISCORD_TCP = listOf(
             "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"
         )
@@ -69,6 +74,7 @@ data class BrasletConfig(
                 enableChatGpt = p.getBoolean("enable_chatgpt", true),
                 enableClaude = p.getBoolean("enable_claude", true),
                 enableInstagram = p.getBoolean("enable_instagram", true),
+                enableTelegram = p.getBoolean("enable_telegram", true),
                 enableDiscordTcp = p.getBoolean("enable_discord_tcp", true),
                 enableBooksForums = p.getBoolean("enable_books_forums", true),
                 extraDomains = extra,
@@ -86,6 +92,7 @@ data class BrasletConfig(
                 .putBoolean("enable_chatgpt", cfg.enableChatGpt)
                 .putBoolean("enable_claude", cfg.enableClaude)
                 .putBoolean("enable_instagram", cfg.enableInstagram)
+                .putBoolean("enable_telegram", cfg.enableTelegram)
                 .putBoolean("enable_discord_tcp", cfg.enableDiscordTcp)
                 .putBoolean("enable_books_forums", cfg.enableBooksForums)
                 .putString("extra_domains", cfg.extraDomains.joinToString(", "))
@@ -181,6 +188,19 @@ object DomainRouter {
     fun isPostHeaderVideo(host: String): Boolean = domainMatches(host, listOf("googlevideo.com"))
 
     fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+
+    /** Match official Telegram Messenger IPv4 datacenter CIDRs (149.154.160.0/20, 91.108.4-23, 91.108.56.0/22, 95.161.64.0/20). */
+    fun isTelegramDcIp(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        val c = parts[2].toIntOrNull() ?: return false
+        if (a == 149 && b == 154 && c in 160..175) return true
+        if (a == 91 && b == 108 && (c in 4..23 || c in 56..59)) return true
+        if (a == 95 && b == 161 && c in 64..79) return true
+        return false
+    }
 
     fun parseEndpoint(raw: String, defaultPort: Int = 8443): Pair<String, Int>? {
         var s = raw.trim()

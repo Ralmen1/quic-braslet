@@ -23,12 +23,24 @@ class BrasletCoreTest {
         assertTrue(DomainRouter.isTcpBridgeDomain("chatgpt.com", active))
         assertTrue(DomainRouter.isTcpBridgeDomain("claude.ai", active))
         assertTrue(DomainRouter.isTcpBridgeDomain("www.instagram.com", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("t.me", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("web.telegram.org", active))
         assertFalse(DomainRouter.isManagedDomain("ya.ru", active))
         assertFalse(DomainRouter.isManagedDomain("www.google.com", active))
 
-        val noGpt = defaultCfg.copy(enableChatGpt = false, extraDomains = listOf("gemini.google.com"))
+        assertTrue(DomainRouter.isTelegramDcIp("149.154.167.51"))
+        assertTrue(DomainRouter.isTelegramDcIp("149.154.175.53"))
+        assertTrue(DomainRouter.isTelegramDcIp("91.108.56.130"))
+        assertTrue(DomainRouter.isTelegramDcIp("91.108.8.10"))
+        assertTrue(DomainRouter.isTelegramDcIp("95.161.76.100"))
+        assertFalse(DomainRouter.isTelegramDcIp("149.154.159.1"))
+        assertFalse(DomainRouter.isTelegramDcIp("1.1.1.1"))
+        assertFalse(DomainRouter.isTelegramDcIp("not-an-ip"))
+
+        val noGpt = defaultCfg.copy(enableChatGpt = false, enableTelegram = false, extraDomains = listOf("gemini.google.com"))
         val act2 = noGpt.activeTcpBridgeDomains()
         assertFalse(DomainRouter.isTcpBridgeDomain("chatgpt.com", act2))
+        assertFalse(DomainRouter.isTcpBridgeDomain("t.me", act2))
         assertTrue(DomainRouter.isTcpBridgeDomain("claude.ai", act2))
         assertTrue(DomainRouter.isTcpBridgeDomain("gemini.google.com", act2))
         assertEquals("helper.example.com" to 8443, DomainRouter.parseEndpoint("helper.example.com:8443"))
@@ -38,15 +50,26 @@ class BrasletCoreTest {
 
     @Test
     fun testTlsClientHelloSniAndMidSplit() {
-        val host = "rutracker.org"
+        val host = "x.com"
         val rec = buildMinimalTlsClientHelloRecord(host)
         val res = TlsSniParser.parseTlsRecord(rec)
         assertNotNull(res)
         assertEquals(host, res!!.sni)
-        assertTrue(res.sniMidOffset > 0 && res.sniMidOffset < rec.size)
-        val part1 = rec.copyOfRange(0, res.sniMidOffset)
-        val part2 = rec.copyOfRange(res.sniMidOffset, rec.size)
-        assertArrayEquals(rec, part1 + part2)
+        assertTrue(res.sniMidOffset > 5 && res.sniMidOffset < rec.size)
+        val split = TlsSniParser.splitTlsRecordAt(rec, res.sniMidOffset)
+        assertNotNull(split)
+        val (r1, r2) = split!!
+        assertEquals(0x16.toByte(), r1[0])
+        assertEquals(0x16.toByte(), r2[0])
+        val len1 = ((r1[3].toInt() and 0xFF) shl 8) or (r1[4].toInt() and 0xFF)
+        val len2 = ((r2[3].toInt() and 0xFF) shl 8) or (r2[4].toInt() and 0xFF)
+        assertEquals(r1.size - 5, len1)
+        assertEquals(r2.size - 5, len2)
+        // Neither record alone contains the full hostname, yet reassembled payload equals original ClientHello body
+        assertFalse(String(r1, Charsets.ISO_8859_1).contains(host))
+        assertFalse(String(r2, Charsets.ISO_8859_1).contains(host))
+        val reassembledBody = r1.copyOfRange(5, r1.size) + r2.copyOfRange(5, r2.size)
+        assertArrayEquals(rec.copyOfRange(5, rec.size), reassembledBody)
     }
 
     @Test
