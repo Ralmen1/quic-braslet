@@ -13,6 +13,7 @@ import com.quicbraslet.android.R
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.ui.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
@@ -21,9 +22,13 @@ class BrasletVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var router: LocalSocks5Router? = null
+    private var updateThread: Thread? = null
 
     @Volatile
     private var starting = false
+
+    @Volatile
+    private var updateWatcherAlive = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -128,6 +133,7 @@ class BrasletVpnService : VpnService() {
             nm?.notify(NOTIF_ID, buildNotification(title, cfg.mode))
             RuntimeStats.log("[ГОТОВО] $title")
             RuntimeStats.notifyListeners()
+            startUpdateWatcher()
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
             RuntimeStats.lastError = msg
@@ -141,6 +147,34 @@ class BrasletVpnService : VpnService() {
         }
     }
 
+    private fun startUpdateWatcher() {
+        updateWatcherAlive = false
+        try { updateThread?.interrupt() } catch (_: Exception) {}
+        updateWatcherAlive = true
+        val t = Thread({
+            try {
+                // First check shortly after tunnel starts, then every 30 minutes while running
+                Thread.sleep(15_000L)
+                while (updateWatcherAlive) {
+                    val cur = UpdateManager.getCurrentVersion(this)
+                    val info = UpdateManager.checkForUpdate(cur)
+                    UpdateManager.markCheckedNow(this)
+                    if (info != null && !UpdateManager.wasVersionNotified(this, info.version)) {
+                        RuntimeStats.log("[ОБНОВЛЕНИЕ] Доступна новая версия v${info.version}!")
+                        UpdateManager.showUpdateNotification(this, info)
+                        RuntimeStats.notifyListeners()
+                    }
+                    Thread.sleep(30 * 60 * 1000L)
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Exception) {
+            }
+        }, "update-watcher")
+        t.isDaemon = true
+        updateThread = t
+        t.start()
+    }
+
     private fun stopTunnel() {
         stopTunnelInternal(silent = false)
         RuntimeStats.state = RuntimeStats.STATE_OFF
@@ -148,6 +182,9 @@ class BrasletVpnService : VpnService() {
     }
 
     private fun stopTunnelInternal(silent: Boolean) {
+        updateWatcherAlive = false
+        try { updateThread?.interrupt() } catch (_: Exception) {}
+        updateThread = null
         try {
             if (TProxyService.TProxyIsRunning()) {
                 TProxyService.TProxyStopService()

@@ -1,0 +1,415 @@
+package com.quicbraslet.android.core
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import com.quicbraslet.android.R
+import com.quicbraslet.android.ui.MainActivity
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class UpdateInfo(
+    val version: String,
+    val tagName: String,
+    val apkUrl: String,
+    val apkSize: Long,
+    val notes: String,
+    val htmlUrl: String,
+)
+
+object UpdateManager {
+    const val REPO_LATEST_API = "https://api.github.com/repos/Ralmen1/quic-braslet/releases/latest"
+    const val APK_ASSET_NAME = "QuicBraslet-android.apk"
+    const val EXTRA_OPEN_UPDATE = "com.quicbraslet.android.OPEN_UPDATE"
+
+    private const val PREFS_NAME = "quic_braslet_updater"
+    private const val KEY_LAST_NOTIFIED = "last_notified_version"
+    private const val KEY_LAST_CHECK_MS = "last_check_ms"
+    private const val UPDATE_CHANNEL_ID = "quic_braslet_updates"
+    private const val UPDATE_NOTIF_ID = 2002
+
+    @Volatile
+    var latestAvailable: UpdateInfo? = null
+
+    fun normalizeVersion(raw: String): String {
+        return raw.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+').trim()
+    }
+
+    /** Returns > 0 if version a > b, < 0 if a < b, 0 if equal. */
+    fun compareVersions(a: String, b: String): Int {
+        val pa = normalizeVersion(a).split(".").map { it.toIntOrNull() ?: 0 }
+        val pb = normalizeVersion(b).split(".").map { it.toIntOrNull() ?: 0 }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val va = if (i < pa.size) pa[i] else 0
+            val vb = if (i < pb.size) pb[i] else 0
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
+
+    fun getCurrentVersion(context: Context): String {
+        return try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            normalizeVersion(info.versionName ?: "1.2.0")
+        } catch (_: Exception) {
+            "1.2.0"
+        }
+    }
+
+    /**
+     * Pure-Kotlin parser for GitHub Releases /latest JSON (works identically on Android & JVM JUnit tests).
+     */
+    fun parseReleaseJson(json: String, currentVersion: String): UpdateInfo? {
+        val tagName = extractTopJsonString(json, "tag_name") ?: return null
+        val ver = normalizeVersion(tagName)
+        if (ver.isEmpty() || compareVersions(ver, currentVersion) <= 0) return null
+
+        val htmlUrl = extractTopJsonString(json, "html_url")
+            ?: "https://github.com/Ralmen1/quic-braslet/releases/tag/$tagName"
+        val bodyRaw = extractTopJsonString(json, "body") ?: ""
+        val notes = bodyRaw.replace("\r\n", "\n").trim().take(600)
+
+        val assetsIdx = json.indexOf("\"assets\"")
+        if (assetsIdx < 0) return null
+        val arrStart = json.indexOf('[', assetsIdx)
+        if (arrStart < 0) return null
+
+        val apkAsset = findApkAsset(json, arrStart) ?: return null
+        return UpdateInfo(
+            version = ver,
+            tagName = tagName,
+            apkUrl = apkAsset.first,
+            apkSize = apkAsset.second,
+            notes = notes,
+            htmlUrl = htmlUrl,
+        )
+    }
+
+    private fun findApkAsset(json: String, arrStart: Int): Pair<String, Long>? {
+        var pos = arrStart + 1
+        val len = json.length
+        while (pos < len) {
+            val objStart = findNextObjectStart(json, pos)
+            if (objStart < 0) break
+            val objEnd = findMatchingBrace(json, objStart)
+            if (objEnd < 0) break
+            val obj = json.substring(objStart, objEnd + 1)
+            val name = extractTopJsonString(obj, "name") ?: ""
+            if (name.equals(APK_ASSET_NAME, ignoreCase = true) || name.lowercase().endsWith(".apk")) {
+                val url = extractTopJsonString(obj, "browser_download_url")
+                if (!url.isNullOrBlank()) {
+                    val size = extractJsonLong(obj, "size") ?: 0L
+                    return url to size
+                }
+            }
+            pos = objEnd + 1
+        }
+        return null
+    }
+
+    private fun findNextObjectStart(s: String, from: Int): Int {
+        var inStr = false
+        var esc = false
+        var i = from
+        while (i < s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{' -> return i
+                    ']' -> return -1
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun findMatchingBrace(s: String, start: Int): Int {
+        var depth = 0
+        var inStr = false
+        var esc = false
+        var i = start
+        while (i < s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun extractTopJsonString(json: String, key: String): String? {
+        val needle = "\"$key\""
+        var depth = 0
+        var inStr = false
+        var esc = false
+        var i = 0
+        while (i < json.length) {
+            val c = json[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+                i++
+                continue
+            }
+            if (c == '{' || c == '[') {
+                depth++
+                i++
+                continue
+            }
+            if (c == '}' || c == ']') {
+                depth--
+                i++
+                continue
+            }
+            if (c == '"' && depth == 1 && json.startsWith(needle, i)) {
+                var p = i + needle.length
+                while (p < json.length && json[p].isWhitespace()) p++
+                if (p < json.length && json[p] == ':') {
+                    p++
+                    while (p < json.length && json[p].isWhitespace()) p++
+                    if (p < json.length && json[p] == '"') {
+                        return readJsonString(json, p)
+                    }
+                }
+            }
+            if (c == '"') inStr = true
+            i++
+        }
+        return null
+    }
+
+    private fun extractJsonLong(json: String, key: String): Long? {
+        val needle = "\"$key\""
+        val idx = json.indexOf(needle)
+        if (idx < 0) return null
+        var p = idx + needle.length
+        while (p < json.length && (json[p].isWhitespace() || json[p] == ':')) p++
+        val start = p
+        while (p < json.length && json[p].isDigit()) p++
+        if (p == start) return null
+        return json.substring(start, p).toLongOrNull()
+    }
+
+    private fun readJsonString(s: String, quotePos: Int): String {
+        val sb = StringBuilder()
+        var i = quotePos + 1
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                val n = s[i + 1]
+                when (n) {
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    '/' -> { sb.append('/'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'u' -> {
+                        if (i + 6 <= s.length) {
+                            val code = s.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) sb.append(code.toChar())
+                            i += 6
+                        } else {
+                            i += 2
+                        }
+                    }
+                    else -> { sb.append(n); i += 2 }
+                }
+            } else if (c == '"') {
+                break
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    fun checkForUpdate(currentVersion: String, timeoutMs: Int = 8000): UpdateInfo? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(REPO_LATEST_API).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "QuicBraslet-Android/$currentVersion")
+            }
+            if (conn.responseCode != 200) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val info = parseReleaseJson(body, currentVersion)
+            if (info != null) latestAvailable = info
+            info
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun shouldThrottleAutoCheck(context: Context, minIntervalMs: Long = 15 * 60 * 1000L): Boolean {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val last = p.getLong(KEY_LAST_CHECK_MS, 0L)
+        return (System.currentTimeMillis() - last) < minIntervalMs
+    }
+
+    fun markCheckedNow(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
+            .apply()
+    }
+
+    fun wasVersionNotified(context: Context, version: String): Boolean {
+        val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return p.getString(KEY_LAST_NOTIFIED, "") == version
+    }
+
+    fun markVersionNotified(context: Context, version: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_NOTIFIED, version)
+            .apply()
+    }
+
+    fun showUpdateNotification(context: Context, info: UpdateInfo) {
+        try {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    UPDATE_CHANNEL_ID,
+                    "Обновления QuicBraslet",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_UPDATE, true)
+            }
+            val pi = PendingIntent.getActivity(
+                context, 2002, openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val sizeMb = if (info.apkSize > 0) String.format(" (%.1f МБ)", info.apkSize / 1048576.0) else ""
+            val notif = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notif)
+                .setContentTitle("Доступно обновление QuicBraslet v${info.version}")
+                .setContentText("Нажми, чтобы скачать и установить новую версию$sizeMb.")
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .addAction(0, "Обновить", pi)
+                .build()
+            nm.notify(UPDATE_NOTIF_ID, notif)
+            markVersionNotified(context, info.version)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun downloadApk(
+        info: UpdateInfo,
+        destDir: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ): File {
+        if (!destDir.exists()) destDir.mkdirs()
+        // Clean old cached APKs
+        destDir.listFiles()?.forEach { f ->
+            if (f.name.endsWith(".apk") || f.name.endsWith(".part")) {
+                try { f.delete() } catch (_: Exception) {}
+            }
+        }
+        val finalFile = File(destDir, "QuicBraslet-${info.version}.apk")
+        val partFile = File(destDir, "QuicBraslet-${info.version}.apk.part")
+
+        var urlStr = info.apkUrl
+        var conn: HttpURLConnection? = null
+        try {
+            var redirects = 0
+            while (redirects < 6) {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12000
+                    readTimeout = 20000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", "QuicBraslet-Android-Updater")
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location") ?: throw IllegalStateException("Пустой redirect Location")
+                    conn.disconnect()
+                    urlStr = loc
+                    redirects++
+                    continue
+                }
+                if (code != 200) {
+                    throw IllegalStateException("GitHub вернул HTTP $code при загрузке APK.")
+                }
+                break
+            }
+            val activeConn = conn ?: throw IllegalStateException("Не удалось подключиться к GitHub.")
+            val total = activeConn.contentLengthLong.takeIf { it > 0 } ?: info.apkSize
+            BufferedInputStream(activeConn.inputStream, 32768).use { inp ->
+                FileOutputStream(partFile).use { out ->
+                    val buf = ByteArray(32768)
+                    var got = 0L
+                    var lastReport = 0L
+                    while (true) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                        got += r
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 120L || got == total) {
+                            lastReport = now
+                            onProgress(got, total)
+                        }
+                    }
+                    out.flush()
+                    onProgress(got, maxOf(total, got))
+                }
+            }
+            // Sanity check ZIP/APK magic header ("PK\x03\x04")
+            val hdr = ByteArray(4)
+            partFile.inputStream().use { it.read(hdr) }
+            if (hdr[0] != 0x50.toByte() || hdr[1] != 0x4B.toByte()) {
+                partFile.delete()
+                throw IllegalStateException("Скачанный файл повреждён (не APK).")
+            }
+            if (!partFile.renameTo(finalFile)) {
+                partFile.copyTo(finalFile, overwrite = true)
+                partFile.delete()
+            }
+            return finalFile
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+}

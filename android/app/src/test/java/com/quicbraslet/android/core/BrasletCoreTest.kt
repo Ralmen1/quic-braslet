@@ -124,6 +124,45 @@ class BrasletCoreTest {
         assertEquals("www.youtube.com", r.extractSni())
     }
 
+    @Test
+    fun testUpdateManagerVersionAndReleaseJson() {
+        assertTrue(UpdateManager.compareVersions("v1.2.1", "1.2.0") > 0)
+        assertTrue(UpdateManager.compareVersions("1.10.0", "1.2.9") > 0)
+        assertEquals(0, UpdateManager.compareVersions("v1.2.0", "1.2.0"))
+        assertTrue(UpdateManager.compareVersions("1.1.9", "1.2.0") < 0)
+
+        val ghJson = """
+            {
+              "tag_name": "v1.3.0",
+              "html_url": "https://github.com/Ralmen1/quic-braslet/releases/tag/v1.3.0",
+              "author": { "login": "Ralmen1", "name": "NestedName" },
+              "body": "Line 1\nLine 2",
+              "assets": [
+                {
+                  "name": "QuicBraslet-windows-x64.zip",
+                  "size": 40000000,
+                  "uploader": { "login": "github-actions[bot]" },
+                  "browser_download_url": "https://github.com/Ralmen1/quic-braslet/releases/download/v1.3.0/QuicBraslet-windows-x64.zip"
+                },
+                {
+                  "name": "QuicBraslet-android.apk",
+                  "size": 11200000,
+                  "uploader": { "login": "github-actions[bot]" },
+                  "browser_download_url": "https://github.com/Ralmen1/quic-braslet/releases/download/v1.3.0/QuicBraslet-android.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val upd = UpdateManager.parseReleaseJson(ghJson, "1.2.0")
+        assertNotNull(upd)
+        assertEquals("1.3.0", upd!!.version)
+        assertEquals(11200000L, upd.apkSize)
+        assertTrue(upd.apkUrl.endsWith("QuicBraslet-android.apk"))
+        assertTrue(upd.notes.contains("Line 1\nLine 2"))
+        assertNull(UpdateManager.parseReleaseJson(ghJson, "1.3.0"))
+    }
+
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
         val hb = host.toByteArray(Charsets.US_ASCII)
         val sniExt = ByteArrayOutputStream().apply {

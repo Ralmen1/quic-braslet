@@ -6,6 +6,8 @@ import ctypes
 import sys
 import threading
 import time
+import webbrowser
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
@@ -24,6 +26,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -35,6 +38,7 @@ from .app_icon import make_qicon
 from .config import AppConfig, load_config, parse_endpoint, save_config
 from .engine import BrasletEngine
 from .relay_client import test_helper_connection
+from .updater import UpdateInfo, check_for_update, download_update_zip, stage_and_launch_windows_updater
 
 MUTEX_NAME = "Global\\QuicBrasletOpenSourceSingleInstance"
 
@@ -72,6 +76,24 @@ QFrame#MetricCard {
     background-color: #161B22;
     border: 1px solid #262C36;
     border-radius: 12px;
+}
+QFrame#UpdateBanner {
+    background-color: #0F2937;
+    border: 1px solid #22D3EE;
+    border-radius: 12px;
+}
+QProgressBar {
+    background-color: #0D1117;
+    border: 1px solid #30363D;
+    border-radius: 6px;
+    height: 14px;
+    text-align: center;
+    color: #F0F6FC;
+    font-size: 11px;
+}
+QProgressBar::chunk {
+    background-color: #22D3EE;
+    border-radius: 5px;
 }
 QLabel#AppTitle {
     font-size: 20px;
@@ -434,6 +456,38 @@ class EngineSignals(QObject):
     log_line = pyqtSignal(str)
     ready = pyqtSignal(str)
     error = pyqtSignal(str)
+    update_checked = pyqtSignal(object, bool)
+    update_progress = pyqtSignal(int, int)
+    update_downloaded = pyqtSignal(str)
+    update_failed = pyqtSignal(str)
+
+
+class UpdateProgressDialog(QDialog):
+    def __init__(self, version: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Обновление {APP_TITLE} v{version}")
+        self.setFixedWidth(380)
+        self.setModal(True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+        self.lbl = QLabel(f"Скачиваю QuicBraslet v{version}...")
+        self.lbl.setObjectName("ModeDesc")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        lay.addWidget(self.lbl)
+        lay.addWidget(self.bar)
+
+    def set_progress(self, got: int, total: int) -> None:
+        if total > 0:
+            pct = max(0, min(100, int(got * 100 / total)))
+            self.bar.setRange(0, 100)
+            self.bar.setValue(pct)
+            self.lbl.setText(f"Скачивание: {got / 1048576:.1f} / {total / 1048576:.1f} МБ ({pct}%)")
+        else:
+            self.bar.setRange(0, 0)
+            self.lbl.setText(f"Скачивание: {got / 1048576:.1f} МБ...")
 
 
 class QuicBrasletWindow(QMainWindow):
@@ -448,11 +502,18 @@ class QuicBrasletWindow(QMainWindow):
         self.engine: BrasletEngine | None = None
         self._tray_hint_shown = False
         self._quitting = False
+        self._available_update: UpdateInfo | None = None
+        self._notified_update_ver: str = ""
+        self._update_dlg: UpdateProgressDialog | None = None
 
         self.signals = EngineSignals()
         self.signals.log_line.connect(self._append_log)
         self.signals.ready.connect(self._on_engine_ready)
         self.signals.error.connect(self._on_engine_error)
+        self.signals.update_checked.connect(self._on_update_checked)
+        self.signals.update_progress.connect(self._on_update_progress)
+        self.signals.update_downloaded.connect(self._on_update_downloaded)
+        self.signals.update_failed.connect(self._on_update_failed)
 
         self._build_ui()
         self._build_tray()
@@ -463,6 +524,13 @@ class QuicBrasletWindow(QMainWindow):
         self.stat_timer.setInterval(750)
         self.stat_timer.timeout.connect(self._poll_stats)
         self.stat_timer.start()
+
+        # Automatic update checks: 3s after startup and every 30 minutes (works even while minimized to tray)
+        QTimer.singleShot(3000, lambda: self._check_updates_async(manual=False))
+        self.update_timer = QTimer(self)
+        self.update_timer.setInterval(30 * 60 * 1000)
+        self.update_timer.timeout.connect(lambda: self._check_updates_async(manual=False))
+        self.update_timer.start()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -485,12 +553,34 @@ class QuicBrasletWindow(QMainWindow):
         title_row.addWidget(lbl_title)
         title_row.addWidget(lbl_ver)
         title_row.addStretch()
+        self.btn_check_update = QPushButton("Обновления")
+        self.btn_check_update.setObjectName("GhostBtn")
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_update.clicked.connect(lambda: self._check_updates_async(manual=True))
+        title_row.addWidget(self.btn_check_update)
         lbl_sub = QLabel("Open-source движок: Локальный DPI + QUIC Connection Migration")
         lbl_sub.setObjectName("AppSub")
         hdr_left.addLayout(title_row)
         hdr_left.addWidget(lbl_sub)
         hdr.addLayout(hdr_left)
         main.addLayout(hdr)
+
+        # Auto-Update Banner (hidden until a newer GitHub release is available)
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
+        ub_lay = QHBoxLayout(self.update_banner)
+        ub_lay.setContentsMargins(12, 8, 12, 8)
+        ub_lay.setSpacing(8)
+        self.lbl_update_banner = QLabel("")
+        self.lbl_update_banner.setStyleSheet("color: #A5F3FC; font-weight: 600; font-size: 12px;")
+        self.btn_install_update = QPushButton("Обновить сейчас")
+        self.btn_install_update.setObjectName("PrimaryBtn")
+        self.btn_install_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_install_update.clicked.connect(self._prompt_and_install_update)
+        ub_lay.addWidget(self.lbl_update_banner, 1)
+        ub_lay.addWidget(self.btn_install_update)
+        self.update_banner.setVisible(False)
+        main.addWidget(self.update_banner)
 
         # Mode Selector Card
         mode_card = QFrame()
@@ -644,12 +734,18 @@ class QuicBrasletWindow(QMainWindow):
         menu.addAction(act_online)
 
         menu.addSeparator()
+        act_upd = QAction("Проверить обновления", self)
+        act_upd.triggered.connect(lambda: self._check_updates_async(manual=True))
+        menu.addAction(act_upd)
+
+        menu.addSeparator()
         act_exit = QAction("Выход", self)
         act_exit.triggered.connect(self.quit_app)
         menu.addAction(act_exit)
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -675,11 +771,124 @@ class QuicBrasletWindow(QMainWindow):
         self.activateWindow()
         self.raise_()
 
+    def _recalc_height(self) -> None:
+        h = 590
+        if self.update_banner.isVisible():
+            h += 54
+        if self.log_box.isVisible():
+            h += 180
+        self.setFixedHeight(h)
+
     def _toggle_log(self) -> None:
         vis = not self.log_box.isVisible()
         self.log_box.setVisible(vis)
         self.btn_log_toggle.setText("Скрыть" if vis else "Журнал")
-        self.setFixedHeight(770 if vis else 590)
+        self._recalc_height()
+
+    def _on_tray_message_clicked(self) -> None:
+        if self._available_update is not None:
+            self._restore_from_tray()
+            self._prompt_and_install_update()
+
+    def _check_updates_async(self, manual: bool = False) -> None:
+        if manual:
+            self.btn_check_update.setEnabled(False)
+            self.btn_check_update.setText("Проверка...")
+
+        def _worker() -> None:
+            info = check_for_update(APP_VERSION)
+            self.signals.update_checked.emit(info, manual)
+
+        threading.Thread(target=_worker, daemon=True, name="update-check").start()
+
+    def _on_update_checked(self, info: UpdateInfo | None, manual: bool) -> None:
+        self.btn_check_update.setEnabled(True)
+        self.btn_check_update.setText("Обновления")
+        if info is None:
+            if manual:
+                QMessageBox.information(self, APP_TITLE, f"Установлена последняя версия v{APP_VERSION}.")
+            return
+
+        self._available_update = info
+        self.lbl_update_banner.setText(f"Доступно обновление v{info.version}")
+        self.update_banner.setVisible(True)
+        self._recalc_height()
+        self._append_log(f"[ОБНОВЛЕНИЕ] Найдена новая версия v{info.version} (текущая v{APP_VERSION}).")
+
+        first_time = info.version != self._notified_update_ver
+        if first_time:
+            self._notified_update_ver = info.version
+            self.tray.showMessage(
+                f"Доступно обновление {APP_TITLE} v{info.version}",
+                "Нажми здесь, чтобы скачать и установить новую версию.",
+                QSystemTrayIcon.MessageIcon.Information,
+                8000,
+            )
+        if manual or (first_time and self.isVisible()):
+            self._prompt_and_install_update()
+
+    def _prompt_and_install_update(self) -> None:
+        info = self._available_update
+        if info is None:
+            return
+        size_mb = f"{info.zip_size / 1048576:.1f} МБ" if info.zip_size > 0 else "ZIP"
+        msg = f"Доступна новая версия QuicBraslet v{info.version} (установлена v{APP_VERSION}).\nРазмер: {size_mb}."
+        if info.notes:
+            msg += f"\n\nЧто нового:\n{info.notes}"
+        if getattr(sys, "frozen", False):
+            msg += "\n\nСкачать обновление и автоматически перезапустить приложение?"
+        else:
+            msg += "\n\nОткрыть страницу релиза в браузере?"
+
+        reply = QMessageBox.question(
+            self,
+            f"Обновление v{info.version}",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if not getattr(sys, "frozen", False):
+            webbrowser.open(info.html_url)
+            return
+
+        self._update_dlg = UpdateProgressDialog(info.version, self)
+        self._update_dlg.show()
+
+        def _download_worker() -> None:
+            try:
+                zip_path = download_update_zip(
+                    info,
+                    progress_cb=lambda got, total: self.signals.update_progress.emit(got, total),
+                )
+                self.signals.update_downloaded.emit(str(zip_path))
+            except Exception as e:
+                self.signals.update_failed.emit(str(e))
+
+        threading.Thread(target=_download_worker, daemon=True, name="update-download").start()
+
+    def _on_update_progress(self, got: int, total: int) -> None:
+        if self._update_dlg is not None:
+            self._update_dlg.set_progress(got, total)
+
+    def _on_update_downloaded(self, zip_path_str: str) -> None:
+        if self._update_dlg is not None:
+            self._update_dlg.close()
+            self._update_dlg = None
+        try:
+            self._stop_engine()
+            stage_and_launch_windows_updater(Path(zip_path_str))
+            self.quit_app()
+        except Exception as e:
+            QMessageBox.critical(self, f"{APP_TITLE} - Ошибка обновления", str(e))
+
+    def _on_update_failed(self, err: str) -> None:
+        if self._update_dlg is not None:
+            self._update_dlg.close()
+            self._update_dlg = None
+        QMessageBox.warning(self, f"{APP_TITLE} - Ошибка загрузки", f"Не удалось скачать обновление:\n{err}")
 
     def _open_settings(self) -> bool:
         dlg = ServerSettingsDialog(self.cfg, self)

@@ -7,11 +7,13 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,6 +22,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,11 +30,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.HelperRelayClient
 import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.core.UpdateInfo
+import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.vpn.BrasletVpnService
+import java.io.File
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -60,8 +67,27 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLogToggle: Button
     private lateinit var logScroll: ScrollView
     private lateinit var lblLogs: TextView
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var lblUpdateBanner: TextView
 
     private var logVisible = false
+    private var updateDialogOpen = false
+    private var pendingInstallApk: File? = null
+    private lateinit var currentVersion: String
+
+    private val installPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists()) {
+            if (packageManager.canRequestPackageInstalls()) {
+                pendingInstallApk = null
+                launchApkInstaller(apk)
+            } else {
+                Toast.makeText(this, "Разреши установку для QuicBraslet и нажми «Обновить» ещё раз.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -91,6 +117,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cfg = BrasletConfig.load(this)
+        currentVersion = UpdateManager.getCurrentVersion(this)
         setContentView(buildRootView())
         RuntimeStats.addListener(statsListener)
         refreshUi()
@@ -100,11 +127,31 @@ class MainActivity : AppCompatActivity() {
         ) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+
+        val fromNotif = intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false) == true
+        checkUpdatesAsync(manual = false, forceDialog = fromNotif)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false)) {
+            val cached = UpdateManager.latestAvailable
+            if (cached != null) {
+                showUpdateDialog(cached)
+            } else {
+                checkUpdatesAsync(manual = true, forceDialog = true)
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         handler.post(tickRunnable)
+        refreshUpdateBanner()
+        if (!UpdateManager.shouldThrottleAutoCheck(this)) {
+            checkUpdatesAsync(manual = false, forceDialog = false)
+        }
     }
 
     override fun onPause() {
@@ -153,7 +200,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         }
         val badge = TextView(this).apply {
-            text = "v1.1.2"
+            text = "v$currentVersion"
             setTextColor(Color.parseColor("#79C0FF"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
@@ -163,18 +210,66 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(10) }
+            setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
+        }
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val btnCheckUpd = TextView(this).apply {
+            text = "Обновления"
+            setTextColor(Color.parseColor("#8B949E"))
+            textSize = 11.5f
+            background = roundedBg("#161B22", "#30363D", 8)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
         }
         hdrRow.addView(title)
         hdrRow.addView(badge)
+        hdrRow.addView(spacer)
+        hdrRow.addView(btnCheckUpd)
         root.addView(hdrRow)
 
         val subtitle = TextView(this).apply {
             text = "Android (без root): Локальный SNI + QUIC Connection Migration"
             setTextColor(Color.parseColor("#8B949E"))
             textSize = 12f
-            setPadding(0, dp(4), 0, dp(14))
+            setPadding(0, dp(4), 0, dp(12))
         }
         root.addView(subtitle)
+
+        // Auto-Update Banner (hidden until a newer GitHub release is detected)
+        updateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg("#0F2937", "#22D3EE", 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+            setOnClickListener {
+                UpdateManager.latestAvailable?.let { showUpdateDialog(it) }
+            }
+        }
+        lblUpdateBanner = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#A5F3FC"))
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnBannerUpd = TextView(this).apply {
+            text = "Обновить"
+            setTextColor(Color.parseColor("#0D1117"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            background = roundedBg("#22D3EE", "#22D3EE", 8)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+        updateBanner.addView(lblUpdateBanner)
+        updateBanner.addView(btnBannerUpd)
+        root.addView(updateBanner)
 
         // Mode Card
         val modeCard = LinearLayout(this).apply {
@@ -497,6 +592,156 @@ class MainActivity : AppCompatActivity() {
         if (logVisible) {
             lblLogs.text = RuntimeStats.getLogsText()
             logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        refreshUpdateBanner()
+    }
+
+    private fun refreshUpdateBanner() {
+        val info = UpdateManager.latestAvailable
+        if (info != null && UpdateManager.compareVersions(info.version, currentVersion) > 0) {
+            lblUpdateBanner.text = "Доступно обновление v${info.version}"
+            updateBanner.visibility = View.VISIBLE
+        } else {
+            updateBanner.visibility = View.GONE
+        }
+    }
+
+    private fun checkUpdatesAsync(manual: Boolean, forceDialog: Boolean) {
+        if (manual) {
+            Toast.makeText(this, "Проверяю обновления...", Toast.LENGTH_SHORT).show()
+        }
+        Thread {
+            val info = UpdateManager.checkForUpdate(currentVersion)
+            UpdateManager.markCheckedNow(this)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                refreshUpdateBanner()
+                if (info != null) {
+                    val isNewNotification = !UpdateManager.wasVersionNotified(this, info.version)
+                    if (isNewNotification) {
+                        UpdateManager.showUpdateNotification(this, info)
+                    }
+                    if (forceDialog || manual || isNewNotification) {
+                        showUpdateDialog(info)
+                    }
+                } else if (manual) {
+                    Toast.makeText(this, "Установлена последняя версия v$currentVersion", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        if (updateDialogOpen || isFinishing || isDestroyed) return
+        updateDialogOpen = true
+        val sizeStr = if (info.apkSize > 0) String.format(Locale.US, "%.1f МБ", info.apkSize / 1048576.0) else "APK"
+        val msg = buildString {
+            append("Найдена новая версия QuicBraslet: v").append(info.version)
+            append(" (сейчас v").append(currentVersion).append(").\n")
+            append("Размер: ").append(sizeStr)
+            if (info.notes.isNotBlank()) {
+                append("\n\nЧто нового:\n").append(info.notes)
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Доступно обновление v${info.version}")
+            .setMessage(msg)
+            .setOnDismissListener { updateDialogOpen = false }
+            .setNegativeButton("Позже", null)
+            .setPositiveButton("Обновить сейчас") { _, _ ->
+                startApkDownloadAndInstall(info)
+            }
+            .show()
+    }
+
+    private fun startApkDownloadAndInstall(info: UpdateInfo) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(12))
+        }
+        val lblProg = TextView(this).apply {
+            text = "Подключаюсь к GitHub..."
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = true
+        }
+        box.addView(lblProg)
+        box.addView(bar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Загрузка v${info.version}")
+            .setView(box)
+            .setCancelable(false)
+            .create()
+        dlg.show()
+
+        Thread {
+            try {
+                val updatesDir = File(cacheDir, "updates")
+                val apkFile = UpdateManager.downloadApk(info, updatesDir) { got, total ->
+                    handler.post {
+                        if (total > 0) {
+                            val pct = ((got * 100L) / total).toInt().coerceIn(0, 100)
+                            bar.isIndeterminate = false
+                            bar.progress = pct
+                            lblProg.text = String.format(
+                                Locale.US,
+                                "Скачивание: %.1f / %.1f МБ (%d%%)",
+                                got / 1048576.0, total / 1048576.0, pct
+                            )
+                        } else {
+                            lblProg.text = String.format(Locale.US, "Скачивание: %.1f МБ...", got / 1048576.0)
+                        }
+                    }
+                }
+                handler.post {
+                    try { dlg.dismiss() } catch (_: Exception) {}
+                    installDownloadedApk(apkFile)
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    try { dlg.dismiss() } catch (_: Exception) {}
+                    Toast.makeText(this, "Ошибка загрузки: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun installDownloadedApk(apkFile: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            AlertDialog.Builder(this)
+                .setTitle("Разрешить установку обновлений")
+                .setMessage("Чтобы QuicBraslet обновлялся сам, включи «Разрешение на установку» для этого приложения и вернись назад.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Открыть настройки") { _, _ ->
+                    val i = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    installPermLauncher.launch(i)
+                }
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Не удалось запустить установщик: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 

@@ -356,7 +356,45 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
     assert "claude.ai" in act and "gemini.google.com" in act
     e_on = eng.BrasletEngine(cfg_on)
     assert e_on._build_dns_reply_if_boosted(qa_yt) is not None
-    print("[PASS] 9/9 Dual-mode BrasletEngine DNS/stats, service toggles & GUI helpers")
+    print("[PASS] 9/10 Dual-mode BrasletEngine DNS/stats, service toggles & GUI helpers")
+
+
+def test_windows_auto_updater() -> None:
+    import tempfile, zipfile
+    from src import updater
+
+    assert updater.is_newer_version("v1.2.1", "1.2.0")
+    assert updater.is_newer_version("1.10.0", "1.2.9")
+    assert not updater.is_newer_version("v1.2.0", "1.2.0")
+    assert not updater.is_newer_version("1.1.9", "1.2.0")
+
+    sample = {
+        "tag_name": "v1.3.0",
+        "html_url": "https://github.com/Ralmen1/quic-braslet/releases/tag/v1.3.0",
+        "body": "Новые улучшения",
+        "assets": [
+            {"name": "QuicBraslet-android.apk", "size": 10800000, "browser_download_url": "https://example.com/app.apk"},
+            {"name": "QuicBraslet-windows-x64.zip", "size": 39000000, "browser_download_url": "https://example.com/win.zip"},
+        ],
+    }
+    info = updater.parse_release_payload(sample, current_version="1.2.0")
+    assert info is not None and info.version == "1.3.0" and info.zip_url.endswith("win.zip")
+    assert updater.parse_release_payload(sample, current_version="1.3.0") is None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        zpath = tmp / "update.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("QuicBraslet.exe", b"MZtest")
+            zf.writestr("_internal/data.txt", b"ok")
+        payload_dir = updater.extract_update_safely(zpath, tmp / "stage")
+        assert (payload_dir / "QuicBraslet.exe").exists()
+        bat = updater.write_windows_update_script(
+            payload_dir, tmp / "app", tmp / "app" / "QuicBraslet.exe", 99999, tmp / "stage", tmp / "apply.bat"
+        )
+        bat_txt = bat.read_text(encoding="utf-8")
+        assert "robocopy" in bat_txt and "QuicBraslet.exe" in bat_txt
+    print("[PASS] 10/10 Windows auto-updater semver, release JSON, safe ZIP extract & update script")
 
 
 if __name__ == "__main__":
@@ -369,4 +407,5 @@ if __name__ == "__main__":
     test_live_helper_quic_mux_and_auth()
     test_live_helper_tcp_sni_bridge()
     test_gui_and_dual_mode_engine_helpers()
-    print("\nALL 9 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_windows_auto_updater()
+    print("\nALL 10 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
