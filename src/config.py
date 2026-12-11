@@ -17,14 +17,24 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "openai.com",
         "oaistatic.com",
         "oaiusercontent.com",
-        "auth0.openai.com",
+        "cdn.auth0.com",
         "challenges.cloudflare.com",
     ),
     "claude": (
         "claude.ai",
         "claude.com",
         "anthropic.com",
+        "claudeusercontent.com",
         "challenges.cloudflare.com",
+    ),
+    "ai_extra": (
+        "gemini.google.com",
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "proactivebackend-pa.googleapis.com",
+        "grok.com",
+        "x.ai",
     ),
     "instagram": (
         "instagram.com",
@@ -81,6 +91,8 @@ class AppConfig:
             out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
         if self.enable_claude:
             out.extend(SERVICE_DOMAIN_GROUPS["claude"])
+        if self.enable_chatgpt or self.enable_claude:
+            out.extend(SERVICE_DOMAIN_GROUPS["ai_extra"])
         if self.enable_instagram:
             out.extend(SERVICE_DOMAIN_GROUPS["instagram"])
         if self.enable_telegram:
@@ -94,6 +106,16 @@ class AppConfig:
             if clean:
                 out.append(clean)
         # Preserve order, deduplicate
+        return tuple(dict.fromkeys(out))
+
+    def active_public_ai_domains(self) -> tuple[str, ...]:
+        out: list[str] = []
+        if self.enable_chatgpt:
+            out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
+        if self.enable_claude:
+            out.extend(SERVICE_DOMAIN_GROUPS["claude"])
+        if self.enable_chatgpt or self.enable_claude:
+            out.extend(SERVICE_DOMAIN_GROUPS["ai_extra"])
         return tuple(dict.fromkeys(out))
 
 

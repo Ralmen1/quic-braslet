@@ -333,7 +333,7 @@ class ServerSettingsDialog(QDialog):
         self.btn_ping.setObjectName("GhostBtn")
         self.btn_ping.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ping.clicked.connect(self._run_ping)
-        self.btn_public = QPushButton("Встроенный QUIC")
+        self.btn_public = QPushButton("Встроенный (QUIC+ИИ)")
         self.btn_public.setObjectName("GhostBtn")
         self.btn_public.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_public.clicked.connect(self._fill_public_helper)
@@ -952,13 +952,13 @@ class QuicBrasletWindow(QMainWindow):
             b.style().unpolish(b)
             b.style().polish(b)
         self.lbl_mode_desc.setText(
-            "Встроенный публичный QUIC-помощник (64 КБ лимит): YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую (+ локальный TCP). Для ChatGPT/Claude укажи свой сервер."
+            "YouTube, RuTracker, Discord и X идут на 95-98% напрямую; ChatGPT, Claude, Gemini и Grok — через встроенный EU-мост; Instagram/Flibusta — локально."
             if (mode == "online" and self.cfg.is_using_public_helper())
             else MODE_INFO[mode]["desc"]
         )
         if mode == "online":
             if self.cfg.is_using_public_helper():
-                self.lbl_server_badge.setText("Публичный QUIC-сервер (встроен)")
+                self.lbl_server_badge.setText("Встроенный сервер (QUIC + ИИ)")
             elif self.cfg.has_online_server():
                 self.lbl_server_badge.setText(f"Помощник: {self.cfg.eu_endpoint}")
             else:

@@ -520,12 +520,12 @@ class MainActivity : AppCompatActivity() {
             btnLocal.background = roundedBg("#0D1117", "#30363D", 10)
             btnLocal.setTextColor(Color.parseColor("#8B949E"))
             lblServerBadge.text = when {
-                cfg.isUsingPublicHelper() -> "Публичный QUIC-сервер (встроен)"
+                cfg.isUsingPublicHelper() -> "Встроенный сервер (QUIC + ИИ)"
                 cfg.hasOnlineServer() -> "Помощник: ${cfg.euEndpoint}"
                 else -> "Нажми «Сайты и сервер»"
             }
             lblModeDesc.text = if (cfg.isUsingPublicHelper()) {
-                "Встроенный QUIC-помощник (64 КБ лимит): YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP (+ локальный TCP для Instagram/Telegram). Для ChatGPT/Claude укажи свой сервер."
+                "YouTube, RuTracker, Discord и X идут на 95-98% напрямую; ChatGPT, Claude, Gemini и Grok — через встроенный EU-мост; Instagram и Telegram — локально."
             } else {
                 "YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP. " +
                     "ChatGPT, Claude, Instagram, Telegram, Flibusta и Discord работают через твой сервер-помощник."
@@ -862,7 +862,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(pingRow)
 
         val btnUsePublic = Button(this).apply {
-            text = "Вернуть встроенный публичный QUIC-сервер"
+            text = "Вернуть встроенный сервер (QUIC + ИИ)"
             isAllCaps = false
             textSize = 11.5f
             setTextColor(Color.parseColor("#79C0FF"))
@@ -874,7 +874,7 @@ class MainActivity : AppCompatActivity() {
                 inToken.setText(BrasletConfig.PUBLIC_QUIC_TOKEN)
                 chkTls.isChecked = true
                 lblPing.setTextColor(Color.parseColor("#79C0FF"))
-                lblPing.text = "Подставлен публичный QUIC-помощник"
+                lblPing.text = "Подставлен встроенный сервер (QUIC + ИИ)"
             }
         }
         box.addView(btnUsePublic)

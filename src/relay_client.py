@@ -307,6 +307,7 @@ class TokenSniBridge:
         log_cb: Any = None,
         relay_resolver: TokenRelayClient | None = None,
         tcp_bridge_disabled: bool = False,
+        bridge_domains: tuple[str, ...] | None = None,
     ) -> None:
         self.listen_ip = listen_ip
         self.helper_host = helper_host
@@ -316,6 +317,7 @@ class TokenSniBridge:
         self._log_cb = log_cb
         self._relay_resolver = relay_resolver
         self.tcp_bridge_disabled = tcp_bridge_disabled
+        self._bridge_domains = tuple(d.lower().lstrip(".") for d in bridge_domains) if bridge_domains is not None else None
         self._socks_list: list[socket.socket] = []
         self._running = False
         self.total_conns = 0
@@ -421,7 +423,12 @@ class TokenSniBridge:
                 if not target_host:
                     return
 
-            use_local_fallback = self.tcp_bridge_disabled
+            allow_bridge = not self.tcp_bridge_disabled
+            if allow_bridge and self._bridge_domains is not None:
+                h = target_host.lower().rstrip(".")
+                allow_bridge = any(h == d or h.endswith("." + d) for d in self._bridge_domains)
+
+            use_local_fallback = not allow_bridge
             resolved_ip = ""
             if not use_local_fallback:
                 up = _connect_helper_socket(self.helper_host, self.helper_port, use_tls=self.use_tls, timeout=8.0)
@@ -430,8 +437,9 @@ class TokenSniBridge:
                 resp = _recv_line(up)
                 if resp.startswith("OK"):
                     resolved_ip = resp.split(" ", 1)[1] if " " in resp else ""
-                elif "TCP_BRIDGE_DISABLED" in resp:
-                    self.tcp_bridge_disabled = True
+                elif "TCP_BRIDGE_DISABLED" in resp or "DOMAIN_FORBIDDEN" in resp:
+                    if "TCP_BRIDGE_DISABLED" in resp:
+                        self.tcp_bridge_disabled = True
                     use_local_fallback = True
                     try:
                         up.close()

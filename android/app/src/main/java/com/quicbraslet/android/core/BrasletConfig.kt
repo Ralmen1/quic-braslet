@@ -28,6 +28,7 @@ data class BrasletConfig(
         val out = LinkedHashSet<String>()
         if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
         if (enableClaude) out.addAll(SERVICE_CLAUDE)
+        if (enableChatGpt || enableClaude) out.addAll(SERVICE_AI_EXTRA)
         if (enableInstagram) out.addAll(SERVICE_INSTAGRAM)
         if (enableTelegram) out.addAll(SERVICE_TELEGRAM)
         if (enableDiscordTcp) out.addAll(SERVICE_DISCORD_TCP)
@@ -36,6 +37,15 @@ data class BrasletConfig(
             val clean = raw.trim().lowercase().trimStart('.')
             if (clean.isNotEmpty()) out.add(clean)
         }
+        return out
+    }
+
+    /** Domains allowed through the built-in public helper's strict AI-only TCP_BRIDGE allowlist. */
+    fun activePublicAiDomains(): Set<String> {
+        val out = LinkedHashSet<String>()
+        if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
+        if (enableClaude) out.addAll(SERVICE_CLAUDE)
+        if (enableChatGpt || enableClaude) out.addAll(SERVICE_AI_EXTRA)
         return out
     }
 
@@ -49,10 +59,15 @@ data class BrasletConfig(
 
         val SERVICE_CHATGPT = listOf(
             "chatgpt.com", "openai.com", "oaistatic.com",
-            "oaiusercontent.com", "auth0.openai.com", "challenges.cloudflare.com"
+            "oaiusercontent.com", "cdn.auth0.com", "challenges.cloudflare.com"
         )
         val SERVICE_CLAUDE = listOf(
-            "claude.ai", "claude.com", "anthropic.com", "challenges.cloudflare.com"
+            "claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com", "challenges.cloudflare.com"
+        )
+        val SERVICE_AI_EXTRA = listOf(
+            "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+            "alkalimakersuite-pa.clients6.google.com", "proactivebackend-pa.googleapis.com",
+            "grok.com", "x.ai"
         )
         val SERVICE_INSTAGRAM = listOf(
             "instagram.com", "cdninstagram.com", "fbcdn.net"
@@ -130,8 +145,11 @@ object DomainRouter {
     )
 
     val GEO_FORCE_RELAY_ONLY_SUFFIXES = listOf(
-        "claude.ai", "claude.com", "anthropic.com", "challenges.cloudflare.com",
-        "chatgpt.com", "openai.com", "instagram.com"
+        "claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com", "challenges.cloudflare.com",
+        "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "cdn.auth0.com",
+        "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+        "alkalimakersuite-pa.clients6.google.com", "proactivebackend-pa.googleapis.com",
+        "grok.com", "x.ai", "instagram.com"
     )
 
     val RU_EXCLUDE_SUFFIXES = listOf(
