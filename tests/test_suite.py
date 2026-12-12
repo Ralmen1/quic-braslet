@@ -521,7 +521,11 @@ def test_v142_security_and_regression_fixes() -> None:
         bat = updater.write_windows_update_script(
             tmp / "p", tmp / "app", tmp / "app" / "QuicBraslet.exe", 99999, tmp / "stage", tmp / "apply.bat"
         )
-        assert ":rollback" in bat.read_text(encoding="utf-8")
+        bat_txt = bat.read_text(encoding="utf-8")
+        assert ":rollback" in bat_txt
+        assert "sc stop WinDivert" in bat_txt
+        assert "/XF WinDivert64.sys" in bat_txt
+        assert "{log_path}" not in bat_txt
 
     # 6) #24 & #25 Telegram WS handshake trailing bytes + >4 MiB reject
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes

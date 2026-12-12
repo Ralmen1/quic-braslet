@@ -264,9 +264,16 @@ def write_windows_update_script(
 ) -> Path:
     # Avoid tasklist | find and timeout: under CREATE_NO_WINDOW / DETACHED_PROCESS
     # find.exe can spawn a visible console window waiting on stdin and hang forever.
-    # PowerShell Wait-Process loop + ping fallback runs completely headless, backs up
-    # the current installation, and rolls back automatically if robocopy exits >= 8.
+    # PowerShell Wait-Process loop + ping fallback runs completely headless.
+    # Crucial: Windows kernel service "WinDivert" often keeps bin\WinDivert64.sys locked
+    # after app exit; forcing /IS /IT on WinDivert64.sys triggers robocopy exit 8 and
+    # falsely rolls back the entire update into an infinite loop. We therefore:
+    #   1) Stop WinDivert services cleanly;
+    #   2) Back up & replace app files excluding WinDivert64.sys (rolling back only if app files fail);
+    #   3) Update bin\WinDivert64.sys separately only if missing or changed (never rolling back the app).
     backup_dir = stage_root / "_backup"
+    log_dir = Path(tempfile.gettempdir()) / "QuicBraslet_updates"
+    log_path = log_dir / "last_update.log"
     ps_wait = (
         f"for($i=0;$i -lt 30;$i++){{"
         f"if(-not (Get-Process -Id {int(current_pid)} -ErrorAction SilentlyContinue)){{break}};"
@@ -277,17 +284,24 @@ def write_windows_update_script(
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
         "setlocal\r\n"
+        f"if not exist \"{log_dir}\" mkdir \"{log_dir}\" >nul 2>&1\r\n"
+        f"echo [%date% %time%] Updating {app_dir} from {payload_dir}> \"{log_path}\"\r\n"
         f"powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"{ps_wait}\" >nul 2>&1\r\n"
         "if errorlevel 1 ping -n 3 127.0.0.1 >nul\r\n"
-        f"robocopy \"{app_dir}\" \"{backup_dir}\" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
-        f"robocopy \"{payload_dir}\" \"{app_dir}\" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
+        f"sc stop WinDivert >> \"{log_path}\" 2>&1\r\n"
+        f"sc stop WinDivert14 >> \"{log_path}\" 2>&1\r\n"
+        f"robocopy \"{app_dir}\" \"{backup_dir}\" /E /XF WinDivert64.sys /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
+        f"robocopy \"{payload_dir}\" \"{app_dir}\" /E /IS /IT /XF WinDivert64.sys /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
         "if errorlevel 8 goto :rollback\r\n"
+        f"if exist \"{payload_dir}\\bin\\WinDivert64.sys\" robocopy \"{payload_dir}\\bin\" \"{app_dir}\\bin\" WinDivert64.sys /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
+        f"echo [%date% %time%] Update OK>> \"{log_path}\"\r\n"
         f"start \"\" \"{exe_path}\"\r\n"
         f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
         "exit /b 0\r\n"
         ":rollback\r\n"
-        f"robocopy \"{backup_dir}\" \"{app_dir}\" /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
+        f"echo [%date% %time%] Robocopy failed (errorlevel %errorlevel%), rolling back>> \"{log_path}\"\r\n"
+        f"robocopy \"{backup_dir}\" \"{app_dir}\" /E /IS /IT /XF WinDivert64.sys /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
         f"start \"\" \"{exe_path}\"\r\n"
         f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
