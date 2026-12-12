@@ -16,6 +16,7 @@ data class BrasletConfig(
     val enableBooksForums: Boolean = true,
     val extraDomains: List<String> = emptyList(),
     val debugMode: Boolean = false,
+    val theme: String = THEME_LIGHT,
 ) {
     fun hasOnlineServer(): Boolean {
         return DomainRouter.parseEndpoint(euEndpoint) != null && token.trim().length >= 8
@@ -55,6 +56,8 @@ data class BrasletConfig(
     companion object {
         const val MODE_LOCAL = "local"
         const val MODE_ONLINE = "online"
+        const val THEME_LIGHT = "light"
+        const val THEME_DARK = "dark"
         // Built-in community QUIC-only helper (64 KB/15s ignition cap, TCP bridge strictly disabled - cannot be abused as VPN)
         const val PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
         const val PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
@@ -118,6 +121,7 @@ data class BrasletConfig(
                 enableBooksForums = p.getBoolean("enable_books_forums", true),
                 extraDomains = extra,
                 debugMode = p.getBoolean("debug_mode", false),
+                theme = if (p.getString("theme", THEME_LIGHT) == THEME_DARK) THEME_DARK else THEME_LIGHT,
             )
         }
 
@@ -137,6 +141,7 @@ data class BrasletConfig(
                 .putBoolean("enable_books_forums", cfg.enableBooksForums)
                 .putString("extra_domains", cfg.extraDomains.joinToString(", "))
                 .putBoolean("debug_mode", cfg.debugMode)
+                .putString("theme", cfg.theme)
                 .apply()
         }
     }

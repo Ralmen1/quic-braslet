@@ -1,8 +1,9 @@
-"""QuicBraslet - Modern dark PyQt6 desktop GUI with Local/Online switch and Helper Server settings."""
+"""QuicBraslet - Swiss Clean PyQt6 desktop GUI (Light & Dark themes, Local/Online modes)."""
 
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import threading
 import time
@@ -10,8 +11,21 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCloseEvent, QFont, QTextCursor
+from PyQt6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QAction,
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -49,200 +63,356 @@ from .updater import UpdateInfo, check_for_update, download_update_zip, stage_an
 
 MUTEX_NAME = "Global\\QuicBrasletOpenSourceSingleInstance"
 
-MODE_INFO = {
-    "local": {
-        "title": "Локальный (без серверов)",
-        "badge": "Только этот ПК - 0 КБ на сервере",
-        "desc": (
-            "Автономный обход DPI на этом ПК (PAWS + разрез SNI + Discord голос). "
-            "Работает сразу без сервера для YouTube, RuTracker, Discord и Flibusta."
-        ),
-    },
-    "online": {
-        "title": "Онлайн (QUIC-Браслет + SNI-мост)",
-        "badge": "95-98% прямой IP + Zero-MITM IPv4",
-        "desc": (
-            "YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP через QUIC-Браслет. "
-            "Сайты с геоблоком и TCP-only (Claude, ChatGPT, IG, Flibusta) идут через твой сервер-помощник."
-        ),
-    },
-}
-
-DARK_STYLESHEET = """
+LIGHT_STYLESHEET = """
 QMainWindow, QDialog, QWidget#Root {
-    background-color: #0D1117;
-    color: #E6EDF3;
+    background-color: #F7F8FA;
+    color: #111318;
     font-family: "Segoe UI", sans-serif;
 }
-QFrame#Card {
-    background-color: #161B22;
-    border: 1px solid #30363D;
+QFrame#Card, QFrame#SegCard, QFrame#MiniBar {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
     border-radius: 14px;
 }
-QFrame#MetricCard {
-    background-color: #161B22;
-    border: 1px solid #262C36;
+QFrame#MiniBar {
     border-radius: 12px;
 }
 QFrame#UpdateBanner {
-    background-color: #0F2937;
-    border: 1px solid #22D3EE;
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
     border-radius: 12px;
 }
-QProgressBar {
-    background-color: #0D1117;
-    border: 1px solid #30363D;
-    border-radius: 6px;
-    height: 14px;
-    text-align: center;
-    color: #F0F6FC;
-    font-size: 11px;
+QFrame#StatusPill {
+    background-color: #F3F4F6;
+    border: 1px solid #E5E7EB;
+    border-radius: 13px;
 }
-QProgressBar::chunk {
-    background-color: #22D3EE;
-    border-radius: 5px;
+QFrame#StatusPill[state="active"] {
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
+}
+QFrame#StatusPill[state="connecting"] {
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
 }
 QLabel#AppTitle {
-    font-size: 20px;
+    font-size: 18px;
+    font-weight: 800;
+    color: #111318;
+}
+QLabel#StatusPillText {
+    font-size: 13px;
     font-weight: 700;
-    color: #F0F6FC;
+    color: #4B5563;
 }
-QLabel#AppSub {
+QLabel#StatusPillText[state="active"] {
+    color: #065F46;
+}
+QLabel#StatusPillText[state="connecting"] {
+    color: #92400E;
+}
+QLabel#TimerLabel {
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 13px;
+    color: #6B7280;
+}
+QLabel#MiniStat {
+    font-family: "Cascadia Code", "Consolas", monospace;
     font-size: 12px;
-    color: #8B949E;
+    color: #6B7280;
 }
-QLabel#VerBadge {
-    background-color: #1F2937;
-    color: #79C0FF;
-    border: 1px solid #30363D;
-    border-radius: 8px;
-    padding: 2px 8px;
+QLabel#SectionTitle {
     font-size: 11px;
-    font-weight: 600;
-}
-QLabel#StatusText {
-    font-size: 16px;
     font-weight: 700;
-    color: #F0F6FC;
+    color: #6B7280;
 }
-QLabel#StatusSub {
+QLabel#HintText {
     font-size: 12px;
-    color: #8B949E;
+    color: #6B7280;
 }
-QLabel#ModeDesc {
+QLabel#UpdateBannerText {
     font-size: 12px;
-    color: #9DA7B3;
-}
-QLabel#MetricTitle {
-    font-size: 11px;
-    color: #8B949E;
-}
-QLabel#MetricValue {
-    font-size: 15px;
     font-weight: 700;
-    color: #F0F6FC;
+    color: #065F46;
 }
-QLabel#MetricHint {
-    font-size: 10px;
-    color: #6E7681;
+QPushButton#IconBtn {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 10px;
 }
-QLineEdit {
-    background-color: #0D1117;
-    color: #F0F6FC;
-    border: 1px solid #30363D;
-    border-radius: 8px;
-    padding: 7px 10px;
-    font-size: 12px;
+QPushButton#IconBtn:hover {
+    background-color: #F3F4F6;
+    border-color: #D1D5DB;
 }
-QLineEdit:focus {
-    border-color: #58A6FF;
+QPushButton#IconBtn[active="true"] {
+    background-color: #111318;
+    border-color: #111318;
 }
-QCheckBox {
-    color: #C9D1D9;
-    font-size: 12px;
-}
-QPushButton#ModeBtn {
-    background-color: #0D1117;
-    color: #8B949E;
-    border: 1px solid #30363D;
+QPushButton#SegBtn {
+    background-color: transparent;
+    color: #6B7280;
+    border: none;
     border-radius: 10px;
     padding: 10px 12px;
     font-size: 13px;
     font-weight: 600;
 }
-QPushButton#ModeBtn:hover {
-    border-color: #58A6FF;
-    color: #E6EDF3;
+QPushButton#SegBtn:hover {
+    color: #111318;
 }
-QPushButton#ModeBtn[selected="true"][mode="online"] {
-    background-color: #0F2937;
-    color: #79C0FF;
-    border: 1px solid #22D3EE;
+QPushButton#SegBtn[selected="true"] {
+    background-color: #111318;
+    color: #FFFFFF;
 }
-QPushButton#ModeBtn[selected="true"][mode="local"] {
-    background-color: #122B1E;
-    color: #7EE787;
-    border: 1px solid #3FB950;
+QPushButton#VerBtn {
+    background-color: transparent;
+    border: none;
+    color: #6B7280;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 12px;
+    padding: 0 2px;
 }
-QPushButton#PowerBtn {
-    border-radius: 64px;
-    font-size: 15px;
-    font-weight: 700;
-    background-color: #161B22;
-    color: #F0F6FC;
-    border: 4px solid #30363D;
-}
-QPushButton#PowerBtn:hover {
-    border-color: #58A6FF;
-    background-color: #1C232D;
-}
-QPushButton#PowerBtn[state="connecting"] {
-    border: 4px solid #D29922;
-    background-color: #271E0B;
-    color: #F2CC60;
-}
-QPushButton#PowerBtn[state="online"] {
-    border: 4px solid #22D3EE;
-    background-color: #0C2530;
-    color: #A5F3FC;
-}
-QPushButton#PowerBtn[state="local"] {
-    border: 4px solid #3FB950;
-    background-color: #102A1A;
-    color: #A7F3D0;
+QPushButton#VerBtn:hover {
+    color: #111318;
 }
 QPushButton#PrimaryBtn {
-    background-color: #1F6FEB;
+    background-color: #111318;
     color: #FFFFFF;
     border: none;
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 8px 16px;
     font-size: 12px;
     font-weight: 600;
 }
 QPushButton#PrimaryBtn:hover {
-    background-color: #388BFD;
+    background-color: #1F2430;
 }
 QPushButton#GhostBtn {
-    background-color: transparent;
-    color: #8B949E;
-    border: 1px solid #30363D;
-    border-radius: 8px;
-    padding: 6px 11px;
+    background-color: #FFFFFF;
+    color: #374151;
+    border: 1px solid #E5E7EB;
+    border-radius: 9px;
+    padding: 7px 12px;
     font-size: 12px;
+    font-weight: 600;
 }
 QPushButton#GhostBtn:hover {
-    color: #E6EDF3;
-    border-color: #58A6FF;
+    background-color: #F3F4F6;
+    color: #111318;
+}
+QLineEdit {
+    background-color: #F9FAFB;
+    color: #111318;
+    border: 1px solid #D1D5DB;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLineEdit:focus {
+    border-color: #111318;
+    background-color: #FFFFFF;
+}
+QCheckBox {
+    color: #1F2937;
+    font-size: 12px;
+}
+QProgressBar {
+    background-color: #E5E7EB;
+    border: none;
+    border-radius: 6px;
+    height: 12px;
+    text-align: center;
+    color: #111318;
+    font-size: 11px;
+}
+QProgressBar::chunk {
+    background-color: #10B981;
+    border-radius: 6px;
 }
 QPlainTextEdit#LogBox {
-    background-color: #0A0D12;
-    color: #C9D1D9;
-    border: 1px solid #262C36;
-    border-radius: 10px;
-    font-family: "Consolas", "Cascadia Mono", monospace;
+    background-color: #FFFFFF;
+    color: #1F2937;
+    border: 1px solid #E5E7EB;
+    border-radius: 12px;
+    font-family: "Cascadia Code", "Consolas", monospace;
     font-size: 11px;
-    padding: 6px;
+    padding: 8px;
+}
+"""
+
+DARK_STYLESHEET = """
+QMainWindow, QDialog, QWidget#Root {
+    background-color: #0E1015;
+    color: #F4F6FA;
+    font-family: "Segoe UI", sans-serif;
+}
+QFrame#Card, QFrame#SegCard, QFrame#MiniBar {
+    background-color: #161922;
+    border: 1px solid #242936;
+    border-radius: 14px;
+}
+QFrame#MiniBar {
+    border-radius: 12px;
+}
+QFrame#UpdateBanner {
+    background-color: #0B2620;
+    border: 1px solid #10B981;
+    border-radius: 12px;
+}
+QFrame#StatusPill {
+    background-color: #1B1F2A;
+    border: 1px solid #2A3040;
+    border-radius: 13px;
+}
+QFrame#StatusPill[state="active"] {
+    background-color: #0B2620;
+    border: 1px solid #065F46;
+}
+QFrame#StatusPill[state="connecting"] {
+    background-color: #261E0B;
+    border: 1px solid #92400E;
+}
+QLabel#AppTitle {
+    font-size: 18px;
+    font-weight: 800;
+    color: #F4F6FA;
+}
+QLabel#StatusPillText {
+    font-size: 13px;
+    font-weight: 700;
+    color: #9CA3AF;
+}
+QLabel#StatusPillText[state="active"] {
+    color: #6EE7B7;
+}
+QLabel#StatusPillText[state="connecting"] {
+    color: #FCD34D;
+}
+QLabel#TimerLabel {
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 13px;
+    color: #8B93A6;
+}
+QLabel#MiniStat {
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 12px;
+    color: #8B93A6;
+}
+QLabel#SectionTitle {
+    font-size: 11px;
+    font-weight: 700;
+    color: #8B93A6;
+}
+QLabel#HintText {
+    font-size: 12px;
+    color: #8B93A6;
+}
+QLabel#UpdateBannerText {
+    font-size: 12px;
+    font-weight: 700;
+    color: #6EE7B7;
+}
+QPushButton#IconBtn {
+    background-color: #161922;
+    border: 1px solid #242936;
+    border-radius: 10px;
+}
+QPushButton#IconBtn:hover {
+    background-color: #1E222E;
+    border-color: #343B4E;
+}
+QPushButton#IconBtn[active="true"] {
+    background-color: #F4F6FA;
+    border-color: #F4F6FA;
+}
+QPushButton#SegBtn {
+    background-color: transparent;
+    color: #8B93A6;
+    border: none;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#SegBtn:hover {
+    color: #F4F6FA;
+}
+QPushButton#SegBtn[selected="true"] {
+    background-color: #F4F6FA;
+    color: #111318;
+}
+QPushButton#VerBtn {
+    background-color: transparent;
+    border: none;
+    color: #8B93A6;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 12px;
+    padding: 0 2px;
+}
+QPushButton#VerBtn:hover {
+    color: #F4F6FA;
+}
+QPushButton#PrimaryBtn {
+    background-color: #F4F6FA;
+    color: #111318;
+    border: none;
+    border-radius: 9px;
+    padding: 8px 16px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #FFFFFF;
+}
+QPushButton#GhostBtn {
+    background-color: #161922;
+    color: #D1D5DB;
+    border: 1px solid #2A3040;
+    border-radius: 9px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#GhostBtn:hover {
+    background-color: #1E222E;
+    color: #FFFFFF;
+}
+QLineEdit {
+    background-color: #0E1015;
+    color: #F4F6FA;
+    border: 1px solid #2A3040;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+QLineEdit:focus {
+    border-color: #10B981;
+}
+QCheckBox {
+    color: #D1D5DB;
+    font-size: 12px;
+}
+QProgressBar {
+    background-color: #242936;
+    border: none;
+    border-radius: 6px;
+    height: 12px;
+    text-align: center;
+    color: #F4F6FA;
+    font-size: 11px;
+}
+QProgressBar::chunk {
+    background-color: #10B981;
+    border-radius: 6px;
+}
+QPlainTextEdit#LogBox {
+    background-color: #0B0D12;
+    color: #CBD5E1;
+    border: 1px solid #242936;
+    border-radius: 12px;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 11px;
+    padding: 8px;
 }
 """
 
@@ -268,16 +438,178 @@ def format_uptime(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _make_vector_icon(kind: str, color_hex: str, size: int = 32) -> QIcon:
+    """Draw crisp 2x vector UI icons (moon, sun, sliders, terminal) via QPainter."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = QColor(color_hex)
+    pen = QPen(c, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    s = float(size)
+
+    if kind == "moon":
+        path = QPainterPath()
+        outer = QPainterPath()
+        outer.addEllipse(QRectF(s * 0.22, s * 0.20, s * 0.56, s * 0.56))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(s * 0.40, s * 0.14, s * 0.48, s * 0.48))
+        path = outer.subtracted(cut)
+        p.drawPath(path)
+    elif kind == "sun":
+        cx, cy = s * 0.5, s * 0.5
+        r_in = s * 0.16
+        p.drawEllipse(QPointF(cx, cy), r_in, r_in)
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            x1 = cx + math.cos(rad) * (s * 0.26)
+            y1 = cy + math.sin(rad) * (s * 0.26)
+            x2 = cx + math.cos(rad) * (s * 0.36)
+            y2 = cy + math.sin(rad) * (s * 0.36)
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    elif kind == "sliders":
+        xs = (s * 0.25, s * 0.50, s * 0.75)
+        knobs = (s * 0.58, s * 0.34, s * 0.64)
+        for x, ky in zip(xs, knobs):
+            p.drawLine(QPointF(x, s * 0.18), QPointF(x, ky - s * 0.09))
+            p.drawLine(QPointF(x, ky + s * 0.09), QPointF(x, s * 0.82))
+            p.drawLine(QPointF(x - s * 0.09, ky), QPointF(x + s * 0.09, ky))
+    elif kind == "terminal":
+        p.drawLine(QPointF(s * 0.20, s * 0.32), QPointF(s * 0.42, s * 0.50))
+        p.drawLine(QPointF(s * 0.42, s * 0.50), QPointF(s * 0.20, s * 0.68))
+        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.80, s * 0.68))
+
+    p.end()
+    return QIcon(pm)
+
+
+class SwissPowerButton(QPushButton):
+    """Swiss Clean concentric power button with vector power glyph and subtle glow."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._state = "off"
+        self._dark = False
+        self._hover = False
+        self.setFixedSize(164, 164)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_visual_state(self, state: str, dark: bool) -> None:
+        self._state = state
+        self._dark = dark
+        self.update()
+
+    def enterEvent(self, event: Any) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w / 2.0, h / 2.0
+
+        active = self._state in ("local", "online")
+        connecting = self._state == "connecting"
+
+        # Soft glow behind ring when active
+        if active:
+            glow = QRadialGradient(QPointF(cx, cy), w * 0.5)
+            glow.setColorAt(0.55, QColor(16, 185, 129, 52 if self._dark else 42))
+            glow.setColorAt(1.0, QColor(16, 185, 129, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(QPointF(cx, cy), w * 0.5, h * 0.5)
+        elif connecting:
+            glow = QRadialGradient(QPointF(cx, cy), w * 0.5)
+            glow.setColorAt(0.55, QColor(245, 158, 11, 42))
+            glow.setColorAt(1.0, QColor(245, 158, 11, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(QPointF(cx, cy), w * 0.5, h * 0.5)
+
+        # Outer ring
+        ring_r = 71.0
+        ring_fill = QColor("#171A22") if self._dark else QColor("#FFFFFF")
+        if active:
+            ring_border = QColor("#10B981")
+        elif connecting:
+            ring_border = QColor("#F59E0B")
+        else:
+            ring_border = QColor("#363D4E" if self._hover else "#2A3040") if self._dark else QColor("#9CA3AF" if self._hover else "#D1D5DB")
+
+        p.setBrush(QBrush(ring_fill))
+        p.setPen(QPen(ring_border, 2.4))
+        p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
+
+        # Inner circle
+        inner_r = 59.0
+        if self._dark:
+            inner_fill = QColor("#232836" if self._hover else "#1D212C") if active else QColor("#1B1F29" if self._hover else "#12151C")
+        else:
+            inner_fill = QColor("#1E222B" if self._hover else "#111318")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(inner_fill))
+        p.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
+
+        # Vector power icon
+        if active:
+            glyph_color = QColor("#10B981")
+        elif connecting:
+            glyph_color = QColor("#F59E0B")
+        else:
+            glyph_color = QColor("#E5E7EB" if self._hover else "#9CA3AF")
+
+        g_pen = QPen(glyph_color, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(g_pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        arc_r = 16.5
+        arc_rect = QRectF(cx - arc_r, cy - arc_r + 1.0, arc_r * 2.0, arc_r * 2.0)
+        # Qt angles are 1/16 degree, 0 = 3 o'clock, counter-clockwise; leave gap at top (90 deg +/- 38 deg)
+        p.drawArc(arc_rect, (90 + 38) * 16, (360 - 76) * 16)
+        p.drawLine(QPointF(cx, cy - arc_r - 3.5), QPointF(cx, cy - 1.5))
+        p.end()
+
+
+class StatusDot(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = QColor("#9CA3AF")
+        self.setFixedSize(8, 8)
+
+    def set_color(self, hex_color: str) -> None:
+        self._color = QColor(hex_color)
+        self.update()
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(self._color))
+        p.drawEllipse(QRectF(0.5, 0.5, 7.0, 7.0))
+        p.end()
+
+
 class TestPingSignals(QObject):
     done = pyqtSignal(bool, str)
 
 
 class ServerSettingsDialog(QDialog):
-    def __init__(self, cfg: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(self, cfg: AppConfig, parent: QWidget | None = None, on_check_update: Any = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Сайты и сервер-помощник (Онлайн)")
-        self.setFixedWidth(480)
+        self.setWindowTitle("Настройки")
+        self.setFixedWidth(450)
         self.cfg = cfg
+        self._on_check_update = on_check_update
         self._ping_sig = TestPingSignals()
         self._ping_sig.done.connect(self._on_ping_done)
 
@@ -285,15 +617,15 @@ class ServerSettingsDialog(QDialog):
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
 
-        # Card 1: Helper server connection
+        # Card 1: Helper server
         srv_card = QFrame()
         srv_card.setObjectName("Card")
         sc_lay = QVBoxLayout(srv_card)
         sc_lay.setContentsMargins(14, 12, 14, 12)
         sc_lay.setSpacing(8)
 
-        lbl_s_hdr = QLabel("Подключение к серверу-помощнику (helper_server.py)")
-        lbl_s_hdr.setObjectName("MetricTitle")
+        lbl_s_hdr = QLabel("СЕРВЕР-ПОМОЩНИК (ОНЛАЙН)")
+        lbl_s_hdr.setObjectName("SectionTitle")
         sc_lay.addWidget(lbl_s_hdr)
 
         form = QFormLayout()
@@ -301,16 +633,16 @@ class ServerSettingsDialog(QDialog):
 
         self.in_eu = QLineEdit(cfg.eu_endpoint)
         self.in_eu.setPlaceholderText("helper.example.com:8443")
-        form.addRow("Основной сервер:", self.in_eu)
+        form.addRow("Адрес:", self.in_eu)
 
         self.in_msk = QLineEdit(cfg.msk_endpoint)
         self.in_msk.setPlaceholderText("опционально, host:8443")
-        form.addRow("Доп. сервер (Anycast):", self.in_msk)
+        form.addRow("Доп. сервер:", self.in_msk)
 
         self.in_token = QLineEdit(cfg.token)
         self.in_token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.in_token.setPlaceholderText("минимум 8 символов")
-        form.addRow("Токен доступа:", self.in_token)
+        self.in_token.setPlaceholderText("от 8 символов")
+        form.addRow("Токен:", self.in_token)
 
         opts_row = QHBoxLayout()
         self.chk_show = QCheckBox("Показать токен")
@@ -329,16 +661,18 @@ class ServerSettingsDialog(QDialog):
         sc_lay.addLayout(form)
 
         ping_row = QHBoxLayout()
-        self.btn_ping = QPushButton("Проверить связь")
+        self.btn_ping = QPushButton("Проверить")
         self.btn_ping.setObjectName("GhostBtn")
         self.btn_ping.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ping.clicked.connect(self._run_ping)
-        self.btn_public = QPushButton("Встроенный (QUIC+ИИ)")
+
+        self.btn_public = QPushButton("Встроенный")
         self.btn_public.setObjectName("GhostBtn")
         self.btn_public.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_public.clicked.connect(self._fill_public_helper)
+
         self.lbl_ping = QLabel("")
-        self.lbl_ping.setObjectName("ModeDesc")
+        self.lbl_ping.setObjectName("HintText")
         self.lbl_ping.setWordWrap(True)
         ping_row.addWidget(self.btn_ping)
         ping_row.addWidget(self.btn_public)
@@ -346,15 +680,15 @@ class ServerSettingsDialog(QDialog):
         sc_lay.addLayout(ping_row)
         lay.addWidget(srv_card)
 
-        # Card 2: Built-in Zero-MITM services (ChatGPT, Claude, IG, Discord, Flibusta, Custom)
+        # Card 2: Services
         svc_card = QFrame()
         svc_card.setObjectName("Card")
         vc_lay = QVBoxLayout(svc_card)
         vc_lay.setContentsMargins(14, 12, 14, 12)
         vc_lay.setSpacing(8)
 
-        lbl_v_hdr = QLabel("Какие сайты открывать через Zero-MITM помощник (без VPN)")
-        lbl_v_hdr.setObjectName("MetricTitle")
+        lbl_v_hdr = QLabel("СЕРВИСЫ")
+        lbl_v_hdr.setObjectName("SectionTitle")
         vc_lay.addWidget(lbl_v_hdr)
 
         grid = QGridLayout()
@@ -366,43 +700,41 @@ class ServerSettingsDialog(QDialog):
         self.chk_claude.setChecked(cfg.enable_claude)
         self.chk_instagram = QCheckBox("Instagram")
         self.chk_instagram.setChecked(cfg.enable_instagram)
-        self.chk_discord = QCheckBox("Discord (чат и обновления)")
+        self.chk_telegram = QCheckBox("Telegram")
+        self.chk_telegram.setChecked(cfg.enable_telegram)
+        self.chk_discord = QCheckBox("Discord")
         self.chk_discord.setChecked(cfg.enable_discord_tcp)
         self.chk_books = QCheckBox("Flibusta / ntc.party")
         self.chk_books.setChecked(cfg.enable_books_forums)
-        self.chk_telegram = QCheckBox("Telegram (веб / t.me)")
-        self.chk_telegram.setChecked(cfg.enable_telegram)
 
         grid.addWidget(self.chk_chatgpt, 0, 0)
         grid.addWidget(self.chk_claude, 0, 1)
         grid.addWidget(self.chk_instagram, 1, 0)
-        grid.addWidget(self.chk_discord, 1, 1)
-        grid.addWidget(self.chk_books, 2, 0)
-        grid.addWidget(self.chk_telegram, 2, 1)
+        grid.addWidget(self.chk_telegram, 1, 1)
+        grid.addWidget(self.chk_discord, 2, 0)
+        grid.addWidget(self.chk_books, 2, 1)
         vc_lay.addLayout(grid)
 
-        lbl_extra = QLabel("Свои домены (через запятую):")
-        lbl_extra.setObjectName("MetricTitle")
-        vc_lay.addWidget(lbl_extra)
-
         self.in_extra = QLineEdit(", ".join(cfg.extra_tcp_domains))
-        self.in_extra.setPlaceholderText("gemini.google.com, spotify.com, example.org")
+        self.in_extra.setPlaceholderText("Свои домены через запятую")
         vc_lay.addWidget(self.in_extra)
-
-        note = QLabel("YouTube, RuTracker, Discord CDN и X идут через QUIC-Браслет (95-98% напрямую).")
-        note.setObjectName("MetricHint")
-        note.setWordWrap(True)
-        vc_lay.addWidget(note)
         lay.addWidget(svc_card)
 
+        # Action buttons
         btns = QHBoxLayout()
+        if on_check_update is not None:
+            btn_upd = QPushButton("Обновления")
+            btn_upd.setObjectName("GhostBtn")
+            btn_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_upd.clicked.connect(lambda: (self.reject(), on_check_update()))
+            btns.addWidget(btn_upd)
         btns.addStretch()
         btn_cancel = QPushButton("Отмена")
         btn_cancel.setObjectName("GhostBtn")
         btn_cancel.clicked.connect(self.reject)
         btn_save = QPushButton("Сохранить")
         btn_save.setObjectName("PrimaryBtn")
-        btn_save.clicked.connect(self._on_save)
+        btn_save.clicked.connect(self._save)
         btns.addWidget(btn_cancel)
         btns.addWidget(btn_save)
         lay.addLayout(btns)
@@ -412,23 +744,23 @@ class ServerSettingsDialog(QDialog):
         self.in_msk.setText("")
         self.in_token.setText(PUBLIC_QUIC_TOKEN)
         self.chk_tls.setChecked(True)
-        self.lbl_ping.setStyleSheet("color: #79C0FF;")
-        self.lbl_ping.setText("Подставлен публичный QUIC-помощник")
+        self.lbl_ping.setStyleSheet("color: #10B981;")
+        self.lbl_ping.setText("Встроенный EU-сервер")
 
     def _run_ping(self) -> None:
-        ep = parse_endpoint(self.in_eu.text().strip())
-        tok = self.in_token.text().strip()
+        ep = parse_endpoint(self.in_eu.text())
         if not ep:
-            self.lbl_ping.setStyleSheet("color: #F85149;")
-            self.lbl_ping.setText("Укажи адрес сервера (host:port)")
+            self.lbl_ping.setStyleSheet("color: #EF4444;")
+            self.lbl_ping.setText("Неверный адрес")
             return
+        tok = self.in_token.text().strip()
         if len(tok) < 8:
-            self.lbl_ping.setStyleSheet("color: #F85149;")
-            self.lbl_ping.setText("Токен короче 8 символов")
+            self.lbl_ping.setStyleSheet("color: #EF4444;")
+            self.lbl_ping.setText("Токен < 8 символов")
             return
         self.btn_ping.setEnabled(False)
-        self.lbl_ping.setStyleSheet("color: #D29922;")
-        self.lbl_ping.setText("Проверяю связь...")
+        self.lbl_ping.setStyleSheet("color: #F59E0B;")
+        self.lbl_ping.setText("Проверка...")
         use_tls = self.chk_tls.isChecked()
 
         def _worker() -> None:
@@ -439,18 +771,18 @@ class ServerSettingsDialog(QDialog):
 
     def _on_ping_done(self, ok: bool, msg: str) -> None:
         self.btn_ping.setEnabled(True)
-        self.lbl_ping.setStyleSheet("color: #3FB950;" if ok else "color: #F85149;")
+        self.lbl_ping.setStyleSheet("color: #10B981;" if ok else "color: #EF4444;")
         self.lbl_ping.setText(msg)
 
-    def _on_save(self) -> None:
+    def _save(self) -> None:
         eu_raw = self.in_eu.text().strip()
         msk_raw = self.in_msk.text().strip()
         tok = self.in_token.text().strip()
         if eu_raw and not parse_endpoint(eu_raw):
-            QMessageBox.warning(self, APP_TITLE, "Некорректный адрес основного сервера. Пример: 203.0.113.10:8443")
+            QMessageBox.warning(self, APP_TITLE, "Некорректный адрес сервера. Пример: 203.0.113.10:8443")
             return
         if msk_raw and not parse_endpoint(msk_raw):
-            QMessageBox.warning(self, APP_TITLE, "Некорректный адрес доп. сервера. Пример: 198.51.100.5:8443")
+            QMessageBox.warning(self, APP_TITLE, "Некорректный адрес доп. сервера.")
             return
         if eu_raw and len(tok) < 8:
             QMessageBox.warning(self, APP_TITLE, "Токен доступа должен быть не короче 8 символов.")
@@ -485,14 +817,14 @@ class EngineSignals(QObject):
 class UpdateProgressDialog(QDialog):
     def __init__(self, version: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Обновление {APP_TITLE} v{version}")
-        self.setFixedWidth(380)
+        self.setWindowTitle(f"Обновление v{version}")
+        self.setFixedWidth(360)
         self.setModal(True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
-        self.lbl = QLabel(f"Скачиваю QuicBraslet v{version}...")
-        self.lbl.setObjectName("ModeDesc")
+        self.lbl = QLabel(f"Загрузка v{version}...")
+        self.lbl.setObjectName("HintText")
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
@@ -504,17 +836,17 @@ class UpdateProgressDialog(QDialog):
             pct = max(0, min(100, int(got * 100 / total)))
             self.bar.setRange(0, 100)
             self.bar.setValue(pct)
-            self.lbl.setText(f"Скачивание: {got / 1048576:.1f} / {total / 1048576:.1f} МБ ({pct}%)")
+            self.lbl.setText(f"{got / 1048576:.1f} / {total / 1048576:.1f} МБ ({pct}%)")
         else:
             self.bar.setRange(0, 0)
-            self.lbl.setText(f"Скачивание: {got / 1048576:.1f} МБ...")
+            self.lbl.setText(f"{got / 1048576:.1f} МБ...")
 
 
 class QuicBrasletWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_TITLE} v{APP_VERSION}")
-        self.setFixedWidth(476)
+        self.setWindowTitle(APP_TITLE)
+        self.setFixedWidth(396)
         self.setWindowIcon(make_qicon("off"))
 
         self.cfg: AppConfig = load_config()
@@ -537,6 +869,7 @@ class QuicBrasletWindow(QMainWindow):
 
         self._build_ui()
         self._build_tray()
+        self._apply_theme()
         self._refresh_mode_ui()
         self._refresh_state_ui()
 
@@ -545,7 +878,6 @@ class QuicBrasletWindow(QMainWindow):
         self.stat_timer.timeout.connect(self._poll_stats)
         self.stat_timer.start()
 
-        # Automatic update checks: 3s after startup and every 30 minutes (works even while minimized to tray)
         QTimer.singleShot(3000, lambda: self._check_updates_async(manual=False))
         self.update_timer = QTimer(self)
         self.update_timer.setInterval(30 * 60 * 1000)
@@ -557,43 +889,55 @@ class QuicBrasletWindow(QMainWindow):
         root.setObjectName("Root")
         self.setCentralWidget(root)
         main = QVBoxLayout(root)
-        main.setContentsMargins(18, 16, 18, 16)
+        main.setContentsMargins(20, 18, 20, 20)
         main.setSpacing(12)
 
-        # Header
+        # Header: Brand + Theme / Log / Settings icon buttons
         hdr = QHBoxLayout()
-        hdr_left = QVBoxLayout()
-        hdr_left.setSpacing(2)
-        title_row = QHBoxLayout()
-        title_row.setSpacing(8)
+        hdr.setSpacing(8)
         lbl_title = QLabel(APP_TITLE)
         lbl_title.setObjectName("AppTitle")
-        lbl_ver = QLabel(f"v{APP_VERSION}")
-        lbl_ver.setObjectName("VerBadge")
-        title_row.addWidget(lbl_title)
-        title_row.addWidget(lbl_ver)
-        title_row.addStretch()
-        self.btn_check_update = QPushButton("Обновления")
-        self.btn_check_update.setObjectName("GhostBtn")
-        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_check_update.clicked.connect(lambda: self._check_updates_async(manual=True))
-        title_row.addWidget(self.btn_check_update)
-        lbl_sub = QLabel("Open-source движок: Локальный DPI + QUIC Connection Migration")
-        lbl_sub.setObjectName("AppSub")
-        hdr_left.addLayout(title_row)
-        hdr_left.addWidget(lbl_sub)
-        hdr.addLayout(hdr_left)
+        hdr.addWidget(lbl_title)
+        hdr.addStretch()
+
+        self.btn_theme = QPushButton()
+        self.btn_theme.setObjectName("IconBtn")
+        self.btn_theme.setFixedSize(34, 34)
+        self.btn_theme.setIconSize(QSize(16, 16))
+        self.btn_theme.setToolTip("Сменить тему")
+        self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_theme.clicked.connect(self._toggle_theme)
+
+        self.btn_log_toggle = QPushButton()
+        self.btn_log_toggle.setObjectName("IconBtn")
+        self.btn_log_toggle.setFixedSize(34, 34)
+        self.btn_log_toggle.setIconSize(QSize(16, 16))
+        self.btn_log_toggle.setToolTip("Журнал")
+        self.btn_log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log_toggle.clicked.connect(self._toggle_log)
+
+        self.btn_settings = QPushButton()
+        self.btn_settings.setObjectName("IconBtn")
+        self.btn_settings.setFixedSize(34, 34)
+        self.btn_settings.setIconSize(QSize(16, 16))
+        self.btn_settings.setToolTip("Настройки")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.clicked.connect(self._open_settings)
+
+        hdr.addWidget(self.btn_theme)
+        hdr.addWidget(self.btn_log_toggle)
+        hdr.addWidget(self.btn_settings)
         main.addLayout(hdr)
 
-        # Auto-Update Banner (hidden until a newer GitHub release is available)
+        # Compact Update Banner (hidden until new release)
         self.update_banner = QFrame()
         self.update_banner.setObjectName("UpdateBanner")
         ub_lay = QHBoxLayout(self.update_banner)
-        ub_lay.setContentsMargins(12, 8, 12, 8)
+        ub_lay.setContentsMargins(12, 8, 10, 8)
         ub_lay.setSpacing(8)
         self.lbl_update_banner = QLabel("")
-        self.lbl_update_banner.setStyleSheet("color: #A5F3FC; font-weight: 600; font-size: 12px;")
-        self.btn_install_update = QPushButton("Обновить сейчас")
+        self.lbl_update_banner.setObjectName("UpdateBannerText")
+        self.btn_install_update = QPushButton("Обновить")
         self.btn_install_update.setObjectName("PrimaryBtn")
         self.btn_install_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_install_update.clicked.connect(self._prompt_and_install_update)
@@ -602,141 +946,120 @@ class QuicBrasletWindow(QMainWindow):
         self.update_banner.setVisible(False)
         main.addWidget(self.update_banner)
 
-        # Mode Selector Card
-        mode_card = QFrame()
-        mode_card.setObjectName("Card")
-        mc_lay = QVBoxLayout(mode_card)
-        mc_lay.setContentsMargins(14, 12, 14, 12)
-        mc_lay.setSpacing(8)
+        # Center Hero: Power button + Status pill + Timer
+        main.addStretch(1)
+        hero = QVBoxLayout()
+        hero.setSpacing(12)
+        hero.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
-        m_hdr_row = QHBoxLayout()
-        lbl_m_hdr = QLabel("Режим подключения")
-        lbl_m_hdr.setObjectName("MetricTitle")
-        self.lbl_server_badge = QLabel("")
-        self.lbl_server_badge.setObjectName("MetricHint")
-        m_hdr_row.addWidget(lbl_m_hdr)
-        m_hdr_row.addStretch()
-        m_hdr_row.addWidget(self.lbl_server_badge)
-        mc_lay.addLayout(m_hdr_row)
+        self.btn_power = SwissPowerButton()
+        self.btn_power.clicked.connect(self._toggle_connection)
+        hero.addWidget(self.btn_power, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        self.status_pill = QFrame()
+        self.status_pill.setObjectName("StatusPill")
+        self.status_pill.setFixedHeight(28)
+        sp_lay = QHBoxLayout(self.status_pill)
+        sp_lay.setContentsMargins(12, 0, 13, 0)
+        sp_lay.setSpacing(7)
+        self.status_dot = StatusDot()
+        self.lbl_status = QLabel("Отключён")
+        self.lbl_status.setObjectName("StatusPillText")
+        sp_lay.addWidget(self.status_dot)
+        sp_lay.addWidget(self.lbl_status)
+        hero.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_timer = QLabel("00:00:00")
+        self.lbl_timer.setObjectName("TimerLabel")
+        self.lbl_timer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hero.addWidget(self.lbl_timer, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        main.addLayout(hero)
+        main.addStretch(1)
+
+        # Bottom Card 1: Clean Local | Online segmented switch
+        seg_card = QFrame()
+        seg_card.setObjectName("SegCard")
+        seg_lay = QHBoxLayout(seg_card)
+        seg_lay.setContentsMargins(5, 5, 5, 5)
+        seg_lay.setSpacing(4)
+
         self.btn_local = QPushButton("Локальный")
-        self.btn_local.setObjectName("ModeBtn")
+        self.btn_local.setObjectName("SegBtn")
         self.btn_local.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_local.clicked.connect(lambda: self._select_mode("local"))
 
         self.btn_online = QPushButton("Онлайн")
-        self.btn_online.setObjectName("ModeBtn")
+        self.btn_online.setObjectName("SegBtn")
         self.btn_online.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_online.clicked.connect(lambda: self._select_mode("online"))
 
-        btn_row.addWidget(self.btn_local)
-        btn_row.addWidget(self.btn_online)
-        mc_lay.addLayout(btn_row)
+        seg_lay.addWidget(self.btn_local, 1)
+        seg_lay.addWidget(self.btn_online, 1)
+        main.addWidget(seg_card)
 
-        self.lbl_mode_desc = QLabel("")
-        self.lbl_mode_desc.setObjectName("ModeDesc")
-        self.lbl_mode_desc.setWordWrap(True)
-        self.lbl_mode_desc.setMinimumHeight(54)
-        mc_lay.addWidget(self.lbl_mode_desc)
-        main.addWidget(mode_card)
+        # Bottom Card 2: Single-line compact stats + clickable version
+        mini_bar = QFrame()
+        mini_bar.setObjectName("MiniBar")
+        mb_lay = QHBoxLayout(mini_bar)
+        mb_lay.setContentsMargins(14, 10, 14, 10)
+        mb_lay.setSpacing(8)
 
-        # Power Control Card
-        pwr_card = QFrame()
-        pwr_card.setObjectName("Card")
-        pwr_card.setMinimumHeight(220)
-        pc_lay = QVBoxLayout(pwr_card)
-        pc_lay.setContentsMargins(16, 20, 16, 18)
-        pc_lay.setSpacing(10)
+        self.lbl_stat_left = QLabel("")
+        self.lbl_stat_left.setObjectName("MiniStat")
+        self.lbl_stat_mid = QLabel("")
+        self.lbl_stat_mid.setObjectName("MiniStat")
+        self.btn_ver = QPushButton(f"v{APP_VERSION}")
+        self.btn_ver.setObjectName("VerBtn")
+        self.btn_ver.setToolTip("Проверить обновления")
+        self.btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ver.clicked.connect(lambda: self._check_updates_async(manual=True))
 
-        self.btn_power = QPushButton("Включить")
-        self.btn_power.setObjectName("PowerBtn")
-        self.btn_power.setFixedSize(128, 128)
-        self.btn_power.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_power.clicked.connect(self._toggle_connection)
-        pc_lay.addWidget(self.btn_power, 0, Qt.AlignmentFlag.AlignHCenter)
+        mb_lay.addWidget(self.lbl_stat_left)
+        mb_lay.addStretch(1)
+        mb_lay.addWidget(self.lbl_stat_mid)
+        mb_lay.addStretch(1)
+        mb_lay.addWidget(self.btn_ver)
+        main.addWidget(mini_bar)
 
-        self.lbl_status = QLabel("Отключено")
-        self.lbl_status.setObjectName("StatusText")
-        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pc_lay.addWidget(self.lbl_status)
-
-        self.lbl_status_sub = QLabel("")
-        self.lbl_status_sub.setObjectName("StatusSub")
-        self.lbl_status_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pc_lay.addWidget(self.lbl_status_sub)
-        main.addWidget(pwr_card)
-
-        # Metrics Strip
-        met_row = QHBoxLayout()
-        met_row.setSpacing(8)
-        self.metric_cards: list[tuple[QLabel, QLabel, QLabel]] = []
-        for _ in range(3):
-            card = QFrame()
-            card.setObjectName("MetricCard")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 8, 10, 8)
-            cl.setSpacing(2)
-            t = QLabel("-")
-            t.setObjectName("MetricTitle")
-            v = QLabel("0")
-            v.setObjectName("MetricValue")
-            h = QLabel("")
-            h.setObjectName("MetricHint")
-            cl.addWidget(t)
-            cl.addWidget(v)
-            cl.addWidget(h)
-            met_row.addWidget(card)
-            self.metric_cards.append((t, v, h))
-        main.addLayout(met_row)
-
-        # Footer controls
-        foot = QHBoxLayout()
-        foot.setSpacing(6)
-        self.btn_log_toggle = QPushButton("Журнал")
-        self.btn_log_toggle.setObjectName("GhostBtn")
-        self.btn_log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_log_toggle.clicked.connect(self._toggle_log)
-
-        self.btn_settings = QPushButton("Сайты и сервер")
-        self.btn_settings.setObjectName("GhostBtn")
-        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_settings.clicked.connect(self._open_settings)
-
-        self.btn_tray = QPushButton("В трей")
-        self.btn_tray.setObjectName("GhostBtn")
-        self.btn_tray.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_tray.clicked.connect(self._hide_to_tray)
-
-        self.btn_quit = QPushButton("Выход")
-        self.btn_quit.setObjectName("GhostBtn")
-        self.btn_quit.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_quit.clicked.connect(self.quit_app)
-
-        foot.addWidget(self.btn_log_toggle)
-        foot.addWidget(self.btn_settings)
-        foot.addStretch()
-        foot.addWidget(self.btn_tray)
-        foot.addWidget(self.btn_quit)
-        main.addLayout(foot)
-
+        # Collapsible log drawer (hidden by default)
+        self.log_wrap = QWidget()
+        lw_lay = QVBoxLayout(self.log_wrap)
+        lw_lay.setContentsMargins(0, 2, 0, 0)
+        lw_lay.setSpacing(6)
         self.log_box = QPlainTextEdit()
         self.log_box.setObjectName("LogBox")
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(400)
-        self.log_box.setFixedHeight(170)
-        self.log_box.setVisible(False)
-        main.addWidget(self.log_box)
+        self.log_box.setFixedHeight(156)
+        lw_lay.addWidget(self.log_box)
 
-        self.setFixedHeight(590)
+        log_btns = QHBoxLayout()
+        log_btns.setSpacing(6)
+        btn_copy = QPushButton("Копировать")
+        btn_copy.setObjectName("GhostBtn")
+        btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_copy.clicked.connect(self._copy_log)
+        btn_clear = QPushButton("Очистить")
+        btn_clear.setObjectName("GhostBtn")
+        btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear.clicked.connect(self.log_box.clear)
+        log_btns.addWidget(btn_copy)
+        log_btns.addWidget(btn_clear)
+        log_btns.addStretch()
+        lw_lay.addLayout(log_btns)
+
+        self.log_wrap.setVisible(False)
+        main.addWidget(self.log_wrap)
+
+        self._recalc_height()
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(make_qicon("off"), self)
-        self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Отключено")
+        self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Отключён")
 
         menu = QMenu()
-        act_show = QAction("Открыть окно", self)
+        act_show = QAction("Открыть", self)
         act_show.triggered.connect(self._restore_from_tray)
         menu.addAction(act_show)
 
@@ -745,20 +1068,19 @@ class QuicBrasletWindow(QMainWindow):
         menu.addAction(self.act_toggle)
 
         menu.addSeparator()
-        act_local = QAction("Режим: Локальный (без серверов)", self)
+        act_local = QAction("Режим: Локальный", self)
         act_local.triggered.connect(lambda: self._select_mode("local"))
         menu.addAction(act_local)
 
-        act_online = QAction("Режим: Онлайн (QUIC-Браслет)", self)
+        act_online = QAction("Режим: Онлайн", self)
         act_online.triggered.connect(lambda: self._select_mode("online"))
         menu.addAction(act_online)
 
         menu.addSeparator()
-        act_upd = QAction("Проверить обновления", self)
+        act_upd = QAction("Обновления", self)
         act_upd.triggered.connect(lambda: self._check_updates_async(manual=True))
         menu.addAction(act_upd)
 
-        menu.addSeparator()
         act_exit = QAction("Выход", self)
         act_exit.triggered.connect(self.quit_app)
         menu.addAction(act_exit)
@@ -767,6 +1089,32 @@ class QuicBrasletWindow(QMainWindow):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
+
+    def _is_dark(self) -> bool:
+        return self.cfg.theme == "dark"
+
+    def _toggle_theme(self) -> None:
+        self.cfg.theme = "light" if self._is_dark() else "dark"
+        save_config(self.cfg)
+        self._apply_theme()
+        self._refresh_state_ui()
+
+    def _apply_theme(self) -> None:
+        dark = self._is_dark()
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(DARK_STYLESHEET if dark else LIGHT_STYLESHEET)
+        ic_color = "#D1D5DB" if dark else "#374151"
+        ic_active = "#111318" if dark else "#FFFFFF"
+        self.btn_theme.setIcon(_make_vector_icon("sun" if dark else "moon", ic_color))
+        self.btn_settings.setIcon(_make_vector_icon("sliders", ic_color))
+        log_open = self.log_wrap.isVisible()
+        self.btn_log_toggle.setProperty("active", "true" if log_open else "false")
+        self.btn_log_toggle.style().unpolish(self.btn_log_toggle)
+        self.btn_log_toggle.style().polish(self.btn_log_toggle)
+        self.btn_log_toggle.setIcon(_make_vector_icon("terminal", ic_active if log_open else ic_color))
+        self.btn_power.set_visual_state(self.state, dark)
+        self._update_metrics_labels(self.engine.get_stats() if (self.engine and self.state in ("local", "online")) else None)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -781,9 +1129,9 @@ class QuicBrasletWindow(QMainWindow):
             self._tray_hint_shown = True
             self.tray.showMessage(
                 APP_TITLE,
-                "Приложение свернуто в трей. Нажми на значок для возврата или Выхода.",
+                "Свёрнуто в трей возле часов.",
                 QSystemTrayIcon.MessageIcon.Information,
-                2500,
+                2200,
             )
 
     def _restore_from_tray(self) -> None:
@@ -792,18 +1140,23 @@ class QuicBrasletWindow(QMainWindow):
         self.raise_()
 
     def _recalc_height(self) -> None:
-        h = 590
+        h = 492
         if self.update_banner.isVisible():
             h += 54
-        if self.log_box.isVisible():
-            h += 180
+        if self.log_wrap.isVisible():
+            h += 204
         self.setFixedHeight(h)
 
     def _toggle_log(self) -> None:
-        vis = not self.log_box.isVisible()
-        self.log_box.setVisible(vis)
-        self.btn_log_toggle.setText("Скрыть" if vis else "Журнал")
+        vis = not self.log_wrap.isVisible()
+        self.log_wrap.setVisible(vis)
+        self._apply_theme()
         self._recalc_height()
+
+    def _copy_log(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.log_box.toPlainText())
 
     def _on_tray_message_clicked(self) -> None:
         if self._available_update is not None:
@@ -812,8 +1165,8 @@ class QuicBrasletWindow(QMainWindow):
 
     def _check_updates_async(self, manual: bool = False) -> None:
         if manual:
-            self.btn_check_update.setEnabled(False)
-            self.btn_check_update.setText("Проверка...")
+            self.btn_ver.setEnabled(False)
+            self.btn_ver.setText("...")
 
         def _worker() -> None:
             info = check_for_update(APP_VERSION)
@@ -822,25 +1175,25 @@ class QuicBrasletWindow(QMainWindow):
         threading.Thread(target=_worker, daemon=True, name="update-check").start()
 
     def _on_update_checked(self, info: UpdateInfo | None, manual: bool) -> None:
-        self.btn_check_update.setEnabled(True)
-        self.btn_check_update.setText("Обновления")
+        self.btn_ver.setEnabled(True)
+        self.btn_ver.setText(f"v{APP_VERSION}")
         if info is None:
             if manual:
-                QMessageBox.information(self, APP_TITLE, f"Установлена последняя версия v{APP_VERSION}.")
+                QMessageBox.information(self, APP_TITLE, f"Установлена актуальная версия v{APP_VERSION}.")
             return
 
         self._available_update = info
-        self.lbl_update_banner.setText(f"Доступно обновление v{info.version}")
+        self.lbl_update_banner.setText(f"Доступна v{info.version}")
         self.update_banner.setVisible(True)
         self._recalc_height()
-        self._append_log(f"[ОБНОВЛЕНИЕ] Найдена новая версия v{info.version} (текущая v{APP_VERSION}).")
+        self._append_log(f"[ОБНОВЛЕНИЕ] Найдена v{info.version} (текущая v{APP_VERSION}).")
 
         first_time = info.version != self._notified_update_ver
         if first_time:
             self._notified_update_ver = info.version
             self.tray.showMessage(
-                f"Доступно обновление {APP_TITLE} v{info.version}",
-                "Нажми здесь, чтобы скачать и установить новую версию.",
+                f"{APP_TITLE} v{info.version}",
+                "Доступно обновление. Нажми для установки.",
                 QSystemTrayIcon.MessageIcon.Information,
                 8000,
             )
@@ -852,13 +1205,13 @@ class QuicBrasletWindow(QMainWindow):
         if info is None:
             return
         size_mb = f"{info.zip_size / 1048576:.1f} МБ" if info.zip_size > 0 else "ZIP"
-        msg = f"Доступна новая версия QuicBraslet v{info.version} (установлена v{APP_VERSION}).\nРазмер: {size_mb}."
+        msg = f"Новая версия v{info.version} ({size_mb})."
         if info.notes:
-            msg += f"\n\nЧто нового:\n{info.notes}"
+            msg += f"\n\n{info.notes}"
         if getattr(sys, "frozen", False):
-            msg += "\n\nСкачать обновление и автоматически перезапустить приложение?"
+            msg += "\n\nУстановить и перезапустить?"
         else:
-            msg += "\n\nОткрыть страницу релиза в браузере?"
+            msg += "\n\nОткрыть релиз в браузере?"
 
         reply = QMessageBox.question(
             self,
@@ -908,14 +1261,18 @@ class QuicBrasletWindow(QMainWindow):
         if self._update_dlg is not None:
             self._update_dlg.close()
             self._update_dlg = None
-        QMessageBox.warning(self, f"{APP_TITLE} - Ошибка загрузки", f"Не удалось скачать обновление:\n{err}")
+        QMessageBox.warning(self, f"{APP_TITLE} - Ошибка загрузки", err)
 
     def _open_settings(self) -> bool:
-        dlg = ServerSettingsDialog(self.cfg, self)
+        dlg = ServerSettingsDialog(
+            self.cfg,
+            self,
+            on_check_update=lambda: self._check_updates_async(manual=True),
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._refresh_mode_ui()
             if self.state == "online":
-                self._append_log("[UI] Настройки сервера обновлены, перезапускаю Онлайн-режим...")
+                self._append_log("[UI] Настройки обновлены, перезапуск...")
                 self._stop_engine()
                 QTimer.singleShot(250, self._start_engine)
             return True
@@ -935,7 +1292,7 @@ class QuicBrasletWindow(QMainWindow):
         save_config(self.cfg)
         self._refresh_mode_ui()
         if self.state in ("local", "online", "connecting"):
-            self._append_log(f"[UI] Переключаю режим: {MODE_INFO[mode]['title']}...")
+            self._append_log(f"[UI] Режим: {'Онлайн' if mode == 'online' else 'Локальный'}")
             self._stop_engine()
             if mode == "online" and not self.cfg.has_online_server():
                 if not self._open_settings():
@@ -945,67 +1302,49 @@ class QuicBrasletWindow(QMainWindow):
     def _refresh_mode_ui(self) -> None:
         mode = self.cfg.mode
         self.btn_online.setProperty("selected", "true" if mode == "online" else "false")
-        self.btn_online.setProperty("mode", "online")
         self.btn_local.setProperty("selected", "true" if mode == "local" else "false")
-        self.btn_local.setProperty("mode", "local")
         for b in (self.btn_online, self.btn_local):
             b.style().unpolish(b)
             b.style().polish(b)
-        self.lbl_mode_desc.setText(
-            "YouTube, Instagram, Discord, X, RuTracker, BBC и др. идут напрямую на полной скорости (PAWS + SNI); ИИ, DeepL, Grammarly, Miro, Spotify, Rutor, Flibusta и др. - через встроенный EU-мост."
-            if (mode == "online" and self.cfg.is_using_public_helper())
-            else MODE_INFO[mode]["desc"]
+        self._update_metrics_labels(
+            self.engine.get_stats() if (self.engine and self.state in ("local", "online")) else None
         )
-        if mode == "online":
-            if self.cfg.is_using_public_helper():
-                self.lbl_server_badge.setText("Встроенный сервер (ИИ + Гео/IP)")
-            elif self.cfg.has_online_server():
-                self.lbl_server_badge.setText(f"Помощник: {self.cfg.eu_endpoint}")
-            else:
-                self.lbl_server_badge.setText("Нажми «Сайты и сервер»")
-        else:
-            self.lbl_server_badge.setText("Сервер не требуется")
-        self._update_metrics_labels(None)
 
     def _refresh_state_ui(self) -> None:
-        self.btn_power.setProperty("state", self.state)
-        self.btn_power.style().unpolish(self.btn_power)
-        self.btn_power.style().polish(self.btn_power)
-
+        self.btn_power.set_visual_state(self.state, self._is_dark())
         icon = make_qicon(self.state)
         self.tray.setIcon(icon)
         self.setWindowIcon(icon)
 
         if self.state == "off":
-            self.btn_power.setText("Включить")
+            pill_state = "off"
             self.btn_power.setEnabled(True)
-            self.lbl_status.setText("Отключено")
-            self.lbl_status_sub.setText(MODE_INFO[self.cfg.mode]["badge"])
+            self.status_dot.set_color("#9CA3AF")
+            self.lbl_status.setText("Отключён")
+            self.lbl_timer.setText("00:00:00")
             self.act_toggle.setText("Включить")
-            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Отключено")
+            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Отключён")
         elif self.state == "connecting":
-            self.btn_power.setText("Запуск...")
+            pill_state = "connecting"
             self.btn_power.setEnabled(False)
-            self.lbl_status.setText("Подключение...")
-            self.lbl_status_sub.setText(
-                "Подключаюсь к серверу-помощнику..." if self.cfg.mode == "online" else "Включаю локальный WinDivert..."
-            )
-            self.act_toggle.setText("Подключение...")
-            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Подключение...")
-        elif self.state == "online":
-            self.btn_power.setText("Выключить")
+            self.status_dot.set_color("#F59E0B")
+            self.lbl_status.setText("Запуск...")
+            self.lbl_timer.setText("...")
+            self.act_toggle.setText("Запуск...")
+            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Запуск")
+        else:
+            pill_state = "active"
             self.btn_power.setEnabled(True)
-            self.lbl_status.setText("Активно: Онлайн")
-            self.lbl_status_sub.setText("QUIC-Браслет + TCP-мост | 00:00:00")
+            self.status_dot.set_color("#10B981")
+            self.lbl_status.setText("Включён")
             self.act_toggle.setText("Выключить")
-            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Активно (Онлайн)")
-        elif self.state == "local":
-            self.btn_power.setText("Выключить")
-            self.btn_power.setEnabled(True)
-            self.lbl_status.setText("Активно: Локальный")
-            self.lbl_status_sub.setText("Без серверов (PAWS + SNI + голос) | 00:00:00")
-            self.act_toggle.setText("Выключить")
-            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Активно (Локальный)")
+            mode_label = "Онлайн" if self.state == "online" else "Локальный"
+            self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - {mode_label}")
+
+        for w in (self.status_pill, self.lbl_status):
+            w.setProperty("state", pill_state)
+            w.style().unpolish(w)
+            w.style().polish(w)
 
     def _toggle_connection(self) -> None:
         if self.state == "off":
@@ -1050,7 +1389,7 @@ class QuicBrasletWindow(QMainWindow):
                 eng.stop()
             except Exception:
                 pass
-            self._append_log("[СТОП] Отключено. Сеть возвращена в обычный режим.")
+            self._append_log("[СТОП] Отключено.")
         self.state = "off"
         self._refresh_state_ui()
         self._update_metrics_labels(None)
@@ -1060,64 +1399,47 @@ class QuicBrasletWindow(QMainWindow):
             return
         self.state = mode
         self._refresh_state_ui()
+        self._poll_stats()
 
     def _on_engine_error(self, err: str) -> None:
         self._append_log(f"[ОШИБКА] {err}")
         self.engine = None
         self.state = "off"
         self._refresh_state_ui()
-        if not self.log_box.isVisible():
+        if not self.log_wrap.isVisible():
             self._toggle_log()
-        QMessageBox.critical(self, f"{APP_TITLE} - Ошибка запуска", err)
+        QMessageBox.critical(self, f"{APP_TITLE} - Ошибка", err)
 
     def _update_metrics_labels(self, st: dict[str, Any] | None) -> None:
-        (t1, v1, h1), (t2, v2, h2), (t3, v3, h3) = self.metric_cards
+        val_c = "#F4F6FA" if self._is_dark() else "#111318"
         if self.cfg.mode == "online":
-            t1.setText("Напрямую")
-            t2.setText("Браслет")
-            t3.setText("TCP-мост")
             if st:
-                v1.setText(format_kb(st["direct_kb"]))
-                h1.setText(f"{st['direct_pct']:.0f}% твой IP")
-                v2.setText(format_kb(st["relay_kb"]))
-                h2.setText(f"потоки {st['quic_direct_flows']}/{st['quic_flows']}")
-                v3.setText(format_kb(st["tcp_kb"]))
-                h3.setText(f"{st['tcp_conns']} соед. | гол {st['voice_bypassed']}")
+                if st["direct_kb"] + st["relay_kb"] > 0:
+                    left_val = f"{st['direct_pct']:.0f}%"
+                elif st["local_tcp_splits"] > 0:
+                    left_val = str(st["local_tcp_splits"])
+                else:
+                    left_val = "0"
+                left_lbl = "Прямой" if (st["direct_kb"] + st["relay_kb"] > 0) else "Обход"
+                mid_val = format_kb(st["tcp_kb"])
+                self.lbl_stat_left.setText(f"{left_lbl} <b style='color:{val_c}'>{left_val}</b>")
+                self.lbl_stat_mid.setText(f"EU-мост <b style='color:{val_c}'>{mid_val}</b>")
             else:
-                v1.setText("0 КБ")
-                h1.setText("прямой IP")
-                v2.setText("0 КБ")
-                h2.setText("старт QUIC")
-                v3.setText("0 КБ")
-                h3.setText("Zero-MITM IPv4")
+                self.lbl_stat_left.setText(f"Обход <b style='color:{val_c}'>0</b>")
+                self.lbl_stat_mid.setText(f"EU-мост <b style='color:{val_c}'>0 КБ</b>")
         else:
-            t1.setText("TCP-обход")
-            t2.setText("Discord голос")
-            t3.setText("Сервер")
             if st:
-                v1.setText(str(st["local_tcp_splits"]))
-                h1.setText(f"QUIC->TCP: {st['local_quic_drops']}")
-                v2.setText(str(st["voice_bypassed"]))
-                h2.setText("свой decoy")
-                v3.setText("0 КБ")
-                h3.setText("автономно")
+                self.lbl_stat_left.setText(f"Обход <b style='color:{val_c}'>{st['local_tcp_splits']}</b>")
+                self.lbl_stat_mid.setText(f"Голос <b style='color:{val_c}'>{st['voice_bypassed']}</b>")
             else:
-                v1.setText("0")
-                h1.setText("PAWS + SNI")
-                v2.setText("0")
-                h2.setText("UDP 50000-50100")
-                v3.setText("0 КБ")
-                h3.setText("без серверов")
+                self.lbl_stat_left.setText(f"Обход <b style='color:{val_c}'>0</b>")
+                self.lbl_stat_mid.setText(f"Голос <b style='color:{val_c}'>0</b>")
 
     def _poll_stats(self) -> None:
         if self.engine is None or self.state not in ("local", "online"):
             return
         st = self.engine.get_stats()
-        up = format_uptime(st["uptime_s"])
-        if self.state == "online":
-            self.lbl_status_sub.setText(f"QUIC-Браслет + TCP-мост | {up}")
-        else:
-            self.lbl_status_sub.setText(f"Без серверов (PAWS + SNI + голос) | {up}")
+        self.lbl_timer.setText(format_uptime(st["uptime_s"]))
         self._update_metrics_labels(st)
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -1152,7 +1474,6 @@ def acquire_single_instance_mutex() -> int | None:
 def run_gui() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(DARK_STYLESHEET)
     app.setFont(QFont("Segoe UI", 10))
 
     mutex = acquire_single_instance_mutex()

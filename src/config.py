@@ -107,6 +107,7 @@ class AppConfig:
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
     extra_tcp_domains: list[str] = field(default_factory=list)
+    theme: str = "light"  # "light" (Swiss clean) or "dark"
 
     def has_online_server(self) -> bool:
         return bool(parse_endpoint(self.eu_endpoint) and len(self.token.strip()) >= 8)
@@ -208,6 +209,7 @@ def load_config() -> AppConfig:
             enable_discord_tcp=bool(data.get("enable_discord_tcp", True)),
             enable_books_forums=bool(data.get("enable_books_forums", True)),
             extra_tcp_domains=[str(d).strip().lower() for d in extra if str(d).strip()],
+            theme="dark" if str(data.get("theme", "light")).lower() == "dark" else "light",
         )
     except Exception:
         return AppConfig()

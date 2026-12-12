@@ -4,9 +4,16 @@ import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -17,6 +24,10 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -35,6 +46,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.HelperRelayClient
@@ -44,37 +56,230 @@ import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.vpn.BrasletVpnService
 import java.io.File
 import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
+
+private class SwissPowerButtonView(context: Context) : View(context) {
+    private var state: Int = RuntimeStats.STATE_OFF
+    private var isDark: Boolean = false
+
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ringFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val ringStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val innerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val arcRect = RectF()
+    private val density = resources.displayMetrics.density
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    fun setVisualState(newState: Int, dark: Boolean) {
+        if (state != newState || isDark != dark) {
+            state = newState
+            isDark = dark
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val minDim = minOf(width, height).toFloat()
+        if (minDim <= 0f) return
+
+        val active = state == RuntimeStats.STATE_LOCAL || state == RuntimeStats.STATE_ONLINE
+        val connecting = state == RuntimeStats.STATE_CONNECTING
+
+        // Soft radial glow behind active ring
+        if (active || connecting) {
+            val glowColor = if (active) {
+                Color.argb(if (isDark) 58 else 46, 16, 185, 129)
+            } else {
+                Color.argb(44, 245, 158, 11)
+            }
+            glowPaint.shader = RadialGradient(
+                cx, cy, minDim * 0.5f,
+                intArrayOf(glowColor, Color.TRANSPARENT),
+                floatArrayOf(0.55f, 1.0f),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawCircle(cx, cy, minDim * 0.5f, glowPaint)
+        }
+
+        // Outer ring
+        val ringR = minDim * 0.425f
+        ringFillPaint.color = Color.parseColor(if (isDark) "#171A22" else "#FFFFFF")
+        ringStrokePaint.strokeWidth = 2.4f * density
+        ringStrokePaint.color = when {
+            active -> Color.parseColor("#10B981")
+            connecting -> Color.parseColor("#F59E0B")
+            isDark -> Color.parseColor("#2A3040")
+            else -> Color.parseColor("#D1D5DB")
+        }
+        canvas.drawCircle(cx, cy, ringR, ringFillPaint)
+        canvas.drawCircle(cx, cy, ringR, ringStrokePaint)
+
+        // Inner circle
+        val innerR = minDim * 0.352f
+        innerFillPaint.color = when {
+            isDark && active -> Color.parseColor("#1D212C")
+            isDark -> Color.parseColor("#12151C")
+            else -> Color.parseColor("#111318")
+        }
+        canvas.drawCircle(cx, cy, innerR, innerFillPaint)
+
+        // Vector power icon
+        glyphPaint.strokeWidth = 3.0f * density
+        glyphPaint.color = when {
+            active -> Color.parseColor("#10B981")
+            connecting -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#9CA3AF")
+        }
+        val arcR = minDim * 0.105f
+        arcRect.set(cx - arcR, cy - arcR + 1.2f * density, cx + arcR, cy + arcR + 1.2f * density)
+        canvas.drawArc(arcRect, -52f, 284f, false, glyphPaint)
+        canvas.drawLine(cx, cy - arcR - 3.2f * density, cx, cy - 1.5f * density, glyphPaint)
+    }
+}
+
+private class SwissIconButtonView(context: Context, var iconKind: String) : View(context) {
+    private var iconColor: Int = Color.parseColor("#374151")
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+    private val rect = RectF()
+    private val density = resources.displayMetrics.density
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    fun setStyle(bg: GradientDrawable, colorHex: String, newKind: String? = null) {
+        background = bg
+        iconColor = Color.parseColor(colorHex)
+        if (newKind != null) iconKind = newKind
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val s = minOf(w, h) * 0.48f
+        val ox = (w - s) / 2f
+        val oy = (h - s) / 2f
+        paint.color = iconColor
+        paint.strokeWidth = 1.9f * density
+
+        when (iconKind) {
+            "moon" -> {
+                rect.set(ox + s * 0.12f, oy + s * 0.10f, ox + s * 0.88f, oy + s * 0.86f)
+                path.reset()
+                path.addArc(rect, 35f, 250f)
+                val inner = RectF(ox + s * 0.38f, oy + s * 0.04f, ox + s * 0.96f, oy + s * 0.62f)
+                path.arcTo(inner, 185f, -135f, false)
+                path.close()
+                canvas.drawPath(path, paint)
+            }
+            "sun" -> {
+                val cx = ox + s * 0.5f
+                val cy = oy + s * 0.5f
+                canvas.drawCircle(cx, cy, s * 0.19f, paint)
+                for (deg in 0 until 360 step 45) {
+                    val rad = Math.toRadians(deg.toDouble())
+                    val x1 = cx + (cos(rad) * s * 0.31f).toFloat()
+                    val y1 = cy + (sin(rad) * s * 0.31f).toFloat()
+                    val x2 = cx + (cos(rad) * s * 0.45f).toFloat()
+                    val y2 = cy + (sin(rad) * s * 0.45f).toFloat()
+                    canvas.drawLine(x1, y1, x2, y2, paint)
+                }
+            }
+            "terminal" -> {
+                canvas.drawLine(ox + s * 0.10f, oy + s * 0.24f, ox + s * 0.42f, oy + s * 0.50f, paint)
+                canvas.drawLine(ox + s * 0.42f, oy + s * 0.50f, ox + s * 0.10f, oy + s * 0.76f, paint)
+                canvas.drawLine(ox + s * 0.50f, oy + s * 0.76f, ox + s * 0.92f, oy + s * 0.76f, paint)
+            }
+            "sliders" -> {
+                val xs = floatArrayOf(ox + s * 0.20f, ox + s * 0.50f, ox + s * 0.80f)
+                val ks = floatArrayOf(oy + s * 0.62f, oy + s * 0.34f, oy + s * 0.68f)
+                for (i in 0..2) {
+                    val x = xs[i]
+                    val ky = ks[i]
+                    canvas.drawLine(x, oy + s * 0.08f, x, ky - s * 0.11f, paint)
+                    canvas.drawLine(x, ky + s * 0.11f, x, oy + s * 0.92f, paint)
+                    canvas.drawLine(x - s * 0.11f, ky, x + s * 0.11f, ky, paint)
+                }
+            }
+        }
+    }
+}
+
+private class StatusDotView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#9CA3AF")
+    }
+
+    fun setDotColor(hex: String) {
+        paint.color = Color.parseColor(hex)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val r = minOf(width, height) / 2f
+        canvas.drawCircle(width / 2f, height / 2f, r, paint)
+    }
+}
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var cfg: BrasletConfig
     private val handler = Handler(Looper.getMainLooper())
 
-    private lateinit var btnLocal: Button
-    private lateinit var btnOnline: Button
-    private lateinit var lblServerBadge: TextView
-    private lateinit var lblModeDesc: TextView
-    private lateinit var btnPower: Button
+    private lateinit var rootScroll: ScrollView
+    private lateinit var lblTitle: TextView
+    private lateinit var devBadge: TextView
+    private lateinit var btnTheme: SwissIconButtonView
+    private lateinit var btnLogToggle: SwissIconButtonView
+    private lateinit var btnSettings: SwissIconButtonView
+
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var lblUpdateBanner: TextView
+    private lateinit var btnBannerUpd: TextView
+
+    private lateinit var btnPower: SwissPowerButtonView
+    private lateinit var statusPill: LinearLayout
+    private lateinit var statusDot: StatusDotView
     private lateinit var lblStatus: TextView
-    private lateinit var lblStatusSub: TextView
+    private lateinit var lblTimer: TextView
 
-    private lateinit var mTitle1: TextView
-    private lateinit var mVal1: TextView
-    private lateinit var mHint1: TextView
-    private lateinit var mTitle2: TextView
-    private lateinit var mVal2: TextView
-    private lateinit var mHint2: TextView
-    private lateinit var mTitle3: TextView
-    private lateinit var mVal3: TextView
-    private lateinit var mHint3: TextView
+    private lateinit var segCard: LinearLayout
+    private lateinit var btnLocal: TextView
+    private lateinit var btnOnline: TextView
 
-    private lateinit var btnLogToggle: Button
+    private lateinit var miniBar: LinearLayout
+    private lateinit var lblStatLeft: TextView
+    private lateinit var lblStatMid: TextView
+    private lateinit var lblVerBtn: TextView
+
     private lateinit var logContainer: LinearLayout
     private lateinit var logScroll: ScrollView
     private lateinit var lblLogs: TextView
-    private lateinit var devBadge: TextView
-    private lateinit var updateBanner: LinearLayout
-    private lateinit var lblUpdateBanner: TextView
+    private lateinit var btnCopyLog: TextView
+    private lateinit var btnClearLog: TextView
 
     private var logVisible = false
     private var updateDialogOpen = false
@@ -101,7 +306,7 @@ class MainActivity : AppCompatActivity() {
         if (res.resultCode == Activity.RESULT_OK) {
             launchVpnService()
         } else {
-            Toast.makeText(this, "Нужно разрешение Android VPN для перехвата трафика.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Нужно разрешение Android VPN.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -172,315 +377,259 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun isDark(): Boolean = cfg.theme == BrasletConfig.THEME_DARK
+
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
 
-    private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Int, strokeDp: Int = 1): GradientDrawable {
+    private fun roundedBg(fillHex: String, strokeHex: String?, radiusDp: Int, strokeDp: Int = 1): GradientDrawable {
         return GradientDrawable().apply {
             setColor(Color.parseColor(fillHex))
-            setStroke(dp(strokeDp), Color.parseColor(strokeHex))
+            if (strokeHex != null && strokeDp > 0) {
+                setStroke(dp(strokeDp), Color.parseColor(strokeHex))
+            }
             cornerRadius = dp(radiusDp).toFloat()
         }
     }
 
+    private fun statSpan(label: String, value: String, mutedHex: String, strongHex: String): CharSequence {
+        val sb = SpannableStringBuilder("$label $value")
+        sb.setSpan(ForegroundColorSpan(Color.parseColor(mutedHex)), 0, label.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(ForegroundColorSpan(Color.parseColor(strongHex)), label.length + 1, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(StyleSpan(Typeface.BOLD), label.length + 1, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return sb
+    }
+
     private fun buildRootView(): View {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0D1117"))
+        rootScroll = ScrollView(this).apply {
             isFillViewport = true
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(20), dp(18), dp(24))
+            setPadding(dp(20), dp(18), dp(20), dp(22))
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(dp(18) + bars.left, dp(16) + bars.top, dp(18) + bars.right, dp(20) + bars.bottom)
+            v.setPadding(dp(20) + bars.left, dp(16) + bars.top, dp(20) + bars.right, dp(20) + bars.bottom)
             insets
         }
-        scroll.addView(root)
+        rootScroll.addView(root)
 
-        // Header
+        // Header: Brand + DEV pill (optional) + Theme / Log / Settings icon buttons
         val hdrRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(this).apply {
+        lblTitle = TextView(this).apply {
             text = "QUIC-Браслет"
-            setTextColor(Color.parseColor("#F0F6FC"))
-            textSize = 22f
+            textSize = 20f
             setTypeface(null, Typeface.BOLD)
-        }
-        val badge = TextView(this).apply {
-            text = "v$currentVersion"
-            setTextColor(Color.parseColor("#79C0FF"))
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#1F2937", "#30363D", 8)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(10) }
-            setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
         }
         devBadge = TextView(this).apply {
             text = "DEV"
-            setTextColor(Color.parseColor("#F2CC60"))
-            textSize = 10.5f
+            textSize = 10f
             setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#271E0B", "#D29922", 8)
             setPadding(dp(7), dp(2), dp(7), dp(2))
             visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
+            ).apply { marginStart = dp(8) }
             setOnClickListener { openSettingsDialog() }
         }
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        val btnCheckUpd = TextView(this).apply {
-            text = "Обновления"
-            setTextColor(Color.parseColor("#8B949E"))
-            textSize = 11.5f
-            background = roundedBg("#161B22", "#30363D", 8)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
+        btnTheme = SwissIconButtonView(this, "moon").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(8) }
+            contentDescription = "Сменить тему"
+            setOnClickListener { toggleTheme() }
         }
-        hdrRow.addView(title)
-        hdrRow.addView(badge)
-        hdrRow.addView(devBadge)
-        hdrRow.addView(spacer)
-        hdrRow.addView(btnCheckUpd)
-        root.addView(hdrRow)
-
-        val subtitle = TextView(this).apply {
-            text = "Android (без root): Локальный SNI + QUIC Connection Migration"
-            setTextColor(Color.parseColor("#8B949E"))
-            textSize = 12f
-            setPadding(0, dp(4), 0, dp(12))
-        }
-        root.addView(subtitle)
-
-        // Auto-Update Banner (hidden until a newer GitHub release is detected)
-        updateBanner = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg("#0F2937", "#22D3EE", 12)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-            setOnClickListener {
-                UpdateManager.latestAvailable?.let { showUpdateDialog(it) }
-            }
-        }
-        lblUpdateBanner = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#A5F3FC"))
-            textSize = 12.5f
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnBannerUpd = TextView(this).apply {
-            text = "Обновить"
-            setTextColor(Color.parseColor("#0D1117"))
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#22D3EE", "#22D3EE", 8)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-        }
-        updateBanner.addView(lblUpdateBanner)
-        updateBanner.addView(btnBannerUpd)
-        root.addView(updateBanner)
-
-        // Mode Card
-        val modeCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#161B22", "#30363D", 14)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-        }
-        val modeHdr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val lblModeTitle = TextView(this).apply {
-            text = "Режим подключения"
-            setTextColor(Color.parseColor("#8B949E"))
-            textSize = 11f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        lblServerBadge = TextView(this).apply {
-            setTextColor(Color.parseColor("#6E7681"))
-            textSize = 10.5f
-        }
-        modeHdr.addView(lblModeTitle)
-        modeHdr.addView(lblServerBadge)
-        modeCard.addView(modeHdr)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8); bottomMargin = dp(8) }
-        }
-        btnLocal = Button(this).apply {
-            text = "Локальный"
-            isAllCaps = false
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) }
-            setOnClickListener { selectMode(BrasletConfig.MODE_LOCAL) }
-        }
-        btnOnline = Button(this).apply {
-            text = "Онлайн"
-            isAllCaps = false
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(6) }
-            setOnClickListener { selectMode(BrasletConfig.MODE_ONLINE) }
-        }
-        btnRow.addView(btnLocal)
-        btnRow.addView(btnOnline)
-        modeCard.addView(btnRow)
-
-        lblModeDesc = TextView(this).apply {
-            setTextColor(Color.parseColor("#9DA7B3"))
-            textSize = 12f
-        }
-        modeCard.addView(lblModeDesc)
-        root.addView(modeCard)
-
-        // Power Card
-        val pwrCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = roundedBg("#161B22", "#30363D", 14)
-            setPadding(dp(16), dp(22), dp(16), dp(20))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-        }
-        btnPower = Button(this).apply {
-            text = "Включить"
-            isAllCaps = false
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(dp(136), dp(136))
-            setOnClickListener { toggleConnection() }
-        }
-        lblStatus = TextView(this).apply {
-            text = "Отключено"
-            setTextColor(Color.parseColor("#F0F6FC"))
-            textSize = 17f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(4))
-        }
-        lblStatusSub = TextView(this).apply {
-            setTextColor(Color.parseColor("#8B949E"))
-            textSize = 12f
-            gravity = Gravity.CENTER
-        }
-        pwrCard.addView(btnPower)
-        pwrCard.addView(lblStatus)
-        pwrCard.addView(lblStatusSub)
-        root.addView(pwrCard)
-
-        // Metrics Strip (3 cards)
-        val metRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
-        }
-        fun makeMetricCard(marginStartDp: Int, marginEndDp: Int): Triple<TextView, TextView, TextView> {
-            val c = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedBg("#161B22", "#262C36", 12)
-                setPadding(dp(10), dp(9), dp(10), dp(9))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(marginStartDp)
-                    marginEnd = dp(marginEndDp)
-                }
-            }
-            val t = TextView(this).apply { setTextColor(Color.parseColor("#8B949E")); textSize = 11f }
-            val v = TextView(this).apply {
-                setTextColor(Color.parseColor("#F0F6FC")); textSize = 14.5f; setTypeface(null, Typeface.BOLD)
-            }
-            val h = TextView(this).apply { setTextColor(Color.parseColor("#6E7681")); textSize = 10f }
-            c.addView(t); c.addView(v); c.addView(h)
-            metRow.addView(c)
-            return Triple(t, v, h)
-        }
-        val m1 = makeMetricCard(0, 4); mTitle1 = m1.first; mVal1 = m1.second; mHint1 = m1.third
-        val m2 = makeMetricCard(4, 4); mTitle2 = m2.first; mVal2 = m2.second; mHint2 = m2.third
-        val m3 = makeMetricCard(4, 0); mTitle3 = m3.first; mVal3 = m3.second; mHint3 = m3.third
-        root.addView(metRow)
-
-        // Action bar (Log + Sites & Server settings)
-        val foot = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        }
-        btnLogToggle = Button(this).apply {
-            text = "Журнал"
-            isAllCaps = false
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#C9D1D9"))
-            background = roundedBg("#161B22", "#30363D", 10)
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        btnLogToggle = SwissIconButtonView(this, "terminal").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(8) }
+            contentDescription = "Журнал"
             setOnClickListener {
                 logVisible = !logVisible
                 logContainer.visibility = if (logVisible) View.VISIBLE else View.GONE
-                text = if (logVisible) "Скрыть журнал" else "Журнал"
+                refreshUi()
                 if (logVisible) {
                     lblLogs.text = RuntimeStats.getLogsText()
                     logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
                 }
             }
         }
-        val btnSettings = Button(this).apply {
-            text = "Сайты и сервер"
-            isAllCaps = false
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#C9D1D9"))
-            background = roundedBg("#161B22", "#30363D", 10)
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(6) }
+        btnSettings = SwissIconButtonView(this, "sliders").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+            contentDescription = "Настройки"
             setOnClickListener { openSettingsDialog() }
         }
-        foot.addView(btnLogToggle)
-        foot.addView(btnSettings)
-        root.addView(foot)
+        hdrRow.addView(lblTitle)
+        hdrRow.addView(devBadge)
+        hdrRow.addView(spacer)
+        hdrRow.addView(btnTheme)
+        hdrRow.addView(btnLogToggle)
+        hdrRow.addView(btnSettings)
+        root.addView(hdrRow)
 
-        // Collapsible log box + copy/clear toolbar
+        // Compact Auto-Update Banner (hidden until new release)
+        updateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(9), dp(10), dp(9))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+            setOnClickListener { UpdateManager.latestAvailable?.let { showUpdateDialog(it) } }
+        }
+        lblUpdateBanner = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnBannerUpd = TextView(this).apply {
+            text = "Обновить"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        updateBanner.addView(lblUpdateBanner)
+        updateBanner.addView(btnBannerUpd)
+        root.addView(updateBanner)
+
+        // Center Hero: generous breathing space + Power ring + Status pill + Timer
+        val heroWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                topMargin = dp(18)
+                bottomMargin = dp(18)
+            }
+            minimumHeight = dp(260)
+        }
+        btnPower = SwissPowerButtonView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(172), dp(172))
+            setOnClickListener { toggleConnection() }
+        }
+        statusPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(13), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        statusDot = StatusDotView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
+        }
+        lblStatus = TextView(this).apply {
+            text = "Отключён"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+        }
+        statusPill.addView(statusDot)
+        statusPill.addView(lblStatus)
+
+        lblTimer = TextView(this).apply {
+            text = "00:00:00"
+            textSize = 13.5f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        heroWrap.addView(btnPower)
+        heroWrap.addView(statusPill)
+        heroWrap.addView(lblTimer)
+        root.addView(heroWrap)
+
+        // Bottom Card 1: Clean segmented mode selector (Local | Online)
+        segCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        btnLocal = TextView(this).apply {
+            text = "Локальный"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(3) }
+            setOnClickListener { selectMode(BrasletConfig.MODE_LOCAL) }
+        }
+        btnOnline = TextView(this).apply {
+            text = "Онлайн"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(3) }
+            setOnClickListener { selectMode(BrasletConfig.MODE_ONLINE) }
+        }
+        segCard.addView(btnLocal)
+        segCard.addView(btnOnline)
+        root.addView(segCard)
+
+        // Bottom Card 2: Single-line compact stats + clickable version
+        miniBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        lblStatLeft = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+        }
+        val sp1 = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+        lblStatMid = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+        }
+        val sp2 = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+        lblVerBtn = TextView(this).apply {
+            text = "v$currentVersion"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
+        }
+        miniBar.addView(lblStatLeft)
+        miniBar.addView(sp1)
+        miniBar.addView(lblStatMid)
+        miniBar.addView(sp2)
+        miniBar.addView(lblVerBtn)
+        root.addView(miniBar)
+
+        // Collapsible log drawer (hidden by default)
         logContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
         }
         lblLogs = TextView(this).apply {
-            setTextColor(Color.parseColor("#C9D1D9"))
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         logScroll = ScrollView(this).apply {
-            background = roundedBg("#0A0D12", "#262C36", 10)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220))
             addView(lblLogs)
         }
         val logTools = LinearLayout(this).apply {
@@ -490,26 +639,24 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         }
-        val btnCopyLog = Button(this).apply {
+        btnCopyLog = TextView(this).apply {
             text = "Копировать лог"
-            isAllCaps = false
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#79C0FF"))
-            background = roundedBg("#161B22", "#30363D", 8)
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(4) }
             setOnClickListener {
                 val txt = RuntimeStats.getLogsText()
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm?.setPrimaryClip(ClipData.newPlainText("QuicBraslet Log", txt))
-                Toast.makeText(this@MainActivity, "Лог скопирован (${txt.lines().size} строк)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Скопировано (${txt.lines().size} строк)", Toast.LENGTH_SHORT).show()
             }
         }
-        val btnClearLog = Button(this).apply {
+        btnClearLog = TextView(this).apply {
             text = "Очистить"
-            isAllCaps = false
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#8B949E"))
-            background = roundedBg("#161B22", "#30363D", 8)
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginStart = dp(4) }
             setOnClickListener {
                 RuntimeStats.clearLogs()
@@ -522,7 +669,14 @@ class MainActivity : AppCompatActivity() {
         logContainer.addView(logTools)
         root.addView(logContainer)
 
-        return scroll
+        return rootScroll
+    }
+
+    private fun toggleTheme() {
+        val next = if (isDark()) BrasletConfig.THEME_LIGHT else BrasletConfig.THEME_DARK
+        cfg = cfg.copy(theme = next)
+        BrasletConfig.save(this, cfg)
+        refreshUi()
     }
 
     private fun selectMode(mode: String) {
@@ -576,96 +730,122 @@ class MainActivity : AppCompatActivity() {
         startService(intent)
     }
 
-    private fun refreshUi() {
-        devBadge.visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
-        val isOnlineMode = cfg.mode == BrasletConfig.MODE_ONLINE
-        if (isOnlineMode) {
-            btnOnline.background = roundedBg("#0F2937", "#22D3EE", 10)
-            btnOnline.setTextColor(Color.parseColor("#79C0FF"))
-            btnLocal.background = roundedBg("#0D1117", "#30363D", 10)
-            btnLocal.setTextColor(Color.parseColor("#8B949E"))
-            lblServerBadge.text = when {
-                cfg.isUsingPublicHelper() -> "Встроенный сервер (QUIC + ИИ)"
-                cfg.hasOnlineServer() -> "Помощник: ${cfg.euEndpoint}"
-                else -> "Нажми «Сайты и сервер»"
-            }
-            lblModeDesc.text = if (cfg.isUsingPublicHelper()) {
-                "YouTube, RuTracker, Discord и X идут на 95-98% напрямую; ChatGPT, Claude, Gemini и Grok — через встроенный EU-мост; Instagram и Telegram — локально."
-            } else {
-                "YouTube, RuTracker, Discord CDN и X идут на 95-98% напрямую с твоего IP. " +
-                    "ChatGPT, Claude, Instagram, Telegram, Flibusta и Discord работают через твой сервер-помощник."
-            }
+    private fun applyPalette() {
+        val dark = isDark()
+        val bgHex = if (dark) "#0E1015" else "#F7F8FA"
+        val cardHex = if (dark) "#161922" else "#FFFFFF"
+        val borderHex = if (dark) "#242936" else "#E5E7EB"
+        val textHex = if (dark) "#F4F6FA" else "#111318"
+        val mutedHex = if (dark) "#8B93A6" else "#6B7280"
+        val iconHex = if (dark) "#D1D5DB" else "#374151"
+        val activeBgHex = if (dark) "#F4F6FA" else "#111318"
+        val activeTextHex = if (dark) "#111318" else "#FFFFFF"
+
+        rootScroll.setBackgroundColor(Color.parseColor(bgHex))
+        window.statusBarColor = Color.parseColor(bgHex)
+        window.navigationBarColor = Color.parseColor(bgHex)
+        val insetsCtrl = WindowInsetsControllerCompat(window, window.decorView)
+        insetsCtrl.isAppearanceLightStatusBars = !dark
+        insetsCtrl.isAppearanceLightNavigationBars = !dark
+
+        lblTitle.setTextColor(Color.parseColor(textHex))
+        devBadge.setTextColor(Color.parseColor(if (dark) "#FCD34D" else "#92400E"))
+        devBadge.background = roundedBg(if (dark) "#261E0B" else "#FFFBEB", if (dark) "#92400E" else "#FDE68A", 8)
+
+        btnTheme.setStyle(roundedBg(cardHex, borderHex, 10), iconHex, if (dark) "sun" else "moon")
+        btnSettings.setStyle(roundedBg(cardHex, borderHex, 10), iconHex, "sliders")
+        if (logVisible) {
+            btnLogToggle.setStyle(roundedBg(activeBgHex, activeBgHex, 10), activeTextHex, "terminal")
         } else {
-            btnLocal.background = roundedBg("#122B1E", "#3FB950", 10)
-            btnLocal.setTextColor(Color.parseColor("#7EE787"))
-            btnOnline.background = roundedBg("#0D1117", "#30363D", 10)
-            btnOnline.setTextColor(Color.parseColor("#8B949E"))
-            lblServerBadge.text = "Сервер не требуется"
-            lblModeDesc.text =
-                "Автономный обход без root и без серверов (разрез SNI + Discord голос). " +
-                "Банки РФ и Госуслуги автоматически исключены из туннеля."
+            btnLogToggle.setStyle(roundedBg(cardHex, borderHex, 10), iconHex, "terminal")
+        }
+
+        updateBanner.background = roundedBg(if (dark) "#0B2620" else "#ECFDF5", if (dark) "#10B981" else "#A7F3D0", 12)
+        lblUpdateBanner.setTextColor(Color.parseColor(if (dark) "#6EE7B7" else "#065F46"))
+        btnBannerUpd.background = roundedBg(activeBgHex, null, 8, 0)
+        btnBannerUpd.setTextColor(Color.parseColor(activeTextHex))
+
+        segCard.background = roundedBg(cardHex, borderHex, 14)
+        miniBar.background = roundedBg(cardHex, borderHex, 12)
+        lblTimer.setTextColor(Color.parseColor(mutedHex))
+        lblVerBtn.setTextColor(Color.parseColor(mutedHex))
+
+        logScroll.background = roundedBg(if (dark) "#0B0D12" else "#FFFFFF", borderHex, 12)
+        lblLogs.setTextColor(Color.parseColor(if (dark) "#CBD5E1" else "#1F2937"))
+        btnCopyLog.background = roundedBg(cardHex, borderHex, 9)
+        btnCopyLog.setTextColor(Color.parseColor(textHex))
+        btnClearLog.background = roundedBg(cardHex, borderHex, 9)
+        btnClearLog.setTextColor(Color.parseColor(mutedHex))
+    }
+
+    private fun refreshUi() {
+        applyPalette()
+        val dark = isDark()
+        devBadge.visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
+
+        val isOnlineMode = cfg.mode == BrasletConfig.MODE_ONLINE
+        val activeBgHex = if (dark) "#F4F6FA" else "#111318"
+        val activeTextHex = if (dark) "#111318" else "#FFFFFF"
+        val mutedHex = if (dark) "#8B93A6" else "#6B7280"
+        val strongHex = if (dark) "#F4F6FA" else "#111318"
+
+        if (isOnlineMode) {
+            btnOnline.background = roundedBg(activeBgHex, null, 10, 0)
+            btnOnline.setTextColor(Color.parseColor(activeTextHex))
+            btnLocal.background = null
+            btnLocal.setTextColor(Color.parseColor(mutedHex))
+        } else {
+            btnLocal.background = roundedBg(activeBgHex, null, 10, 0)
+            btnLocal.setTextColor(Color.parseColor(activeTextHex))
+            btnOnline.background = null
+            btnOnline.setTextColor(Color.parseColor(mutedHex))
         }
 
         val st = RuntimeStats.state
         val up = RuntimeStats.formatUptime(RuntimeStats.uptimeSeconds())
+        btnPower.setVisualState(st, dark)
+
         when (st) {
             RuntimeStats.STATE_CONNECTING -> {
-                btnPower.text = "Запуск..."
                 btnPower.isEnabled = false
-                btnPower.background = roundedBg("#271E0B", "#D29922", 68, 4)
-                btnPower.setTextColor(Color.parseColor("#F2CC60"))
-                lblStatus.text = "Подключение..."
-                lblStatusSub.text = if (isOnlineMode) "Подключаюсь к помощнику..." else "Запускаю локальный VpnService..."
+                statusDot.setDotColor("#F59E0B")
+                statusPill.background = roundedBg(if (dark) "#261E0B" else "#FFFBEB", if (dark) "#92400E" else "#FDE68A", 99)
+                lblStatus.setTextColor(Color.parseColor(if (dark) "#FCD34D" else "#92400E"))
+                lblStatus.text = "Запуск..."
+                lblTimer.text = "..."
             }
-            RuntimeStats.STATE_ONLINE -> {
-                btnPower.text = "Выключить"
+            RuntimeStats.STATE_ONLINE, RuntimeStats.STATE_LOCAL -> {
                 btnPower.isEnabled = true
-                btnPower.background = roundedBg("#0C2530", "#22D3EE", 68, 4)
-                btnPower.setTextColor(Color.parseColor("#A5F3FC"))
-                lblStatus.text = "Активно: Онлайн"
-                lblStatusSub.text = "QUIC-Браслет + TCP-мост | $up"
-            }
-            RuntimeStats.STATE_LOCAL -> {
-                btnPower.text = "Выключить"
-                btnPower.isEnabled = true
-                btnPower.background = roundedBg("#102A1A", "#3FB950", 68, 4)
-                btnPower.setTextColor(Color.parseColor("#A7F3D0"))
-                lblStatus.text = "Активно: Локальный"
-                lblStatusSub.text = "Без серверов (SNI + голос) | $up"
+                statusDot.setDotColor("#10B981")
+                statusPill.background = roundedBg(if (dark) "#0B2620" else "#ECFDF5", if (dark) "#065F46" else "#A7F3D0", 99)
+                lblStatus.setTextColor(Color.parseColor(if (dark) "#6EE7B7" else "#065F46"))
+                lblStatus.text = "Включён"
+                lblTimer.text = up
             }
             else -> {
-                btnPower.text = "Включить"
                 btnPower.isEnabled = true
-                btnPower.background = roundedBg("#161B22", "#30363D", 68, 4)
-                btnPower.setTextColor(Color.parseColor("#F0F6FC"))
-                lblStatus.text = "Отключено"
-                lblStatusSub.text = RuntimeStats.lastError ?: if (isOnlineMode) "95-98% прямой IP + Zero-MITM" else "Без серверов - 0 КБ"
+                statusDot.setDotColor("#9CA3AF")
+                statusPill.background = roundedBg(if (dark) "#1B1F2A" else "#F3F4F6", if (dark) "#2A3040" else "#E5E7EB", 99)
+                lblStatus.setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#4B5563"))
+                lblStatus.text = "Отключён"
+                lblTimer.text = RuntimeStats.lastError ?: "00:00:00"
             }
         }
 
         if (isOnlineMode) {
             val dB = RuntimeStats.directBytes.get()
             val rB = RuntimeStats.relayBytes.get()
-            val pct = if (dB + rB > 0) (100.0 * dB / (dB + rB)) else 0.0
-            mTitle1.text = "Напрямую"
-            mVal1.text = RuntimeStats.formatKb(dB)
-            mHint1.text = String.format(Locale.US, "%.0f%% твой IP", pct)
-            mTitle2.text = "Браслет"
-            mVal2.text = RuntimeStats.formatKb(rB)
-            mHint2.text = "потоки ${RuntimeStats.quicDirectFlows.get()}/${RuntimeStats.quicFlows.get()}"
-            mTitle3.text = "TCP-мост"
-            mVal3.text = RuntimeStats.formatKb(RuntimeStats.tcpBridgeBytes.get())
-            mHint3.text = "${RuntimeStats.tcpBridgeConns.get()} соед. | гол ${RuntimeStats.voiceBypassed.get()}"
+            val splits = RuntimeStats.localTcpSplits.get()
+            if (dB + rB > 0) {
+                val pct = String.format(Locale.US, "%.0f%%", 100.0 * dB / (dB + rB))
+                lblStatLeft.text = statSpan("Прямой", pct, mutedHex, strongHex)
+            } else {
+                lblStatLeft.text = statSpan("Обход", splits.toString(), mutedHex, strongHex)
+            }
+            lblStatMid.text = statSpan("Мост", RuntimeStats.formatKb(RuntimeStats.tcpBridgeBytes.get()), mutedHex, strongHex)
         } else {
-            mTitle1.text = "TCP-обход"
-            mVal1.text = RuntimeStats.localTcpSplits.get().toString()
-            mHint1.text = "QUIC->TCP: ${RuntimeStats.localQuicDrops.get()}"
-            mTitle2.text = "Discord голос"
-            mVal2.text = RuntimeStats.voiceBypassed.get().toString()
-            mHint2.text = "свой decoy"
-            mTitle3.text = "Сервер"
-            mVal3.text = "0 КБ"
-            mHint3.text = "автономно"
+            lblStatLeft.text = statSpan("Обход", RuntimeStats.localTcpSplits.get().toString(), mutedHex, strongHex)
+            lblStatMid.text = statSpan("Голос", RuntimeStats.voiceBypassed.get().toString(), mutedHex, strongHex)
         }
 
         if (logVisible) {
@@ -678,7 +858,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshUpdateBanner() {
         val info = UpdateManager.latestAvailable
         if (info != null && UpdateManager.compareVersions(info.version, currentVersion) > 0) {
-            lblUpdateBanner.text = "Доступно обновление v${info.version}"
+            lblUpdateBanner.text = "Доступна v${info.version}"
             updateBanner.visibility = View.VISIBLE
         } else {
             updateBanner.visibility = View.GONE
@@ -704,7 +884,7 @@ class MainActivity : AppCompatActivity() {
                         showUpdateDialog(info)
                     }
                 } else if (manual) {
-                    Toast.makeText(this, "Установлена последняя версия v$currentVersion", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Актуальная версия v$currentVersion", Toast.LENGTH_SHORT).show()
                 }
             }
         }.start()
@@ -715,19 +895,17 @@ class MainActivity : AppCompatActivity() {
         updateDialogOpen = true
         val sizeStr = if (info.apkSize > 0) String.format(Locale.US, "%.1f МБ", info.apkSize / 1048576.0) else "APK"
         val msg = buildString {
-            append("Найдена новая версия QuicBraslet: v").append(info.version)
-            append(" (сейчас v").append(currentVersion).append(").\n")
-            append("Размер: ").append(sizeStr)
+            append("Новая версия v").append(info.version).append(" (").append(sizeStr).append(").")
             if (info.notes.isNotBlank()) {
-                append("\n\nЧто нового:\n").append(info.notes)
+                append("\n\n").append(info.notes)
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("Доступно обновление v${info.version}")
+            .setTitle("Обновление v${info.version}")
             .setMessage(msg)
             .setOnDismissListener { updateDialogOpen = false }
             .setNegativeButton("Позже", null)
-            .setPositiveButton("Обновить сейчас") { _, _ ->
+            .setPositiveButton("Обновить") { _, _ ->
                 startApkDownloadAndInstall(info)
             }
             .show()
@@ -739,7 +917,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(16), dp(20), dp(12))
         }
         val lblProg = TextView(this).apply {
-            text = "Подключаюсь к GitHub..."
+            text = "Загрузка v${info.version}..."
             textSize = 13f
             setPadding(0, 0, 0, dp(10))
         }
@@ -769,11 +947,11 @@ class MainActivity : AppCompatActivity() {
                             bar.progress = pct
                             lblProg.text = String.format(
                                 Locale.US,
-                                "Скачивание: %.1f / %.1f МБ (%d%%)",
+                                "%.1f / %.1f МБ (%d%%)",
                                 got / 1048576.0, total / 1048576.0, pct
                             )
                         } else {
-                            lblProg.text = String.format(Locale.US, "Скачивание: %.1f МБ...", got / 1048576.0)
+                            lblProg.text = String.format(Locale.US, "%.1f МБ...", got / 1048576.0)
                         }
                     }
                 }
@@ -794,10 +972,10 @@ class MainActivity : AppCompatActivity() {
         if (!packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
             AlertDialog.Builder(this)
-                .setTitle("Разрешить установку обновлений")
-                .setMessage("Чтобы QuicBraslet обновлялся сам, включи «Разрешение на установку» для этого приложения и вернись назад.")
+                .setTitle("Разрешить установку")
+                .setMessage("Включи разрешение на установку обновлений для QuicBraslet и вернись назад.")
                 .setNegativeButton("Отмена", null)
-                .setPositiveButton("Открыть настройки") { _, _ ->
+                .setPositiveButton("Настройки") { _, _ ->
                     val i = Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:$packageName")
@@ -825,28 +1003,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSettingsDialog() {
+        val dark = isDark()
+        val bgHex = if (dark) "#0E1015" else "#F7F8FA"
+        val cardHex = if (dark) "#161922" else "#FFFFFF"
+        val borderHex = if (dark) "#2A3040" else "#D1D5DB"
+        val textHex = if (dark) "#F4F6FA" else "#111318"
+        val mutedHex = if (dark) "#8B93A6" else "#6B7280"
+
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0D1117"))
+            setBackgroundColor(Color.parseColor(bgHex))
             setPadding(dp(18), dp(14), dp(18), dp(14))
         }
         scroll.addView(box)
 
         fun label(txt: String) = TextView(this).apply {
             text = txt
-            setTextColor(Color.parseColor("#8B949E"))
+            setTextColor(Color.parseColor(mutedHex))
             textSize = 11.5f
-            setPadding(0, dp(8), 0, dp(3))
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(4))
         }
 
         fun input(value: String, hintTxt: String, password: Boolean = false) = EditText(this).apply {
             setText(value)
             hint = hintTxt
-            setTextColor(Color.parseColor("#F0F6FC"))
-            setHintTextColor(Color.parseColor("#6E7681"))
+            setTextColor(Color.parseColor(textHex))
+            setHintTextColor(Color.parseColor(mutedHex))
             textSize = 13f
-            background = roundedBg("#161B22", "#30363D", 8)
+            background = roundedBg(cardHex, borderHex, 8)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             inputType = if (password) {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -858,112 +1044,117 @@ class MainActivity : AppCompatActivity() {
         fun check(txt: String, checked: Boolean) = CheckBox(this).apply {
             text = txt
             isChecked = checked
-            setTextColor(Color.parseColor("#E6EDF3"))
+            setTextColor(Color.parseColor(textHex))
             textSize = 13f
         }
 
-        box.addView(label("Основной сервер-помощник (host:port):"))
+        box.addView(label("СЕРВЕР-ПОМОЩНИК (ОНЛАЙН)"))
         val inEu = input(cfg.euEndpoint, "helper.example.com:8443")
         box.addView(inEu)
 
-        box.addView(label("Доп. сервер Anycast (необязательно):"))
-        val inMsk = input(cfg.mskEndpoint, "ru-helper.example.com:8443")
+        box.addView(label("ДОП. СЕРВЕР (ОПЦИОНАЛЬНО)"))
+        val inMsk = input(cfg.mskEndpoint, "host:8443")
         box.addView(inMsk)
 
-        box.addView(label("Токен доступа (от 8 символов):"))
-        val inToken = input(cfg.token, "секретный токен", password = true)
+        box.addView(label("ТОКЕН (ОТ 8 СИМВОЛОВ)"))
+        val inToken = input(cfg.token, "токен", password = true)
         box.addView(inToken)
 
-        val chkTls = check("Использовать TLS (рекомендуется)", cfg.useTls)
+        val chkTls = check("TLS", cfg.useTls)
         box.addView(chkTls)
 
-        // Live ping test row
         val pingRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, dp(6))
         }
         val btnPing = Button(this).apply {
-            text = "Проверить связь"
+            text = "Проверить"
             isAllCaps = false
             textSize = 12f
-            setTextColor(Color.parseColor("#E6EDF3"))
-            background = roundedBg("#161B22", "#30363D", 8)
+            setTextColor(Color.parseColor(textHex))
+            background = roundedBg(cardHex, borderHex, 8)
             setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val btnUsePublic = Button(this).apply {
+            text = "Встроенный"
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.parseColor(textHex))
+            background = roundedBg(cardHex, borderHex, 8)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
         }
         val lblPing = TextView(this).apply {
             textSize = 11.5f
-            setPadding(dp(10), 0, 0, 0)
+            setPadding(dp(8), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         btnPing.setOnClickListener {
             val ep = DomainRouter.parseEndpoint(inEu.text.toString())
             val tok = inToken.text.toString().trim()
             if (ep == null) {
-                lblPing.setTextColor(Color.parseColor("#F85149"))
-                lblPing.text = "Укажи host:port"
+                lblPing.setTextColor(Color.parseColor("#EF4444"))
+                lblPing.text = "Неверный адрес"
                 return@setOnClickListener
             }
             if (tok.length < 8) {
-                lblPing.setTextColor(Color.parseColor("#F85149"))
-                lblPing.text = "Токен короче 8 символов"
+                lblPing.setTextColor(Color.parseColor("#EF4444"))
+                lblPing.text = "Токен < 8"
                 return@setOnClickListener
             }
             btnPing.isEnabled = false
-            lblPing.setTextColor(Color.parseColor("#D29922"))
-            lblPing.text = "Проверяю..."
+            lblPing.setTextColor(Color.parseColor("#F59E0B"))
+            lblPing.text = "..."
             val tls = chkTls.isChecked
             Thread {
                 val (ok, msg) = HelperRelayClient.testConnection(ep.first, ep.second, tok, tls)
                 handler.post {
                     btnPing.isEnabled = true
-                    lblPing.setTextColor(Color.parseColor(if (ok) "#3FB950" else "#F85149"))
+                    lblPing.setTextColor(Color.parseColor(if (ok) "#10B981" else "#EF4444"))
                     lblPing.text = msg
                 }
             }.start()
         }
+        btnUsePublic.setOnClickListener {
+            inEu.setText(BrasletConfig.PUBLIC_EU_ENDPOINT)
+            inMsk.setText("")
+            inToken.setText(BrasletConfig.PUBLIC_QUIC_TOKEN)
+            chkTls.isChecked = true
+            lblPing.setTextColor(Color.parseColor("#10B981"))
+            lblPing.text = "Встроенный EU"
+        }
         pingRow.addView(btnPing)
+        pingRow.addView(btnUsePublic)
         pingRow.addView(lblPing)
         box.addView(pingRow)
 
-        val btnUsePublic = Button(this).apply {
-            text = "Вернуть встроенный сервер (QUIC + ИИ)"
-            isAllCaps = false
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#79C0FF"))
-            background = roundedBg("#0F2937", "#22D3EE", 8)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener {
-                inEu.setText(BrasletConfig.PUBLIC_EU_ENDPOINT)
-                inMsk.setText("")
-                inToken.setText(BrasletConfig.PUBLIC_QUIC_TOKEN)
-                chkTls.isChecked = true
-                lblPing.setTextColor(Color.parseColor("#79C0FF"))
-                lblPing.text = "Подставлен встроенный сервер (QUIC + ИИ)"
-            }
-        }
-        box.addView(btnUsePublic)
-
-        box.addView(label("Сайты через Zero-MITM помощник (Онлайн):"))
+        box.addView(label("СЕРВИСЫ"))
         val chkGpt = check("ChatGPT / OpenAI", cfg.enableChatGpt)
         val chkClaude = check("Claude / Anthropic", cfg.enableClaude)
         val chkIg = check("Instagram", cfg.enableInstagram)
-        val chkTg = check("Telegram (чаты и медиа, IP-блок)", cfg.enableTelegram)
-        val chkDisc = check("Discord (чат и обновления)", cfg.enableDiscordTcp)
+        val chkTg = check("Telegram", cfg.enableTelegram)
+        val chkDisc = check("Discord", cfg.enableDiscordTcp)
         val chkBooks = check("Flibusta / ntc.party", cfg.enableBooksForums)
         box.addView(chkGpt); box.addView(chkClaude); box.addView(chkIg); box.addView(chkTg); box.addView(chkDisc); box.addView(chkBooks)
 
-        box.addView(label("Свои домены (через запятую):"))
-        val inExtra = input(cfg.extraDomains.joinToString(", "), "gemini.google.com, spotify.com")
+        box.addView(label("СВОИ ДОМЕНЫ (ЧЕРЕЗ ЗАПЯТУЮ)"))
+        val inExtra = input(cfg.extraDomains.joinToString(", "), "example.com")
         box.addView(inExtra)
 
-        box.addView(label("Диагностика:"))
-        val chkDebug = check("Режим разработки (лог всех запросов и ошибок)", cfg.debugMode)
+        box.addView(label("ДИАГНОСТИКА"))
+        val chkDebug = check("Режим разработки", cfg.debugMode)
         box.addView(chkDebug)
 
-        AlertDialog.Builder(this)
-            .setTitle("Сайты и сервер-помощник")
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Настройки")
             .setView(scroll)
+            .setNeutralButton("Обновления") { _, _ ->
+                checkUpdatesAsync(manual = true, forceDialog = true)
+            }
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Сохранить") { _, _ ->
                 val euRaw = inEu.text.toString().trim()
@@ -992,6 +1183,7 @@ class MainActivity : AppCompatActivity() {
                     handler.postDelayed({ startWithConsentCheck() }, 350L)
                 }
             }
-            .show()
+            .create()
+        dlg.show()
     }
 }
