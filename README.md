@@ -1,5 +1,7 @@
 <div align="center">
 
+**Русский** | [English](README.en.md)
+
 # QuicBraslet
 
 **Открытая клиентская реализация академической техники QUIC Connection Migration (RFC 9000 / QUICstep / Stork) для Windows и Android (без root)**  

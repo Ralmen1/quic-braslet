@@ -1,0 +1,174 @@
+<div align="center">
+
+[Русский](README.md) | **English**
+
+# QuicBraslet
+
+**Open-source client implementation of RFC 9000 QUIC Connection Migration (QUICstep / Stork) for Windows and Android (no root)**  
+Only the initial 5-16 KB handshake traverses a lightweight helper server while bulk media migrates directly back to your native IP: orders of magnitude lighter than a full VPN, with native gaming latency, zero broken local banking apps, standalone zero-server local mode, and transparent proxy-free Telegram bypass
+
+[![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=Download&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-quick-start)
+[![Android](https://img.shields.io/badge/Android-10--15%20%28no%20root%29-3fb950?style=for-the-badge)](#android-no-root)
+[![RFC 9000](https://img.shields.io/badge/Protocol-RFC%209000%20QUIC%20Migration-00df9a?style=for-the-badge)](#core-technique-rfc-9000-quic-connection-migration-quicstep--stork)
+[![Zero MITM](https://img.shields.io/badge/Zero--MITM-No%20TLS%20Interception-3fb950?style=for-the-badge)](SECURITY.md)
+[![License](https://img.shields.io/badge/License-MIT-30363d?style=for-the-badge)](LICENSE)
+
+<br />
+
+<img src="docs/how_it_works.png" alt="Architecture comparison: Traditional VPN vs Local DPI tools vs QuicBraslet RFC 9000 QUIC Migration" width="880" />
+
+</div>
+
+---
+
+## Core Technique: RFC 9000 QUIC Connection Migration (QUICstep / Stork)
+
+Recent 2025-2026 networking research introduced a new class of lightweight circumvention without full VPN tunneling: **QUICstep** (Princeton University, PoPETs 2026) and **Stork** ([arXiv:2610.06179](https://arxiv.org/abs/2610.06179)). **QuicBraslet** brings this design from academic prototypes into a daily-driver desktop and mobile app written from scratch in Python and Kotlin (not a fork or GUI wrapper around `winws`/Zapret).
+
+Whereas a traditional VPN routes **100% of your traffic** through a remote server (throttling bandwidth, adding gaming ping, overloading VPS capacity, and breaking local banking/government services), **QuicBraslet decouples the handshake from the bulk transfer:**
+
+1. **Handshake ignition via helper (5-16 KB):** When initiating a QUIC connection (e.g., YouTube video on `googlevideo.com`), the client parses only the public RFC 9001 Initial header (Zero-MITM, zero certificate substitution) and relays the initial handshake packets through a tiny helper server (`server/helper_server.py`, Python 3.10+ stdlib only).
+2. **Instant connection migration back to native IP (RFC 9000):** Once the session is established (with `Post-Header` and `Ping-Pong` support for chunked video), the client migrates the UDP socket directly onto the host physical network interface. Per **RFC 9000 (Connection Migration / NAT Rebinding)**, the remote server validates the new client address without dropping the connection.
+3. **Direct full-speed media transfer:** 95-98% of migrated QUIC media volume flows directly at full ISP speed with zero helper bandwidth load. If the direct path stalls, automatic fallback triggers within `1.0 s`.
+
+In the same client, QuicBraslet also includes:
+- **Zero-MITM TCP bridge** for IP geo-blocked services (ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, etc.).
+- **Zero-server Local mode** on Windows (WinDivert + RFC 7323 PAWS fake + SNI split + Discord Voice decoy) and non-root Android (adaptive 6-strategy engine with per-domain caching and network-change invalidation).
+- **Transparent zero-VPS Telegram bypass** (no proxy setup inside Telegram): direct IPv6 DC -> Cloudflare IPv6 WSS -> IPv4 WSS with TLS ClientHello split.
+
+---
+
+## Architectural Comparison
+
+| Property | Traditional VPN | Local DPI Desync (Zapret / ByeDPI) | **QuicBraslet (Hybrid: RFC 9000 + Local Engine)** |
+|---|---|---|---|
+| **Traffic routed through server** | **100% of all traffic** | 0% | **5-16 KB handshake only** (QUIC) or **0%** (Local mode) |
+| **Heavy video throughput (4K YouTube)** | Capped by VPN server & exit load | Full ISP speed | **Full ISP speed directly** |
+| **Online gaming latency** | Higher due to VPN detour | Unchanged | **Unchanged (games & local subnets untouched)** |
+| **Local banks & regional services** | Often break / require split-tunneling | Direct | **Direct (automatic exclusions on Windows & Android)** |
+| **Self-hosted VPS bandwidth cost** | Terabytes / high-bandwidth VPS | None | **Minimal (runs comfortably on the cheapest VPS)** |
+| **Non-root Android UX** | Yes | Manual CLI flags (ByeDPI) | **One-click with 6-strategy auto-selection** |
+| **Telegram without in-app proxy config** | Yes | Requires separate proxy | **Transparent on Windows & Android (0 KB VPS load)** |
+| **IP geo-blocked AI/web services** | Yes | No | **Yes (Zero-MITM TCP bridge in Online mode)** |
+
+---
+
+## Swiss Minimal 2.0 UI (Windows & Android)
+
+<p align="center">
+  <img src="docs/preview_online.png" alt="QuicBraslet - Dark theme, Online mode" width="270" />
+  &nbsp;
+  <img src="docs/preview_local.png" alt="QuicBraslet - Light theme, Local mode" width="270" />
+  &nbsp;
+  <img src="docs/preview_stats.png" alt="QuicBraslet - Live 30s speed and traffic chart" width="270" />
+</p>
+
+<p align="center">
+  <img src="docs/preview_settings.png" alt="Settings overview" width="210" />
+  &nbsp;
+  <img src="docs/preview_ring.png" alt="Customizable power ring" width="210" />
+  &nbsp;
+  <img src="docs/preview_servers.png" alt="Multi-profile v2 server list" width="210" />
+  &nbsp;
+  <img src="docs/preview_console.png" alt="Structured event console with filters" width="210" />
+</p>
+
+- **Unified minimal interface** across Windows (PyQt6) and native Android (Kotlin): Dark & Light themes, customizable continuous-orbit power ring (5 palettes, 1-6 px stroke, orbit period, glow, OS Reduce Motion support).
+- **Multi-profile servers (v2):** Built-in SPKI-pinned community EU helper + arbitrary self-hosted VPS profiles, cancellable connection probe with live RTT, safe rollback on switch failure, OS-encrypted tokens (**Windows DPAPI** / **Android Keystore AES-256-GCM**).
+- **Real-time telemetry & console:** Live 30-second dual-series speed/volume chart, searchable structured console with 5 category filters and automatic secret redaction before buffering.
+- **Quick controls:** Compact Windows system tray popup and push-updated Android home screen widget (zero background polling).
+- **Verifiable builds & updates:** Open-source MIT code built transparently in GitHub Actions; in-app updater enforces `SHA256SUMS.txt` verification on both platforms.
+
+<p align="center">
+  <img src="docs/preview_tray.png" alt="Windows system tray popup" width="260" />
+</p>
+
+---
+
+## Operating Modes
+
+| Mode | Server | Capabilities | Notes |
+|---|---|---|---|
+| **Online (Built-in EU)** | Included out-of-the-box (SPKI TLS-pinned) | **RFC 9000 QUIC handshake migration** + ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, RuTracker, Flibusta + transparent Telegram | Public helper enforces `64 KB / 15 s` QUIC ignition cap and strict domain allowlist; shared IP may see captchas under heavy load |
+| **Online (Self-Hosted VPS)** | Your Linux VPS in 1 command (`helper_server.py`) | Everything above + **Instagram**, Facebook, arbitrary custom domains, custom SPKI pin, optional secondary helper for Anycast PoP matching | Dedicated private IP; migrated QUIC media stays direct while geo-blocked TCP sites use the Zero-MITM TCP bridge |
+| **Local** | None (0 KB VPS load) | YouTube, Discord (chat + voice), RuTracker, Flibusta, X, transparent Telegram | Fully autonomous: Windows WinDivert PAWS/SNI + non-root Android 6-strategy auto-picker |
+
+---
+
+## Quick Start
+
+### Windows Quick Start
+1. Download **`QuicBraslet-windows-x64.zip`** from **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** and extract to any folder.
+2. Run **`QuicBraslet.exe`** (approve UAC Administrator prompt for the WinDivert driver).
+3. Select **`Онлайн`** (Online) or **`Локальный`** (Local) and click the central power ring.
+
+### Android (no root)
+1. Download **`QuicBraslet-android.apk`** from **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** and install (Android 10-15, no root required).
+2. Approve the local Android `VpnService` profile (`hev-socks5-tunnel`).
+3. Choose **Online** or **Local** and tap the ring (optional home screen widget available).
+
+### Self-Hosted Helper Server (1 Minute, Optional)
+Run `server/helper_server.py` on any Linux VPS with Python 3.10+ (zero external pip dependencies):
+
+```bash
+# 1. Generate a strong ASCII base64url token
+TOKEN=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')
+echo "Token: $TOKEN"
+
+# 2. Launch helper server (auto-generates self-signed TLS cert via openssl)
+python3 server/helper_server.py --listen 0.0.0.0 --port 8443 --token "$TOKEN"
+```
+
+Optionally extract the SHA-256 SPKI fingerprint for strict TLS pinning in the client:
+
+```bash
+openssl x509 -in cert.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 | awk '{print $2}'
+```
+
+Then open **Settings -> Servers -> `+`** in the app, enter `YOUR_IP:8443` and token (plus optional SPKI pin), test connectivity, and activate the profile. A hardened systemd unit is provided in [server/quic-braslet-helper.service](server/quic-braslet-helper.service).
+
+---
+
+## Build From Source & Automated Tests
+
+### Windows (Python 3.11+)
+```powershell
+git clone https://github.com/Ralmen1/quic-braslet.git
+cd quic-braslet
+pip install -r requirements.txt
+python scripts/fetch_windivert.py
+
+# Core engine & Swiss Minimal 2.0 UI test suites
+python tests/test_suite.py
+python tests/test_ui_swiss.py
+
+# Run from source (Administrator required for WinDivert)
+python main.py
+```
+
+Build portable executable:
+```powershell
+python scripts/build_exe.py
+```
+
+### Android (JDK 17 + Android SDK 35)
+```bash
+python scripts/fetch_android_deps.py
+cd android
+./gradlew testDebugUnitTest
+./gradlew assembleRelease
+```
+
+---
+
+## Security, Changelog & Third-Party Licenses
+
+- Security model & responsible disclosure: [SECURITY.md](SECURITY.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- `QuicBraslet` source code: [MIT License](LICENSE).
+- [WinDivert 2.2.2](https://github.com/basil00/WinDivert): dual-licensed GNU LGPLv3 / GPLv2 (fetched with SHA-256 verification via `scripts/fetch_windivert.py`).
+- [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel): MIT License (fetched with SHA-256 verification via `scripts/fetch_android_deps.py`).
+- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/): GNU GPLv3 (used in the Windows desktop UI).
