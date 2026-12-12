@@ -658,6 +658,64 @@ def test_v142_security_and_regression_fixes() -> None:
     print("[PASS] 12/12 v1.4.2 security & regression fixes (SPKI pin, cancel race, SNI, SHA256SUMS, WS, DoH cap)")
 
 
+def test_rfc9000_handshake_and_initial_ack_dcid_switch() -> None:
+    """Regression test for RFC 9000 sec 7.2: Handshake & Initial ACK switching DCID to server SCID must NOT kill flow."""
+    from src.quic_proxy import QuicBoosterProxy, QuicFlow, is_quic_initial_packet
+
+    # 1. Packet type classification (QUIC v1 + QUIC v2)
+    v1_init = bytes([0xC3]) + b"\x00\x00\x00\x01" + b"\x08" + b"\x11" * 8 + b"\x08" + b"\x22" * 8 + b"\x00" * 16
+    v1_hs = bytes([0xE3]) + b"\x00\x00\x00\x01" + b"\x08" + b"\x99" * 8 + b"\x08" + b"\x22" * 8 + b"\x00" * 16
+    v2_init = bytes([0xD3]) + b"\x6b\x33\x43\xcf" + b"\x08" + b"\x11" * 8 + b"\x08" + b"\x22" * 8 + b"\x00" * 16
+    v2_hs = bytes([0xF3]) + b"\x6b\x33\x43\xcf" + b"\x08" + b"\x99" * 8 + b"\x08" + b"\x22" * 8 + b"\x00" * 16
+    short_hdr = bytes([0x43]) + b"\x99" * 20
+
+    assert is_quic_initial_packet(v1_init) is True
+    assert is_quic_initial_packet(v1_hs) is False
+    assert is_quic_initial_packet(v2_init) is True
+    assert is_quic_initial_packet(v2_hs) is False
+    assert is_quic_initial_packet(short_hdr) is False
+
+    # 2. Active QuicFlow must survive both Handshake (type=2) and Initial ACK (type=0, same SCID, no CRYPTO)
+    class _DummyRelay:
+        name = "EU"
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, bytes]] = []
+            self.closed: list[str] = []
+        def send(self, fid: str, pkt: bytes) -> None:
+            self.sent.append((fid, pkt))
+        def close_flow(self, fid: str) -> None:
+            self.closed.append(fid)
+
+    proxy = QuicBoosterProxy(listen_ip="127.0.0.1", listen_port=0, bind_ip="127.0.0.1", bind_if_index=0)
+    relay = _DummyRelay()
+    cli_addr = ("127.0.0.1", 55123)
+    fl = QuicFlow(
+        fid="f1",
+        client_addr=cli_addr,
+        sni="cdnjs.cloudflare.com",
+        target_ip="104.17.24.14",
+        target_port=443,
+        relay=relay,
+        client_scid=b"\x22" * 8,
+        initial_dcid=b"\x11" * 8,
+    )
+    proxy._flows[cli_addr] = fl
+
+    # Client sends QUIC v1 Handshake with server-chosen DCID (0x99*8 != 0x11*8)
+    proxy._handle_client_packet(cli_addr, v1_hs)
+    assert cli_addr in proxy._flows and proxy._flows[cli_addr] is fl, "Handshake packet must NOT kill active flow!"
+    assert not relay.closed and len(relay.sent) == 1
+
+    # Client sends QUIC v1 Initial ACK with server-chosen DCID (same SCID 0x22*8, no CRYPTO)
+    v1_init_ack = bytes([0xC3]) + b"\x00\x00\x00\x01" + b"\x08" + b"\x99" * 8 + b"\x08" + b"\x22" * 8 + b"\x00" * 32
+    proxy._handle_client_packet(cli_addr, v1_init_ack)
+    assert cli_addr in proxy._flows and proxy._flows[cli_addr] is fl, "Initial ACK must NOT kill active flow!"
+    assert not relay.closed and len(relay.sent) == 2
+
+    proxy.stop()
+    print("[PASS] 13/13 RFC 9000 sec 7.2 QUIC Handshake & Initial ACK DCID switch preserves active flow")
+
+
 if __name__ == "__main__":
     test_windivert_filters_and_checksums()
     test_local_paws_and_sni_split()
@@ -671,4 +729,5 @@ if __name__ == "__main__":
     test_windows_auto_updater()
     test_windows_telegram_ws_bridge_and_reflection()
     test_v142_security_and_regression_fixes()
-    print("\nALL 12 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_rfc9000_handshake_and_initial_ack_dcid_switch()
+    print("\nALL 13 QUICBRASLET OPEN-SOURCE TESTS PASSED!")

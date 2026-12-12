@@ -89,6 +89,19 @@ def detect_physical_interface() -> tuple[str, int]:
     return "", 0
 
 
+def is_quic_initial_packet(datagram: bytes) -> bool:
+    """Return True strictly for RFC 9000/9369 QUIC Initial packets (never Handshake/0-RTT/Retry)."""
+    if len(datagram) < 7 or (datagram[0] & 0x80) == 0:
+        return False
+    ver = struct.unpack("!I", datagram[1:5])[0]
+    ptype = (datagram[0] >> 4) & 0x03
+    if ver == 0x6B3343CF:  # QUIC v2 (RFC 9369): Initial == 1
+        return ptype == 1
+    if ver == 0x00000001:  # QUIC v1 (RFC 9000): Initial == 0
+        return ptype == 0
+    return False
+
+
 def extract_dcid_from_quic_initial(datagram: bytes) -> bytes:
     """Read client Destination Connection ID (DCID) from a QUIC Long Header packet."""
     if len(datagram) < 7 or not (datagram[0] & 0x80):
@@ -382,10 +395,14 @@ class QuicBoosterProxy:
         with self._lock:
             flow = self._flows.get(client_addr)
 
-        # Detect UDP client-port reuse: a new QUIC Initial with a different DCID starts a fresh flow
-        if flow is not None and is_long:
+        # Detect UDP client-port reuse: ONLY a genuinely new QUIC Initial (never Handshake or Initial ACK
+        # after RFC 9000 sec 7.2 DCID switch to server SCID) starts a fresh flow.
+        if flow is not None and is_quic_initial_packet(data):
             new_dcid = extract_dcid_from_quic_initial(data)
-            if new_dcid and flow.initial_dcid and new_dcid != flow.initial_dcid:
+            new_scid = extract_scid_from_quic_initial(data)
+            scid_changed = bool(new_scid and flow.client_scid and new_scid != flow.client_scid)
+            dcid_changed = bool(new_dcid and flow.initial_dcid and new_dcid != flow.initial_dcid)
+            if dcid_changed and (scid_changed or not flow.client_scid) and extract_crypto_from_quic_initial(data):
                 with self._lock:
                     old = self._flows.pop(client_addr, None)
                 if old is not None:
