@@ -145,6 +145,7 @@ class SheetOverlay(QWidget):
     """Dimmed modal bottom-sheet host supporting nested pages, Esc/Back, and unsaved-change guard."""
 
     closed = pyqtSignal()
+    page_changed = pyqtSignal()
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -245,8 +246,10 @@ class SheetOverlay(QWidget):
 
     def replace_top(self, page: BaseSheetPage) -> None:
         if self._stack:
+            self._scroll.takeWidget()
             old = self._stack.pop()
             old.on_leaving()
+            old.hide()
             old.setParent(None)
             old.deleteLater()
         self._stack.append(page)
@@ -256,6 +259,7 @@ class SheetOverlay(QWidget):
         top = self.current_page()
         if top is None:
             self.hide()
+            self.page_changed.emit()
             self.closed.emit()
             return
         top.refresh_palette(self._palette)
@@ -263,9 +267,13 @@ class SheetOverlay(QWidget):
         self._btn_back.setVisible(len(self._stack) > 1 or top.show_back)
         old_w = self._scroll.takeWidget()
         if old_w is not None and old_w not in self._stack:
+            old_w.hide()
+            old_w.setParent(None)
             old_w.deleteLater()
         self._scroll.setWidget(top)
+        top.show()
         self.sync_geometry()
+        self.page_changed.emit()
 
     def _confirm_discard_if_dirty(self) -> bool:
         top = self.current_page()
@@ -284,8 +292,10 @@ class SheetOverlay(QWidget):
         if not self._confirm_discard_if_dirty():
             return
         if len(self._stack) > 1:
+            self._scroll.takeWidget()
             old = self._stack.pop()
             old.on_leaving()
+            old.hide()
             old.setParent(None)
             old.deleteLater()
             self._mount_top()

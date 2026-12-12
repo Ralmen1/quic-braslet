@@ -151,7 +151,12 @@ class MainActivity : AppCompatActivity() {
             if (!shouldAnimateRing()) return
             phaseCtrl.tick()
             btnPower.invalidate()
-            ringPreviewRef?.invalidate()
+            val pv = ringPreviewRef
+            if (pv != null && pv.isAttachedToWindow) {
+                pv.invalidate()
+            } else if (pv != null) {
+                ringPreviewRef = null
+            }
             handler.postDelayed(this, 33L)
         }
     }
@@ -259,10 +264,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shouldAnimateRing(): Boolean {
+        val hasAttachedPreview = ringPreviewRef?.isAttachedToWindow == true
         return isResumedState &&
             cfg.ringAnimate &&
             !isReducedMotionEnabled(this) &&
-            (RuntimeStats.state != RuntimeStats.STATE_OFF || ringPreviewRef != null)
+            (RuntimeStats.state != RuntimeStats.STATE_OFF || hasAttachedPreview)
     }
 
     private fun syncRingTicker() {

@@ -422,21 +422,30 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             assert win.active_mode == "online"
             assert win.running_profile_id == BUILTIN_EU_PROFILE_ID
 
-            # B) Speed slider change during animation + hide/restore -> ZERO ring phase jump!
+            # B) Speed slider change during animation + Back navigation from EVERY settings section -> ZERO crash!
             win.open_settings_menu()
-            win._open_settings_section("ring")
-            _process_events_ms(app, 80)
-            ring_panel = win.sheet.current_page()
-            assert isinstance(ring_panel, RingSettingsPanel)
-            a_before = win.phase_ctrl.tick()
-            ring_panel.sl_speed.setValue(20)
-            a_immediate = win.phase_ctrl.angle
-            assert _ang_diff(a_before, a_immediate) < 2.0, f"Ring jumped on speed change: {a_before} -> {a_immediate}"
-            _process_events_ms(app, 40)
-            a_after = win.phase_ctrl.angle
-            assert _ang_diff(a_immediate, a_after) < 10.0, f"Ring drifted unexpectedly: {a_immediate} -> {a_after}"
+            for sec_key in ("servers", "services", "ring", "display", "alerts", "about"):
+                win._open_settings_section(sec_key)
+                _process_events_ms(app, 60)
+                if sec_key == "ring":
+                    ring_panel = win.sheet.current_page()
+                    assert isinstance(ring_panel, RingSettingsPanel)
+                    a_before = win.phase_ctrl.tick()
+                    ring_panel.sl_speed.setValue(20)
+                    a_immediate = win.phase_ctrl.angle
+                    assert _ang_diff(a_before, a_immediate) < 2.0, f"Ring jumped on speed change: {a_before} -> {a_immediate}"
+                    _process_events_ms(app, 40)
+                    a_after = win.phase_ctrl.angle
+                    assert _ang_diff(a_immediate, a_after) < 10.0, f"Ring drifted unexpectedly: {a_immediate} -> {a_after}"
+                # Navigate BACK to SettingsMenu and let 30fps ring timer + stats + logs tick multiple times!
+                win.sheet.request_back()
+                _process_events_ms(app, 90)
+                win._on_ring_tick()
+                win._refresh_stats()
+                win._append_log(f"navigated back from {sec_key}")
             win.sheet.force_close()
-            _process_events_ms(app, 40)
+            _process_events_ms(app, 60)
+            win._on_ring_tick()
 
             # Hide -> ring timer stops & pauses; show -> resumes cleanly from same angle
             win.hide()

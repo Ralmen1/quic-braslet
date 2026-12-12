@@ -216,9 +216,6 @@ class QuicBrasletWindow(QMainWindow):
         self._pending_update: UpdateInfo | None = None
         self._update_check_in_flight = False
         self._quitting = False
-        self._stats_panel_ref: StatsPanel | None = None
-        self._console_panel_ref: ConsolePanel | None = None
-        self._ring_panel_ref: RingSettingsPanel | None = None
 
         self.sig = EngineSignals()
         self.sig.log.connect(self._on_engine_log)
@@ -396,6 +393,7 @@ class QuicBrasletWindow(QMainWindow):
         # Overlay Sheet + Toast (children of central widget so they float above cleanly)
         self.sheet = SheetOverlay(self._root)
         self.sheet.closed.connect(self._on_sheet_closed)
+        self.sheet.page_changed.connect(self._on_sheet_page_changed)
         self.toast = ToastOverlay(self._root)
         self._root.setFocus()
 
@@ -529,12 +527,13 @@ class QuicBrasletWindow(QMainWindow):
             )
 
     def _sync_ring_timer(self) -> None:
+        cur_page = self.sheet.current_page() if hasattr(self, "sheet") else None
         should_run = (
             self.isVisible()
             and not self.isMinimized()
             and self.cfg.ring_animate
             and not is_reduced_motion_enabled()
-            and (self.state != "off" or self._ring_panel_ref is not None)
+            and (self.state != "off" or isinstance(cur_page, RingSettingsPanel))
         )
         if should_run:
             if not self._ring_timer.isActive():
@@ -548,8 +547,9 @@ class QuicBrasletWindow(QMainWindow):
     def _on_ring_tick(self) -> None:
         self.phase_ctrl.tick()
         self.btn_power.update()
-        if self._ring_panel_ref is not None:
-            self._ring_panel_ref.preview_ring.update()
+        cur = self.sheet.current_page()
+        if isinstance(cur, RingSettingsPanel):
+            cur.preview_ring.update()
 
     # ---------------- Theme, Status & Sync ----------------
 
@@ -701,8 +701,9 @@ class QuicBrasletWindow(QMainWindow):
 
     def _append_log(self, msg: str, category: str | None = None) -> None:
         self.log_store.append(msg, category=category, secrets=self.cfg.all_custom_secrets())
-        if self._console_panel_ref is not None:
-            self._console_panel_ref.reload_entries(preserve_scroll=True)
+        cur = self.sheet.current_page()
+        if isinstance(cur, ConsolePanel):
+            cur.reload_entries(preserve_scroll=True)
 
     # ---------------- Connection State Machine ----------------
 
@@ -929,10 +930,11 @@ class QuicBrasletWindow(QMainWindow):
             self.lbl_tx.setText(f"↑ {format_speed_mbps(sample.tx_mbps)}")
             self.lbl_lat.setText(format_latency_ms(self._last_latency_ms))
 
-            if self._stats_panel_ref is not None:
+            cur_stats = self.sheet.current_page()
+            if isinstance(cur_stats, StatsPanel):
                 bridge_lbl = "EU-мост" if (self.active_mode == "online" and self.cfg.is_using_public_helper()) else "Мост"
                 bridge_val = int(st.get("bridge_bytes", 0)) if self.active_mode == "online" else None
-                self._stats_panel_ref.update_data(
+                cur_stats.update_data(
                     samples=self.traffic_sampler.samples,
                     mode_text="Онлайн" if self.active_mode == "online" else "Локальный",
                     uptime_text=uptime_str,
@@ -950,8 +952,9 @@ class QuicBrasletWindow(QMainWindow):
             self.lbl_rx.setText("↓ —")
             self.lbl_tx.setText("↑ —")
             self.lbl_lat.setText("—")
-            if self._stats_panel_ref is not None:
-                self._stats_panel_ref.update_data(
+            cur_stats = self.sheet.current_page()
+            if isinstance(cur_stats, StatsPanel):
+                cur_stats.update_data(
                     samples=self.traffic_sampler.samples,
                     mode_text="Онлайн" if self.cfg.mode == "online" else "Локальный",
                     uptime_text=self.lbl_timer.text(),
@@ -966,36 +969,28 @@ class QuicBrasletWindow(QMainWindow):
     # ---------------- Overlay Panels Navigation ----------------
 
     def _on_sheet_closed(self) -> None:
-        self._stats_panel_ref = None
-        self._console_panel_ref = None
-        self._ring_panel_ref = None
         self._apply_theme_and_sync(animate_ring=False)
 
+    def _on_sheet_page_changed(self) -> None:
+        self._sync_ring_timer()
+
     def open_settings_menu(self) -> None:
-        self._stats_panel_ref = None
-        self._console_panel_ref = None
-        self._ring_panel_ref = None
         menu = SettingsMenuPanel(self.cfg, self.palette, on_select=self._open_settings_section)
         self.sheet.open_root(menu)
         self._apply_theme_and_sync(animate_ring=False)
 
     def open_servers_direct(self) -> None:
-        self._stats_panel_ref = None
-        self._console_panel_ref = None
-        self._ring_panel_ref = None
         panel = self._make_servers_panel(show_back=False)
         self.sheet.open_root(panel)
         self._apply_theme_and_sync(animate_ring=False)
 
     def _open_settings_section(self, key: str) -> None:
-        self._ring_panel_ref = None
         if key == "servers":
             self.sheet.push_page(self._make_servers_panel(show_back=True))
         elif key == "services":
             self.sheet.push_page(ServicesPanel(self.cfg, self.palette, on_saved=self._on_services_saved))
         elif key == "ring":
             rp = RingSettingsPanel(self.cfg, self.palette, self.phase_ctrl, on_changed=self._on_ring_changed)
-            self._ring_panel_ref = rp
             self.sheet.push_page(rp)
             self._sync_ring_timer()
         elif key == "display":
@@ -1179,23 +1174,17 @@ class QuicBrasletWindow(QMainWindow):
         self._apply_theme_and_sync(animate_ring=False)
 
     def open_console(self) -> None:
-        self._stats_panel_ref = None
-        self._ring_panel_ref = None
         cp = ConsolePanel(
             self.log_store,
             self.palette,
             on_copy=lambda m: self._show_toast(m, force=True),
             on_clear=self.log_store.clear,
         )
-        self._console_panel_ref = cp
         self.sheet.open_root(cp)
         self._apply_theme_and_sync(animate_ring=False)
 
     def open_stats(self) -> None:
-        self._console_panel_ref = None
-        self._ring_panel_ref = None
         sp = StatsPanel(self.palette, on_check_updates=lambda: self._check_updates_async(manual=True))
-        self._stats_panel_ref = sp
         self.sheet.open_root(sp)
         self._refresh_stats()
         self._apply_theme_and_sync(animate_ring=False)
