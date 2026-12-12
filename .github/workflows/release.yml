@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -23,10 +23,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify release tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $ver = python -c "import src; print(src.APP_VERSION)"
+          if ($ver.Trim() -ne $tag) {
+            Write-Error "Version mismatch: APP_VERSION=$ver vs tag=$tag"
+            exit 1
+          }
+          Write-Host "Windows APP_VERSION $ver matches tag v$tag"
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Fetch official WinDivert 2.2.2
+      - name: Fetch official WinDivert 2.2.2 (verified SHA-256)
         run: python scripts/fetch_windivert.py
 
       - name: Run unit and loopback integration tests
@@ -51,13 +63,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify release tag matches Android versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(grep -E 'versionName\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "$VER" != "$TAG" ]; then
+            echo "ERROR: Android versionName=$VER does not match tag v$TAG"
+            exit 1
+          fi
+          echo "Android versionName $VER matches tag v$TAG"
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Fetch official hev-socks5-tunnel.aar v2.21.0
+      - name: Fetch official hev-socks5-tunnel.aar v2.21.0 (verified SHA-256)
         run: python3 scripts/fetch_android_deps.py
 
       - name: Setup Gradle 8.10.2
@@ -84,10 +107,23 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: gradle assembleRelease
 
-      - name: Rename release APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk QuicBraslet-android.apk
+      - name: Rename and verify signed release APK
+        env:
+          RELEASE_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk QuicBraslet-android.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$APKSIGNER" ]; then
+            OUT=$("$APKSIGNER" verify --print-certs QuicBraslet-android.apk)
+            echo "$OUT"
+            if [ "$RELEASE_REQUIRE_SIGNING" = "true" ] && echo "$OUT" | grep -qi "Android Debug"; then
+              echo "ERROR: Release APK is signed with Android Debug key!"
+              exit 1
+            fi
+          fi
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
@@ -99,6 +135,8 @@ jobs:
     needs: [ build-windows, build-android ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
@@ -110,9 +148,15 @@ jobs:
         with:
           name: QuicBraslet-android
 
-      - name: Create GitHub Release with Windows ZIP + Android APK
+      - name: Generate SHA256SUMS.txt
+        run: |
+          sha256sum QuicBraslet-windows-x64.zip QuicBraslet-android.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release with Windows ZIP + Android APK + SHA256SUMS.txt
         uses: softprops/action-gh-release@v2
         with:
           files: |
             QuicBraslet-windows-x64.zip
             QuicBraslet-android.apk
+            SHA256SUMS.txt

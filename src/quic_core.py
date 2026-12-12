@@ -52,9 +52,13 @@ def encode_varint(val: int) -> bytes:
 
 
 def decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    if pos < 0 or pos >= len(buf):
+        raise ValueError("truncated varint")
     b0 = buf[pos]
     prefix = b0 >> 6
     length = 1 << prefix
+    if pos + length > len(buf):
+        raise ValueError("truncated varint")
     val = b0 & 0x3F
     for i in range(1, length):
         val = (val << 8) | buf[pos + i]
@@ -437,16 +441,20 @@ def decrypt_datagram(
     while pos < len(datagram):
         b0 = datagram[pos]
         if b0 & 0x80:  # Long header
-            if pos + 6 > len(datagram):
+            if pos + 7 > len(datagram):
                 break
             version = struct.unpack("!I", datagram[pos + 1 : pos + 5])[0]
             p = pos + 5
             dcid_len = datagram[p]
             p += 1
+            if p + dcid_len + 1 > len(datagram):
+                break
             dcid = datagram[p : p + dcid_len]
             p += dcid_len
             scid_len = datagram[p]
             p += 1
+            if p + scid_len > len(datagram):
+                break
             scid = datagram[p : p + scid_len]
             p += scid_len
 
@@ -463,21 +471,28 @@ def decrypt_datagram(
             tbits = (b0 >> 4) & 0x03
             ptype = _long_header_type_from_bits(tbits, version)
             if ptype == "retry":
+                if len(datagram) - p < 16:
+                    break
                 token = datagram[p : len(datagram) - 16]
                 results.append(
                     DecryptedPacket("retry", version, dcid, scid, 0, b"", len(datagram) - pos, token=token)
                 )
                 break
 
-            token = b""
-            if ptype == "initial":
-                tlen, p = decode_varint(datagram, p)
-                token = datagram[p : p + tlen]
-                p += tlen
+            try:
+                token = b""
+                if ptype == "initial":
+                    tlen, p = decode_varint(datagram, p)
+                    if p + tlen > len(datagram):
+                        break
+                    token = datagram[p : p + tlen]
+                    p += tlen
 
-            pkt_len, p = decode_varint(datagram, p)
+                pkt_len, p = decode_varint(datagram, p)
+            except ValueError:
+                break
             pkt_end = p + pkt_len
-            if pkt_end > len(datagram):
+            if pkt_len <= 0 or pkt_end > len(datagram):
                 break
 
             keys = initial_keys if ptype == "initial" else (handshake_keys if ptype == "handshake" else None)
@@ -531,116 +546,137 @@ def parse_frames(payload: bytes) -> list[dict[str, Any]]:
     frames: list[dict[str, Any]] = []
     pos = 0
     n = len(payload)
-    while pos < n:
-        ftype, pos = decode_varint(payload, pos)
-        if ftype == 0x00:  # PADDING
-            while pos < n and payload[pos] == 0:
-                pos += 1
-            continue
-        elif ftype == 0x01:  # PING
-            frames.append({"type": "PING"})
-        elif ftype in (0x02, 0x03):  # ACK
-            largest, pos = decode_varint(payload, pos)
-            delay, pos = decode_varint(payload, pos)
-            rcount, pos = decode_varint(payload, pos)
-            first_range, pos = decode_varint(payload, pos)
-            for _ in range(rcount):
-                _, pos = decode_varint(payload, pos)
-                _, pos = decode_varint(payload, pos)
-            if ftype == 0x03:
-                for _ in range(3):
+    try:
+        while pos < n:
+            ftype, pos = decode_varint(payload, pos)
+            if ftype == 0x00:  # PADDING
+                while pos < n and payload[pos] == 0:
+                    pos += 1
+                continue
+            elif ftype == 0x01:  # PING
+                frames.append({"type": "PING"})
+            elif ftype in (0x02, 0x03):  # ACK
+                largest, pos = decode_varint(payload, pos)
+                delay, pos = decode_varint(payload, pos)
+                rcount, pos = decode_varint(payload, pos)
+                first_range, pos = decode_varint(payload, pos)
+                for _ in range(rcount):
                     _, pos = decode_varint(payload, pos)
-            frames.append({"type": "ACK", "largest": largest})
-        elif ftype == 0x04:  # RESET_STREAM
-            sid, pos = decode_varint(payload, pos)
-            err, pos = decode_varint(payload, pos)
-            fsize, pos = decode_varint(payload, pos)
-            frames.append({"type": "RESET_STREAM", "stream_id": sid, "error": err})
-        elif ftype == 0x05:  # STOP_SENDING
-            sid, pos = decode_varint(payload, pos)
-            err, pos = decode_varint(payload, pos)
-            frames.append({"type": "STOP_SENDING", "stream_id": sid, "error": err})
-        elif ftype == 0x06:  # CRYPTO
-            off, pos = decode_varint(payload, pos)
-            clen, pos = decode_varint(payload, pos)
-            data = payload[pos : pos + clen]
-            pos += clen
-            frames.append({"type": "CRYPTO", "offset": off, "data": data})
-        elif ftype == 0x07:  # NEW_TOKEN
-            tlen, pos = decode_varint(payload, pos)
-            tok = payload[pos : pos + tlen]
-            pos += tlen
-            frames.append({"type": "NEW_TOKEN", "token": tok})
-        elif 0x08 <= ftype <= 0x0F:  # STREAM
-            sid, pos = decode_varint(payload, pos)
-            off = 0
-            if ftype & 0x04:
+                    _, pos = decode_varint(payload, pos)
+                if ftype == 0x03:
+                    for _ in range(3):
+                        _, pos = decode_varint(payload, pos)
+                frames.append({"type": "ACK", "largest": largest})
+            elif ftype == 0x04:  # RESET_STREAM
+                sid, pos = decode_varint(payload, pos)
+                err, pos = decode_varint(payload, pos)
+                fsize, pos = decode_varint(payload, pos)
+                frames.append({"type": "RESET_STREAM", "stream_id": sid, "error": err})
+            elif ftype == 0x05:  # STOP_SENDING
+                sid, pos = decode_varint(payload, pos)
+                err, pos = decode_varint(payload, pos)
+                frames.append({"type": "STOP_SENDING", "stream_id": sid, "error": err})
+            elif ftype == 0x06:  # CRYPTO
                 off, pos = decode_varint(payload, pos)
-            if ftype & 0x02:
-                slen, pos = decode_varint(payload, pos)
-                data = payload[pos : pos + slen]
-                pos += slen
-            else:
-                data = payload[pos:]
-                pos = n
-            frames.append({"type": "STREAM", "stream_id": sid, "offset": off, "fin": bool(ftype & 0x01), "data": data})
-        elif ftype == 0x10:  # MAX_DATA
-            v, pos = decode_varint(payload, pos)
-            frames.append({"type": "MAX_DATA", "val": v})
-        elif ftype == 0x11:  # MAX_STREAM_DATA
-            sid, pos = decode_varint(payload, pos)
-            v, pos = decode_varint(payload, pos)
-            frames.append({"type": "MAX_STREAM_DATA", "stream_id": sid, "val": v})
-        elif ftype in (0x12, 0x13):  # MAX_STREAMS
-            v, pos = decode_varint(payload, pos)
-            frames.append({"type": "MAX_STREAMS", "val": v})
-        elif ftype == 0x14:  # DATA_BLOCKED
-            _, pos = decode_varint(payload, pos)
-        elif ftype == 0x15:  # STREAM_DATA_BLOCKED
-            _, pos = decode_varint(payload, pos)
-            _, pos = decode_varint(payload, pos)
-        elif ftype in (0x16, 0x17):
-            _, pos = decode_varint(payload, pos)
-        elif ftype == 0x18:  # NEW_CONNECTION_ID
-            seq, pos = decode_varint(payload, pos)
-            retire, pos = decode_varint(payload, pos)
-            clen = payload[pos]
-            pos += 1
-            cid = payload[pos : pos + clen]
-            pos += clen
-            srt = payload[pos : pos + 16]
-            pos += 16
-            frames.append({"type": "NEW_CONNECTION_ID", "seq": seq, "retire": retire, "cid": cid, "token": srt})
-        elif ftype == 0x19:  # RETIRE_CONNECTION_ID
-            seq, pos = decode_varint(payload, pos)
-            frames.append({"type": "RETIRE_CONNECTION_ID", "seq": seq})
-        elif ftype == 0x1A:  # PATH_CHALLENGE
-            data = payload[pos : pos + 8]
-            pos += 8
-            frames.append({"type": "PATH_CHALLENGE", "data": data})
-        elif ftype == 0x1B:  # PATH_RESPONSE
-            data = payload[pos : pos + 8]
-            pos += 8
-            frames.append({"type": "PATH_RESPONSE", "data": data})
-        elif ftype in (0x1C, 0x1D):  # CONNECTION_CLOSE
-            err, pos = decode_varint(payload, pos)
-            if ftype == 0x1C:
+                clen, pos = decode_varint(payload, pos)
+                if pos + clen > n:
+                    break
+                data = payload[pos : pos + clen]
+                pos += clen
+                frames.append({"type": "CRYPTO", "offset": off, "data": data})
+            elif ftype == 0x07:  # NEW_TOKEN
+                tlen, pos = decode_varint(payload, pos)
+                if pos + tlen > n:
+                    break
+                tok = payload[pos : pos + tlen]
+                pos += tlen
+                frames.append({"type": "NEW_TOKEN", "token": tok})
+            elif 0x08 <= ftype <= 0x0F:  # STREAM
+                sid, pos = decode_varint(payload, pos)
+                off = 0
+                if ftype & 0x04:
+                    off, pos = decode_varint(payload, pos)
+                if ftype & 0x02:
+                    slen, pos = decode_varint(payload, pos)
+                    if pos + slen > n:
+                        break
+                    data = payload[pos : pos + slen]
+                    pos += slen
+                else:
+                    data = payload[pos:]
+                    pos = n
+                frames.append({"type": "STREAM", "stream_id": sid, "offset": off, "fin": bool(ftype & 0x01), "data": data})
+            elif ftype == 0x10:  # MAX_DATA
+                v, pos = decode_varint(payload, pos)
+                frames.append({"type": "MAX_DATA", "val": v})
+            elif ftype == 0x11:  # MAX_STREAM_DATA
+                sid, pos = decode_varint(payload, pos)
+                v, pos = decode_varint(payload, pos)
+                frames.append({"type": "MAX_STREAM_DATA", "stream_id": sid, "val": v})
+            elif ftype in (0x12, 0x13):  # MAX_STREAMS
+                v, pos = decode_varint(payload, pos)
+                frames.append({"type": "MAX_STREAMS", "val": v})
+            elif ftype == 0x14:  # DATA_BLOCKED
                 _, pos = decode_varint(payload, pos)
-            rlen, pos = decode_varint(payload, pos)
-            reason = payload[pos : pos + rlen].decode("utf-8", "ignore")
-            pos += rlen
-            frames.append({"type": "CONNECTION_CLOSE", "error": err, "reason": reason})
-        elif ftype == 0x1E:  # HANDSHAKE_DONE
-            frames.append({"type": "HANDSHAKE_DONE"})
-        elif ftype in (0x30, 0x31):  # DATAGRAM
-            if ftype == 0x31:
-                dlen, pos = decode_varint(payload, pos)
-                pos += dlen
+            elif ftype == 0x15:  # STREAM_DATA_BLOCKED
+                _, pos = decode_varint(payload, pos)
+                _, pos = decode_varint(payload, pos)
+            elif ftype in (0x16, 0x17):
+                _, pos = decode_varint(payload, pos)
+            elif ftype == 0x18:  # NEW_CONNECTION_ID
+                seq, pos = decode_varint(payload, pos)
+                retire, pos = decode_varint(payload, pos)
+                if pos >= n:
+                    break
+                clen = payload[pos]
+                pos += 1
+                if pos + clen + 16 > n:
+                    break
+                cid = payload[pos : pos + clen]
+                pos += clen
+                srt = payload[pos : pos + 16]
+                pos += 16
+                frames.append({"type": "NEW_CONNECTION_ID", "seq": seq, "retire": retire, "cid": cid, "token": srt})
+            elif ftype == 0x19:  # RETIRE_CONNECTION_ID
+                seq, pos = decode_varint(payload, pos)
+                frames.append({"type": "RETIRE_CONNECTION_ID", "seq": seq})
+            elif ftype == 0x1A:  # PATH_CHALLENGE
+                if pos + 8 > n:
+                    break
+                data = payload[pos : pos + 8]
+                pos += 8
+                frames.append({"type": "PATH_CHALLENGE", "data": data})
+            elif ftype == 0x1B:  # PATH_RESPONSE
+                if pos + 8 > n:
+                    break
+                data = payload[pos : pos + 8]
+                pos += 8
+                frames.append({"type": "PATH_RESPONSE", "data": data})
+            elif ftype in (0x1C, 0x1D):  # CONNECTION_CLOSE
+                err, pos = decode_varint(payload, pos)
+                if ftype == 0x1C:
+                    _, pos = decode_varint(payload, pos)
+                rlen, pos = decode_varint(payload, pos)
+                if pos + rlen > n:
+                    break
+                reason = payload[pos : pos + rlen].decode("utf-8", "ignore")
+                pos += rlen
+                frames.append({"type": "CONNECTION_CLOSE", "error": err, "reason": reason})
+            elif ftype == 0x1E:  # HANDSHAKE_DONE
+                frames.append({"type": "HANDSHAKE_DONE"})
+            elif ftype in (0x30, 0x31):  # DATAGRAM
+                if ftype == 0x31:
+                    dlen, pos = decode_varint(payload, pos)
+                    if pos + dlen > n:
+                        break
+                    pos += dlen
+                else:
+                    pos = n
             else:
-                pos = n
-        else:
-            frames.append({"type": f"UNKNOWN_0x{ftype:x}"})
-            break
+                frames.append({"type": f"UNKNOWN_0x{ftype:x}"})
+                break
+    except (ValueError, IndexError):
+        pass
     return frames
 
 
@@ -649,22 +685,27 @@ class StreamReassembler:
         self._chunks: dict[int, bytes] = {}
 
     def add(self, offset: int, data: bytes) -> None:
-        if data:
+        if not data or offset < 0:
+            return
+        existing = self._chunks.get(offset)
+        if existing is None or len(data) > len(existing):
             self._chunks[offset] = data
 
     def contiguous(self) -> bytes:
         out = bytearray()
         cur = 0
         while True:
-            found = False
-            for off, chunk in list(self._chunks.items()):
-                if off <= cur < off + len(chunk):
-                    out.extend(chunk[cur - off :])
-                    cur = off + len(chunk)
-                    found = True
-                    break
-            if not found:
+            best_end = cur
+            best_slice: bytes | None = None
+            for off, chunk in self._chunks.items():
+                end = off + len(chunk)
+                if off <= cur < end and end > best_end:
+                    best_end = end
+                    best_slice = chunk[cur - off :]
+            if best_slice is None:
                 break
+            out.extend(best_slice)
+            cur = best_end
         return bytes(out)
 
 

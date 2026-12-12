@@ -14,6 +14,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class UpdateInfo(
     val version: String,
@@ -22,11 +23,20 @@ data class UpdateInfo(
     val apkSize: Long,
     val notes: String,
     val htmlUrl: String,
+    val sha256Url: String = "",
+    val assetName: String = UpdateManager.APK_ASSET_NAME,
+)
+
+data class UpdateCheckResult(
+    val status: String, // "available" | "current" | "error"
+    val info: UpdateInfo? = null,
+    val error: String = "",
 )
 
 object UpdateManager {
     const val REPO_LATEST_API = "https://api.github.com/repos/Ralmen1/quic-braslet/releases/latest"
     const val APK_ASSET_NAME = "QuicBraslet-android.apk"
+    const val CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
     const val EXTRA_OPEN_UPDATE = "com.quicbraslet.android.OPEN_UPDATE"
 
     private const val PREFS_NAME = "quic_braslet_updater"
@@ -82,20 +92,32 @@ object UpdateManager {
         val arrStart = json.indexOf('[', assetsIdx)
         if (arrStart < 0) return null
 
-        val apkAsset = findApkAsset(json, arrStart) ?: return null
+        val found = findReleaseAssets(json, arrStart) ?: return null
         return UpdateInfo(
             version = ver,
             tagName = tagName,
-            apkUrl = apkAsset.first,
-            apkSize = apkAsset.second,
+            apkUrl = found.apkUrl,
+            apkSize = found.apkSize,
             notes = notes,
             htmlUrl = htmlUrl,
+            sha256Url = found.sha256Url,
+            assetName = found.assetName,
         )
     }
 
-    private fun findApkAsset(json: String, arrStart: Int): Pair<String, Long>? {
+    private data class FoundAssets(
+        val apkUrl: String,
+        val apkSize: Long,
+        val assetName: String,
+        val sha256Url: String,
+    )
+
+    private fun findReleaseAssets(json: String, arrStart: Int): FoundAssets? {
         var pos = arrStart + 1
         val len = json.length
+        var exactApk: Triple<String, Long, String>? = null
+        var fallbackApk: Triple<String, Long, String>? = null
+        var sha256Url = ""
         while (pos < len) {
             val objStart = findNextObjectStart(json, pos)
             if (objStart < 0) break
@@ -103,16 +125,56 @@ object UpdateManager {
             if (objEnd < 0) break
             val obj = json.substring(objStart, objEnd + 1)
             val name = extractTopJsonString(obj, "name") ?: ""
-            if (name.equals(APK_ASSET_NAME, ignoreCase = true) || name.lowercase().endsWith(".apk")) {
-                val url = extractTopJsonString(obj, "browser_download_url")
-                if (!url.isNullOrBlank()) {
-                    val size = extractJsonLong(obj, "size") ?: 0L
-                    return url to size
+            val url = extractTopJsonString(obj, "browser_download_url") ?: ""
+            if (url.isNotBlank()) {
+                when {
+                    name.equals(CHECKSUMS_ASSET_NAME, ignoreCase = true) -> sha256Url = url
+                    name.equals(APK_ASSET_NAME, ignoreCase = true) -> {
+                        exactApk = Triple(url, extractJsonLong(obj, "size") ?: 0L, name)
+                    }
+                    fallbackApk == null && name.lowercase().endsWith(".apk") -> {
+                        fallbackApk = Triple(url, extractJsonLong(obj, "size") ?: 0L, name)
+                    }
                 }
             }
             pos = objEnd + 1
         }
+        val chosen = exactApk ?: fallbackApk ?: return null
+        return FoundAssets(chosen.first, chosen.second, chosen.third, sha256Url)
+    }
+
+    fun parseSha256Sums(text: String, assetName: String): String? {
+        val target = assetName.lowercase()
+        for (line in text.lineSequence()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size >= 2) {
+                val digest = parts[0].trim().lowercase()
+                val fname = parts.last().trimStart('*').trim().lowercase()
+                if ((fname == target || fname.endsWith("/$target")) &&
+                    digest.length == 64 &&
+                    digest.all { it in '0'..'9' || it in 'a'..'f' }
+                ) {
+                    return digest
+                }
+            }
+        }
         return null
+    }
+
+    fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { inp ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val r = inp.read(buf)
+                if (r <= 0) break
+                md.update(buf, 0, r)
+            }
+        }
+        val d = md.digest()
+        val sb = StringBuilder(d.size * 2)
+        for (b in d) sb.append(String.format("%02x", b.toInt() and 0xFF))
+        return sb.toString()
     }
 
     private fun findNextObjectStart(s: String, from: Int): Int {
@@ -252,7 +314,7 @@ object UpdateManager {
         return sb.toString()
     }
 
-    fun checkForUpdate(currentVersion: String, timeoutMs: Int = 8000): UpdateInfo? {
+    fun checkForUpdateDetailed(currentVersion: String, timeoutMs: Int = 8000): UpdateCheckResult {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(REPO_LATEST_API).openConnection() as HttpURLConnection).apply {
@@ -263,16 +325,26 @@ object UpdateManager {
                 setRequestProperty("Accept", "application/vnd.github+json")
                 setRequestProperty("User-Agent", "QuicBraslet-Android/$currentVersion")
             }
-            if (conn.responseCode != 200) return null
+            val code = conn.responseCode
+            if (code != 200) return UpdateCheckResult("error", error = "HTTP $code")
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val info = parseReleaseJson(body, currentVersion)
-            if (info != null) latestAvailable = info
-            info
-        } catch (_: Exception) {
-            null
+            if (info != null) {
+                latestAvailable = info
+                UpdateCheckResult("available", info = info)
+            } else {
+                UpdateCheckResult("current")
+            }
+        } catch (e: Exception) {
+            UpdateCheckResult("error", error = e.message ?: e.javaClass.simpleName)
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }
+    }
+
+    fun checkForUpdate(currentVersion: String, timeoutMs: Int = 8000): UpdateInfo? {
+        val res = checkForUpdateDetailed(currentVersion, timeoutMs)
+        return if (res.status == "available") res.info else null
     }
 
     fun shouldThrottleAutoCheck(context: Context, minIntervalMs: Long = 15 * 60 * 1000L): Boolean {
@@ -396,6 +468,18 @@ object UpdateManager {
                     onProgress(got, maxOf(total, got))
                 }
             }
+            // Verify SHA-256 digest against release SHA256SUMS.txt when published
+            if (info.sha256Url.isNotBlank()) {
+                val sumsText = fetchTextFollowingRedirects(info.sha256Url)
+                val expected = if (sumsText != null) parseSha256Sums(sumsText, info.assetName) else null
+                if (expected != null) {
+                    val actual = computeFileSha256(partFile)
+                    if (actual != expected) {
+                        partFile.delete()
+                        throw IllegalStateException("Контрольная сумма SHA-256 APK не совпала.")
+                    }
+                }
+            }
             // Sanity check ZIP/APK magic header ("PK\x03\x04")
             val hdr = ByteArray(4)
             partFile.inputStream().use { it.read(hdr) }
@@ -408,6 +492,38 @@ object UpdateManager {
                 partFile.delete()
             }
             return finalFile
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun fetchTextFollowingRedirects(startUrl: String): String? {
+        var urlStr = startUrl
+        var conn: HttpURLConnection? = null
+        try {
+            var redirects = 0
+            while (redirects < 6) {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", "QuicBraslet-Android-Updater")
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location") ?: return null
+                    conn.disconnect()
+                    urlStr = loc
+                    redirects++
+                    continue
+                }
+                if (code != 200) return null
+                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }
+            return null
+        } catch (_: Exception) {
+            return null
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }

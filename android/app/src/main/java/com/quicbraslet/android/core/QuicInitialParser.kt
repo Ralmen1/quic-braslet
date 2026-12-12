@@ -168,7 +168,11 @@ object QuicInitialParser {
         private val chunks = TreeMap<Int, ByteArray>()
 
         fun add(offset: Int, data: ByteArray) {
-            if (data.isNotEmpty()) chunks[offset] = data
+            if (data.isEmpty() || offset < 0) return
+            val existing = chunks[offset]
+            if (existing == null || data.size > existing.size) {
+                chunks[offset] = data
+            }
         }
 
         fun extractSni(): String? {

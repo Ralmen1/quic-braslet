@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.Base64
@@ -13,7 +14,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
@@ -28,6 +31,7 @@ class HelperRelayClient(
     private val token: String,
     private val useTls: Boolean,
     private val protectSocket: (Socket) -> Boolean = { true },
+    private val spkiPins: List<String> = emptyList(),
 ) {
     private val writeLock = Any()
     private val callbacks = ConcurrentHashMap<String, (ByteArray) -> Unit>()
@@ -37,7 +41,10 @@ class HelperRelayClient(
     @Volatile
     private var closed = false
 
-    private val sock: Socket = connectHelperSocket(host, port, useTls, 8000, protectSocket)
+    val isClosed: Boolean
+        get() = closed
+
+    private val sock: Socket = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
     private val out: OutputStream = sock.getOutputStream()
     private val inp: BufferedInputStream = BufferedInputStream(sock.getInputStream())
 
@@ -45,7 +52,7 @@ class HelperRelayClient(
         sock.soTimeout = 8000
         out.write("AUTH $token QUIC_MUX\n".toByteArray(Charsets.UTF_8))
         out.flush()
-        val resp = readLineAscii(inp)
+        val resp = readLineAscii(inp) ?: ""
         if (!resp.startsWith("OK")) {
             sock.close()
             throw IllegalStateException("Helper $name ($host:$port) rejected auth: $resp")
@@ -69,11 +76,8 @@ class HelperRelayClient(
     private fun readLoop() {
         try {
             while (!closed) {
-                val line = readLineAscii(inp)
-                if (line.isEmpty()) {
-                    if (sock.isClosed) break
-                    continue
-                }
+                val line = readLineAscii(inp) ?: break // Clean exit on EOF (prevents 100% CPU spin!)
+                if (line.isEmpty()) continue
                 val sp1 = line.indexOf(' ')
                 if (sp1 <= 0) continue
                 val cmd = line.substring(0, sp1)
@@ -102,6 +106,12 @@ class HelperRelayClient(
                 }
             }
         } catch (_: Exception) {
+        } finally {
+            closed = true
+            callbacks.clear()
+            for ((_, w) in dnsWaiters) w.first.countDown()
+            dnsWaiters.clear()
+            try { sock.close() } catch (_: Exception) {}
         }
     }
 
@@ -126,7 +136,7 @@ class HelperRelayClient(
     }
 
     fun send(fid: String, data: ByteArray, length: Int = data.size) {
-        if (!callbacks.containsKey(fid)) return
+        if (closed || !callbacks.containsKey(fid)) return
         val slice = if (length == data.size) data else data.copyOf(length)
         val b64 = Base64.getEncoder().encodeToString(slice)
         sendLine("S $fid $b64")
@@ -151,6 +161,8 @@ class HelperRelayClient(
             }
         } catch (_: Exception) {
         }
+        try { sock.shutdownInput() } catch (_: Exception) {}
+        try { sock.shutdownOutput() } catch (_: Exception) {}
         try { sock.close() } catch (_: Exception) {}
     }
 
@@ -164,22 +176,88 @@ class HelperRelayClient(
             SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
         }
 
+        private fun isIpLiteral(host: String): Boolean {
+            val h = host.trim().trim('[', ']')
+            if (h.contains(':')) return true
+            val parts = h.split('.')
+            return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
+        }
+
+        fun computeSpkiSha256(cert: X509Certificate): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(cert.publicKey.encoded)
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                sb.append(String.format("%02x", b.toInt() and 0xFF))
+            }
+            return sb.toString()
+        }
+
         fun connectHelperSocket(
             host: String,
             port: Int,
             useTls: Boolean,
             timeoutMs: Int,
-            protectSocket: (Socket) -> Boolean = { true }
+            protectSocket: (Socket) -> Boolean = { true },
+            spkiPins: List<String> = emptyList(),
         ): Socket {
-            val raw = Socket()
-            protectSocket(raw)
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(host, port), timeoutMs)
+            val normPins = spkiPins.map { it.trim().lowercase().replace(":", "") }.filter { it.length == 64 }
+            if (normPins.isNotEmpty() && !useTls) {
+                throw SecurityException("Для защищённого профиля помощника требуется TLS.")
+            }
+
+            fun openRaw(): Socket {
+                val r = Socket()
+                protectSocket(r)
+                r.tcpNoDelay = true
+                r.connect(InetSocketAddress(host, port), timeoutMs)
+                return r
+            }
+
+            val raw = openRaw()
             if (!useTls) return raw
+
+            // Domain host without explicit SPKI pin: try system CA + HTTPS hostname verification first
+            if (normPins.isEmpty() && !isIpLiteral(host)) {
+                try {
+                    val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
+                    val sslSock = sf.createSocket(raw, host, port, true) as SSLSocket
+                    sslSock.soTimeout = timeoutMs
+                    val params = sslSock.sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    sslSock.sslParameters = params
+                    sslSock.startHandshake()
+                    return sslSock
+                } catch (_: SSLException) {
+                    try { raw.close() } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    try { raw.close() } catch (_: Exception) {}
+                    throw e
+                }
+                val rawFallback = openRaw()
+                val sslSock = trustAllCtx.socketFactory.createSocket(rawFallback, host, port, true) as SSLSocket
+                sslSock.soTimeout = timeoutMs
+                sslSock.startHandshake()
+                return sslSock
+            }
+
             val sslSock = trustAllCtx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
             sslSock.soTimeout = timeoutMs
-            sslSock.startHandshake()
-            return sslSock
+            try {
+                sslSock.startHandshake()
+                if (normPins.isNotEmpty()) {
+                    val certs = sslSock.session.peerCertificates
+                    val leaf = certs.firstOrNull() as? X509Certificate
+                        ?: throw SecurityException("TLS_PIN_MISMATCH: сервер не предъявил сертификат.")
+                    val gotPin = computeSpkiSha256(leaf)
+                    if (gotPin !in normPins) {
+                        throw SecurityException("TLS_PIN_MISMATCH: отпечаток ключа сервера не совпадает с доверенным.")
+                    }
+                }
+                return sslSock
+            } catch (e: Exception) {
+                try { sslSock.close() } catch (_: Exception) {}
+                throw e
+            }
         }
 
         fun openTcpBridge(
@@ -189,14 +267,15 @@ class HelperRelayClient(
             useTls: Boolean,
             targetHost: String,
             targetPort: Int,
-            protectSocket: (Socket) -> Boolean = { true }
+            protectSocket: (Socket) -> Boolean = { true },
+            spkiPins: List<String> = emptyList(),
         ): Pair<Socket, String> {
-            val s = connectHelperSocket(helperHost, helperPort, useTls, 8000, protectSocket)
+            val s = connectHelperSocket(helperHost, helperPort, useTls, 8000, protectSocket, spkiPins)
             s.soTimeout = 8000
             val out = s.getOutputStream()
             out.write("AUTH $token TCP_BRIDGE $targetHost $targetPort\n".toByteArray(Charsets.UTF_8))
             out.flush()
-            val resp = readLineRaw(s)
+            val resp = readLineRaw(s) ?: ""
             if (!resp.startsWith("OK")) {
                 s.close()
                 throw IllegalStateException("TCP_BRIDGE failed for $targetHost:$targetPort: $resp")
@@ -211,18 +290,19 @@ class HelperRelayClient(
             port: Int,
             token: String,
             useTls: Boolean,
-            protectSocket: (Socket) -> Boolean = { true }
+            protectSocket: (Socket) -> Boolean = { true },
+            spkiPins: List<String> = emptyList(),
         ): Pair<Boolean, String> {
             val t0 = System.nanoTime()
             var rc: HelperRelayClient? = null
             return try {
-                rc = HelperRelayClient("TEST", host, port, token, useTls, protectSocket)
+                rc = HelperRelayClient("TEST", host, port, token, useTls, protectSocket, spkiPins)
                 val rttMs = ((System.nanoTime() - t0) / 1_000_000L).toInt()
                 val ip = rc.resolveHost("chatgpt.com", 2500L)
                 if (ip != null) {
                     true to "Связь ОК ($rttMs мс, IPv4 DNS готов)"
                 } else {
-                    true to "Связь ОК ($rttMs мс)"
+                    true to "Связь ОК ($rttMs мс, без ответа DNS)"
                 }
             } catch (e: Exception) {
                 false to "Ошибка: ${e.message ?: e.javaClass.simpleName}"
@@ -231,11 +311,16 @@ class HelperRelayClient(
             }
         }
 
-        private fun readLineAscii(inp: BufferedInputStream): String {
+        /** Returns null strictly on EOF before any bytes, empty string on blank line, or trimmed ASCII line. */
+        private fun readLineAscii(inp: BufferedInputStream): String? {
             val buf = ByteArrayOutputStream(128)
+            var sawAny = false
             while (true) {
                 val b = inp.read()
-                if (b == -1) break
+                if (b == -1) {
+                    return if (!sawAny) null else buf.toString("US-ASCII").trim()
+                }
+                sawAny = true
                 if (b == '\n'.code) break
                 if (b != '\r'.code) buf.write(b)
                 if (buf.size() > 65536) break
@@ -243,12 +328,17 @@ class HelperRelayClient(
             return buf.toString("US-ASCII").trim()
         }
 
-        private fun readLineRaw(s: Socket): String {
+        private fun readLineRaw(s: Socket): String? {
             val inp = s.getInputStream()
             val buf = ByteArrayOutputStream(64)
+            var sawAny = false
             while (true) {
                 val b = inp.read()
-                if (b == -1 || b == '\n'.code) break
+                if (b == -1) {
+                    return if (!sawAny) null else buf.toString("US-ASCII").trim()
+                }
+                sawAny = true
+                if (b == '\n'.code) break
                 if (b != '\r'.code) buf.write(b)
                 if (buf.size() > 1024) break
             }

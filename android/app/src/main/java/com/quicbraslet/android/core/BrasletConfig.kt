@@ -19,11 +19,18 @@ data class BrasletConfig(
     val theme: String = THEME_LIGHT,
 ) {
     fun hasOnlineServer(): Boolean {
-        return DomainRouter.parseEndpoint(euEndpoint) != null && token.trim().length >= 8
+        val t = token.trim()
+        return DomainRouter.parseEndpoint(euEndpoint) != null && t.length >= 8 && t.none { it.isWhitespace() }
     }
 
     fun isUsingPublicHelper(): Boolean {
-        return euEndpoint.trim() == PUBLIC_EU_ENDPOINT && token.trim() == PUBLIC_QUIC_TOKEN
+        val ep = DomainRouter.parseEndpoint(euEndpoint)
+        val pub = DomainRouter.parseEndpoint(PUBLIC_EU_ENDPOINT)
+        return ep != null && ep == pub && token.trim() == PUBLIC_QUIC_TOKEN
+    }
+
+    fun effectiveSpkiPins(): List<String> {
+        return if (isUsingPublicHelper()) PUBLIC_EU_SPKI_PINS else emptyList()
     }
 
     fun activeTcpBridgeDomains(): Set<String> {
@@ -34,21 +41,29 @@ data class BrasletConfig(
         if (enableInstagram) out.addAll(SERVICE_INSTAGRAM)
         if (enableTelegram) out.addAll(SERVICE_TELEGRAM)
         if (enableDiscordTcp) out.addAll(SERVICE_DISCORD_TCP)
-        if (enableBooksForums) out.addAll(SERVICE_BOOKS_FORUMS)
+        if (enableBooksForums) {
+            out.addAll(SERVICE_BOOKS_FORUMS)
+            out.add("challenges.cloudflare.com")
+        }
         out.addAll(SERVICE_GEO_UNBLOCK)
         for (raw in extraDomains) {
-            val clean = raw.trim().lowercase().trimStart('.')
+            val clean = raw.trim().lowercase().trimStart('.').trimEnd('.')
             if (clean.isNotEmpty()) out.add(clean)
         }
         return out
     }
 
-    /** Domains allowed through the built-in public helper's AI + geo/IP-blocked allowlist. */
+    /** Domains allowed through the built-in public helper (respecting user service toggles). */
     fun activePublicAiDomains(): Set<String> {
         val out = LinkedHashSet<String>()
         if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
         if (enableClaude) out.addAll(SERVICE_CLAUDE)
         if (enableChatGpt || enableClaude) out.addAll(SERVICE_AI_EXTRA)
+        if (enableBooksForums) {
+            out.addAll(SERVICE_BOOKS_FORUMS)
+            out.add("challenges.cloudflare.com")
+        }
+        if (enableTelegram) out.add("telegra.ph")
         out.addAll(SERVICE_GEO_UNBLOCK)
         return out
     }
@@ -58,9 +73,12 @@ data class BrasletConfig(
         const val MODE_ONLINE = "online"
         const val THEME_LIGHT = "light"
         const val THEME_DARK = "dark"
-        // Built-in community QUIC-only helper (64 KB/15s ignition cap, TCP bridge strictly disabled - cannot be abused as VPN)
+        // Built-in community EU helper (strictly allowlisted light domains + 64KB/15s QUIC cap)
         const val PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
         const val PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
+        val PUBLIC_EU_SPKI_PINS = listOf(
+            "dcecdc44f7d1ad52b6efa16f44519d73f88e14bb08620e899e2ac3b983d08953"
+        )
         private const val PREFS_NAME = "quic_braslet_prefs"
 
         val SERVICE_CHATGPT = listOf(
@@ -80,8 +98,7 @@ data class BrasletConfig(
             "deepl.com", "grammarly.com", "miro.com", "intel.com",
             "open.spotify.com", "spotify.com", "netflix.com", "canva.com",
             "notion.so", "proton.me", "protonmail.com",
-            "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si", "flibusta.is", "ntc.party",
-            "telegra.ph", "web.whatsapp.com", "whatsapp.net",
+            "web.whatsapp.com", "whatsapp.net",
             "7tv.app", "tuta.com", "hetzner.com", "zona.media"
         )
         val SERVICE_INSTAGRAM = listOf(
@@ -94,7 +111,7 @@ data class BrasletConfig(
             "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"
         )
         val SERVICE_BOOKS_FORUMS = listOf(
-            "flibusta.is", "ntc.party", "rutor.info"
+            "flibusta.is", "ntc.party", "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si"
         )
 
         fun load(context: Context): BrasletConfig {
@@ -281,11 +298,34 @@ object DomainRouter {
 
     fun parseEndpoint(raw: String, defaultPort: Int = 8443): Pair<String, Int>? {
         var s = raw.trim()
-        if (s.isEmpty()) return null
+        if (s.isEmpty() || s.any { it.isWhitespace() }) return null
         val schemeIdx = s.indexOf("://")
         if (schemeIdx >= 0) s = s.substring(schemeIdx + 3)
         s = s.substringBefore("/").trim()
         if (s.isEmpty()) return null
+
+        // Bracketed IPv6: [2001:db8::1] or [2001:db8::1]:8443
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            if (end < 2) return null
+            val host = s.substring(1, end).trim()
+            if (!host.contains(':')) return null
+            val rest = s.substring(end + 1)
+            if (rest.isEmpty()) return host to defaultPort
+            if (!rest.startsWith(":")) return null
+            val port = rest.substring(1).toIntOrNull() ?: return null
+            return if (port in 1..65535) host to port else null
+        }
+
+        // Bare IPv6 address (contains multiple colons)
+        if (s.count { it == ':' } > 1) {
+            return if (s.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                s to defaultPort
+            } else {
+                null
+            }
+        }
+
         val colonIdx = s.lastIndexOf(':')
         if (colonIdx > 0) {
             val host = s.substring(0, colonIdx).trim()

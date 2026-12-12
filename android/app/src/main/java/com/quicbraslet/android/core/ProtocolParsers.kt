@@ -10,9 +10,9 @@ data class TlsSniResult(
 
 object TlsSniParser {
     /**
-     * Parse TLS ClientHello handshake body (starting at 0x01) and return SNI hostname.
+     * Parse TLS ClientHello handshake body (starting at 0x01) and return (sniLower, offsetInCh, len).
      */
-    fun parseClientHelloBody(ch: ByteArray, offset: Int = 0, length: Int = ch.size - offset): String? {
+    fun parseClientHelloBodyWithOffset(ch: ByteArray, offset: Int = 0, length: Int = ch.size - offset): Triple<String, Int, Int>? {
         try {
             if (length < 42 || (ch[offset].toInt() and 0xFF) != 0x01) return null
             val limit = offset + length
@@ -39,13 +39,21 @@ object TlsSniParser {
                 if (et == 0x0000 && el >= 5 && (ch[dataStart + 2].toInt() and 0xFF) == 0x00) {
                     val sLen = ((ch[dataStart + 3].toInt() and 0xFF) shl 8) or (ch[dataStart + 4].toInt() and 0xFF)
                     if (dataStart + 5 + sLen <= end && sLen in 1..253) {
-                        return String(ch, dataStart + 5, sLen, Charsets.US_ASCII).lowercase()
+                        val host = String(ch, dataStart + 5, sLen, Charsets.US_ASCII).lowercase()
+                        return Triple(host, dataStart + 5, sLen)
                     }
                 }
             }
         } catch (_: Exception) {
         }
         return null
+    }
+
+    /**
+     * Parse TLS ClientHello handshake body (starting at 0x01) and return SNI hostname.
+     */
+    fun parseClientHelloBody(ch: ByteArray, offset: Int = 0, length: Int = ch.size - offset): String? {
+        return parseClientHelloBodyWithOffset(ch, offset, length)?.first
     }
 
     /**
@@ -86,10 +94,8 @@ object TlsSniParser {
         if (length < 48 || (record[0].toInt() and 0xFF) != 0x16 || (record[5].toInt() and 0xFF) != 0x01) {
             return null
         }
-        val sni = parseClientHelloBody(record, 5, length - 5) ?: return null
-        val needle = sni.toByteArray(Charsets.US_ASCII)
-        val idx = indexOfBytes(record, length, needle)
-        if (idx < 0) return null
+        val parsed = parseClientHelloBodyWithOffset(record, 5, length - 5) ?: return null
+        val (sni, idx, _len) = parsed
         val cuts = computeSplitOffsets(sni, idx)
         return TlsSniResult(sni, cuts.last(), cuts)
     }

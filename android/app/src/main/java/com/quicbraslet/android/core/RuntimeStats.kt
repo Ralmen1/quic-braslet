@@ -31,6 +31,7 @@ object RuntimeStats {
     val localTcpSplits = AtomicInteger(0)
     val localQuicDrops = AtomicInteger(0)
     val voiceBypassed = AtomicInteger(0)
+    val logRevision = AtomicLong(0L)
 
     private const val MAX_LOG_LINES = 1200
     private const val MAX_FILE_BYTES = 512 * 1024L
@@ -96,6 +97,7 @@ object RuntimeStats {
             val l = "[$ts] $msg"
             if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
             logs.addLast(l)
+            logRevision.incrementAndGet()
             writeExternal(l)
             l
         }
@@ -109,6 +111,7 @@ object RuntimeStats {
             val l = "[$ts] $msg"
             if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
             logs.addLast(l)
+            logRevision.incrementAndGet()
             writeExternal(l)
         }
     }
@@ -116,7 +119,13 @@ object RuntimeStats {
     fun getLogsText(): String = synchronized(logs) { logs.joinToString("\n") }
 
     fun clearLogs() {
-        synchronized(logs) { logs.clear() }
+        synchronized(logs) {
+            logs.clear()
+            logRevision.incrementAndGet()
+            debugLogFile?.let { f ->
+                try { if (f.exists()) f.writeText("") } catch (_: Throwable) {}
+            }
+        }
         notifyListeners()
     }
 

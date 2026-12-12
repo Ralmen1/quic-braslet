@@ -261,6 +261,75 @@ class BrasletCoreTest {
         assertNull(TelegramWsBridge.parseDirectObf2Init(tlsRec, "149.154.167.99"))
     }
 
+    @Test
+    fun testV142SecurityAndParserRegressions() {
+        // #10 Uppercase SNI preserves valid split offset
+        val upperRec = buildMinimalTlsClientHelloRecord("Example.COM")
+        val upperParsed = TlsSniParser.parseTlsRecord(upperRec)
+        assertNotNull(upperParsed)
+        assertEquals("example.com", upperParsed!!.sni)
+        assertTrue(upperParsed.sniMidOffset > 5 && upperParsed.sniMidOffset < upperRec.size)
+
+        // #32 StreamReassembler shorter retransmit does not overwrite longer chunk
+        val ch = buildMinimalTlsClientHelloBody("www.youtube.com")
+        val reasm = QuicInitialParser.StreamReassembler()
+        reasm.add(0, ch)
+        reasm.add(0, ch.copyOfRange(0, 10))
+        assertEquals("www.youtube.com", reasm.extractSni())
+
+        // #29 Service toggles remove books/forums and telegra.ph from public helper domains
+        val offCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE, enableBooksForums = false, enableTelegram = false)
+        val pubDoms = offCfg.activePublicAiDomains()
+        assertFalse(DomainRouter.domainMatches("rutracker.org", pubDoms))
+        assertFalse(DomainRouter.domainMatches("flibusta.is", pubDoms))
+        assertFalse(DomainRouter.domainMatches("telegra.ph", pubDoms))
+
+        // #38 IPv6 endpoint parsing & whitespace token validation
+        assertEquals("2001:db8::1" to 8443, DomainRouter.parseEndpoint("[2001:db8::1]:8443"))
+        assertEquals("2001:db8::1" to 8443, DomainRouter.parseEndpoint("2001:db8::1"))
+        assertNull(DomainRouter.parseEndpoint("bad host:8443"))
+        assertFalse(BrasletConfig(euEndpoint = "1.2.3.4:8443", token = "bad token 123").hasOnlineServer())
+
+        // #28 SHA256SUMS.txt parsing & release JSON checksum URL extraction
+        val digest = "a".repeat(64)
+        val sums = "$digest  QuicBraslet-android.apk\n"
+        assertEquals(digest, UpdateManager.parseSha256Sums(sums, "QuicBraslet-android.apk"))
+        assertNull(UpdateManager.parseSha256Sums(sums, "other.apk"))
+    }
+
+    @Test
+    fun testHelperRelayClientEofCleanShutdown() {
+        // #02 Verify remote EOF exits readLoop cleanly (isClosed == true) without 100% CPU spin
+        val srv = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = srv.localPort
+        val srvThread = Thread {
+            try {
+                srv.accept().use { cli ->
+                    val reader = cli.getInputStream().bufferedReader()
+                    reader.readLine()
+                    cli.getOutputStream().write("OK\n".toByteArray(Charsets.US_ASCII))
+                    cli.getOutputStream().flush()
+                    // Immediately close connection -> remote EOF!
+                }
+            } catch (_: Exception) {}
+        }
+        srvThread.isDaemon = true
+        srvThread.start()
+
+        try {
+            val rc = HelperRelayClient("EOF", "127.0.0.1", port, "test_token_12345", useTls = false)
+            val deadline = System.currentTimeMillis() + 1500L
+            while (!rc.isClosed && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            assertTrue("HelperRelayClient must close cleanly on remote EOF", rc.isClosed)
+            assertNull(rc.resolveHost("example.com", 300L))
+            rc.close()
+        } finally {
+            try { srv.close() } catch (_: Exception) {}
+        }
+    }
+
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
         val hb = host.toByteArray(Charsets.US_ASCII)
         val sniExt = ByteArrayOutputStream().apply {

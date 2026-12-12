@@ -10,6 +10,7 @@ transparently with ZERO proxy configuration inside Telegram Desktop:
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import socket
 import ssl
@@ -40,8 +41,9 @@ DC_IPV6_MAP: dict[int, str] = {
 TG_WEB_IPV6 = "2001:67c:4e8:f004::9"
 TG_WEB_IPV4_HOSTS = ("149.154.167.99",)
 TG_WEB_SNI_SUFFIXES = ("telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe")
-# telegra.ph is a standalone HTTPS-only IPv4 host without IPv6 or MTProto; leave it for normal bypass/bridge
-TG_EXCLUDE_IPV4_HOSTS = ("149.154.164.13",)
+# Exclude standalone HTTPS web hosts (telegra.ph and telegram.org/t.me web frontend) from MTProto DC reflection
+# so browsers reach them cleanly on both IPv4-only and dual-stack ISPs via normal bypass/bridge.
+TG_EXCLUDE_IPV4_HOSTS = ("149.154.164.13", "149.154.167.99")
 
 _DEFAULT_ENCODED_CF_DOMAINS = (
     "virkgj.com",
@@ -164,6 +166,11 @@ class MtprotoPacketSplitter:
             plain = self._cipher.update(chunk)
         except Exception:
             self._disabled = True
+            if self._cbuf:
+                out = bytes(self._cbuf) + chunk
+                self._cbuf.clear()
+                self._pbuf.clear()
+                return [out]
             return [chunk]
         self._cbuf.extend(chunk)
         self._pbuf.extend(plain)
@@ -199,7 +206,7 @@ class MtprotoPacketSplitter:
             else:
                 payload_len = (first & 0x7F) * 4
                 hdr_len = 1
-            if payload_len <= 0:
+            if payload_len <= 0 or (hdr_len + payload_len) > 4 * 1024 * 1024:
                 return 0
             pkt_len = hdr_len + payload_len
             return pkt_len if avail >= pkt_len else None
@@ -207,7 +214,7 @@ class MtprotoPacketSplitter:
             if avail < 4:
                 return None
             payload_len = struct.unpack_from("<I", self._pbuf, off)[0] & 0x7FFFFFFF
-            if payload_len <= 0:
+            if payload_len <= 0 or (4 + payload_len) > 4 * 1024 * 1024:
                 return 0
             pkt_len = 4 + payload_len
             return pkt_len if avail >= pkt_len else None
@@ -246,33 +253,93 @@ def _write_ws_frame(sock: socket.socket, opcode: int, data: bytes) -> None:
         sock.sendall(bytes(hdr))
 
 
-def _read_ws_frame(sock: socket.socket) -> tuple[int, bytes] | None:
-    h = _recv_exact(sock, 2)
+def _recv_exact_buffered(sock: socket.socket, n: int, prebuf: bytearray) -> bytes | None:
+    while len(prebuf) < n:
+        chunk = sock.recv(n - len(prebuf))
+        if not chunk:
+            return None
+        prebuf.extend(chunk)
+    out = bytes(prebuf[:n])
+    del prebuf[:n]
+    return out
+
+
+def _read_ws_frame(sock: socket.socket, prebuf: bytearray | None = None) -> tuple[int, bytes] | None:
+    buf = prebuf if prebuf is not None else bytearray()
+    h = _recv_exact_buffered(sock, 2, buf)
     if h is None:
         return None
     opcode = h[0] & 0x0F
     masked = bool(h[1] & 0x80)
     ln = h[1] & 0x7F
     if ln == 126:
-        b = _recv_exact(sock, 2)
+        b = _recv_exact_buffered(sock, 2, buf)
         if b is None:
             return None
         ln = struct.unpack("!H", b)[0]
     elif ln == 127:
-        b = _recv_exact(sock, 8)
+        b = _recv_exact_buffered(sock, 8, buf)
         if b is None:
             return None
         ln = struct.unpack("!Q", b)[0]
     if ln > 16 * 1024 * 1024:
         return None
-    mask = _recv_exact(sock, 4) if masked else None
-    payload = _recv_exact(sock, ln) if ln > 0 else b""
+    mask = _recv_exact_buffered(sock, 4, buf) if masked else None
+    payload = _recv_exact_buffered(sock, ln, buf) if ln > 0 else b""
     if payload is None:
         return None
     if mask and payload:
         m_full = (mask * (ln // 4 + 1))[:ln]
         payload = (int.from_bytes(payload, "big") ^ int.from_bytes(m_full, "big")).to_bytes(ln, "big")
     return opcode, payload
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_handshake_on_socket(sock: socket.socket, host: str) -> bytearray | None:
+    """Perform RFC 6455 HTTP/1.1 WebSocket Upgrade on an open socket, returning any trailing bytes after \\r\\n\\r\\n."""
+    sock.settimeout(3.5)
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = base64.b64encode(
+        hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    req = (
+        f"GET /apiws HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Protocol: binary\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+    resp = bytearray()
+    while b"\r\n\r\n" not in resp and len(resp) < 4096:
+        ch = sock.recv(1024)
+        if not ch:
+            break
+        resp.extend(ch)
+    hdr_end = resp.find(b"\r\n\r\n")
+    if hdr_end < 0:
+        return None
+    hdr_text = resp[:hdr_end].decode("ascii", "replace")
+    prebuf = bytearray(resp[hdr_end + 4 :])
+    lines = hdr_text.split("\r\n")
+    status_line = lines[0] if lines else ""
+    hdrs: dict[str, str] = {}
+    for hl in lines[1:]:
+        if ":" in hl:
+            k, v = hl.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+    if (
+        " 101 " not in status_line
+        or hdrs.get("upgrade", "").lower() != "websocket"
+        or hdrs.get("sec-websocket-accept", "") != expected_accept
+    ):
+        return None
+    sock.settimeout(None)
+    return prebuf
 
 
 def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
@@ -310,9 +377,30 @@ class TelegramWsServer:
         self._preferred_cf_domain: str | None = None
         self._prefer_ws80 = False
         self._seen_log: set[str] = set()
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
         self.total_conns = 0
         self.total_bytes = 0
         self._ssl_ctx = ssl.create_default_context()
+
+    def _track_socket(self, sock: socket.socket | None) -> bool:
+        if sock is None:
+            return False
+        with self._active_lock:
+            if not self._running:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            self._active_sockets.add(sock)
+            return True
+
+    def _untrack_socket(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._active_lock:
+            self._active_sockets.discard(sock)
 
     def _log(self, msg: str) -> None:
         safe_log(msg, self._log_cb)
@@ -336,6 +424,18 @@ class TelegramWsServer:
                 s.close()
             except OSError:
                 pass
+        with self._active_lock:
+            active = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in active:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _accept_loop(self) -> None:
         while self._running and self._sock:
@@ -349,6 +449,8 @@ class TelegramWsServer:
 
     def _handle_client(self, cli: socket.socket, orig_dst_ip: str) -> None:
         up: socket.socket | None = None
+        if not self._track_socket(cli):
+            return
         try:
             cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             cli.settimeout(6.0)
@@ -361,7 +463,8 @@ class TelegramWsServer:
             if len(first) >= 48 and first[0] == 0x16 and first[1] == 0x03 and first[2] <= 4 and first[5] == 0x01:
                 sni = parse_sni_from_client_hello(first[5:]) or ""
                 up = self._open_ipv6_for_host_or_dc(sni, infer_dc_from_ipv4(orig_dst_ip), orig_dst_ip=orig_dst_ip)
-                if up is None:
+                if up is None or not self._track_socket(up):
+                    up = None
                     return
                 up.sendall(first)
                 self.total_conns += 1
@@ -388,6 +491,9 @@ class TelegramWsServer:
             if time.monotonic() >= self._ipv6_blocked_until:
                 up = self._open_ipv6_dc(dc_id)
                 if up is not None:
+                    if not self._track_socket(up):
+                        up = None
+                        return
                     self.total_conns += 1
                     if "tg:v6" not in self._seen_log:
                         self._seen_log.add("tg:v6")
@@ -399,23 +505,28 @@ class TelegramWsServer:
                     return
                 self._ipv6_blocked_until = time.monotonic() + 60.0
 
-            # Tier 2: Zero-VPS Cloudflare WebSocket (/apiws)
+            # Tier 2: Zero-VPS Cloudflare WebSocket (/apiws) over strict WSS TLS
             if obf is None:
                 return
             _dc, proto_tag, shadow_cipher = obf
             ws_res = self._open_cf_ws(dc_id)
             if ws_res is None:
                 return
-            ws_sock, ws_label = ws_res
+            ws_sock, ws_prebuf, ws_label = ws_res
             up = ws_sock
+            if not self._track_socket(up):
+                up = None
+                return
             self.total_conns += 1
             if "tg:ws" not in self._seen_log:
                 self._seen_log.add("tg:ws")
                 self._log(f"[TELEGRAM-WS] DC{dc_id} -> Cloudflare WebSocket ({ws_label}, 0 байт на сервере)")
-            self._bridge_ws(cli, ws_sock, init_bytes, extra_bytes, proto_tag, shadow_cipher)
+            self._bridge_ws(cli, ws_sock, ws_prebuf, init_bytes, extra_bytes, proto_tag, shadow_cipher)
         except OSError:
             pass
         finally:
+            self._untrack_socket(cli)
+            self._untrack_socket(up)
             try:
                 cli.close()
             except OSError:
@@ -490,35 +601,31 @@ class TelegramWsServer:
             return None
         return self._open_ipv6_dc(dc_id)
 
-    def _open_cf_ws(self, dc_id: int) -> tuple[socket.socket, str] | None:
+    def _open_cf_ws(self, dc_id: int) -> tuple[socket.socket, bytearray, str] | None:
         now = time.monotonic()
         domains = list(DEFAULT_CF_DOMAINS)
         if self._preferred_cf_domain and self._preferred_cf_domain in domains:
             domains.remove(self._preferred_cf_domain)
             domains.insert(0, self._preferred_cf_domain)
-        modes = (False, True) if self._prefer_ws80 else (True, False)
         attempts = 0
         for dom in domains:
             if attempts >= 4:
                 break
             host = f"kws{dc_id}.{dom}"
-            for use_tls in modes:
-                if attempts >= 4:
-                    break
-                key = (dom, use_tls)
-                if now < self._cf_cooldown.get(key, 0.0):
-                    continue
-                attempts += 1
-                s = self._try_connect_ws(host, use_tls)
-                if s is not None:
-                    self._preferred_cf_domain = dom
-                    self._prefer_ws80 = not use_tls
-                    self._cf_cooldown.pop(key, None)
-                    return s, f"{host}:{443 if use_tls else 80}"
-                self._cf_cooldown[key] = time.monotonic() + 30.0
+            key = (dom, True)
+            if now < self._cf_cooldown.get(key, 0.0):
+                continue
+            attempts += 1
+            res = self._try_connect_ws(host, use_tls=True)
+            if res is not None:
+                s, prebuf = res
+                self._preferred_cf_domain = dom
+                self._cf_cooldown.pop(key, None)
+                return s, prebuf, f"{host}:443"
+            self._cf_cooldown[key] = time.monotonic() + 30.0
         return None
 
-    def _try_connect_ws(self, host: str, use_tls: bool) -> socket.socket | None:
+    def _try_connect_ws(self, host: str, use_tls: bool = True) -> tuple[socket.socket, bytearray] | None:
         port = 443 if use_tls else 80
         raw: socket.socket | None = None
         sock: socket.socket | None = None
@@ -535,30 +642,11 @@ class TelegramWsServer:
                 sock = self._ssl_ctx.wrap_socket(raw, server_hostname=host)
             else:
                 sock = raw
-            sock.settimeout(3.5)
-            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-            req = (
-                f"GET /apiws HTTP/1.1\r\n"
-                f"Host: {host}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {ws_key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n"
-                f"Sec-WebSocket-Protocol: binary\r\n\r\n"
-            ).encode("ascii")
-            sock.sendall(req)
-            resp = bytearray()
-            while b"\r\n\r\n" not in resp and len(resp) < 4096:
-                ch = sock.recv(1024)
-                if not ch:
-                    break
-                resp.extend(ch)
-            status_line = resp.split(b"\r\n", 1)[0].decode("ascii", "replace")
-            if " 101 " not in status_line:
+            prebuf = ws_handshake_on_socket(sock, host)
+            if prebuf is None:
                 sock.close()
                 return None
-            sock.settimeout(None)
-            return sock
+            return sock, prebuf
         except OSError:
             if sock is not None:
                 try:
@@ -576,6 +664,7 @@ class TelegramWsServer:
         self,
         cli: socket.socket,
         ws_sock: socket.socket,
+        ws_prebuf: bytearray,
         init_bytes: bytes,
         extra_bytes: bytes,
         proto_tag: int,
@@ -593,7 +682,7 @@ class TelegramWsServer:
         def _ws_to_cli() -> None:
             try:
                 while True:
-                    frame = _read_ws_frame(ws_sock)
+                    frame = _read_ws_frame(ws_sock, ws_prebuf)
                     if frame is None:
                         break
                     op, payload = frame
@@ -610,7 +699,7 @@ class TelegramWsServer:
                 pass
             finally:
                 try:
-                    cli.shutdown(socket.SHUT_WR)
+                    cli.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
@@ -633,6 +722,10 @@ class TelegramWsServer:
             try:
                 with ws_lock:
                     _write_ws_frame(ws_sock, 0x08, b"")
+            except OSError:
+                pass
+            try:
+                ws_sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             try:

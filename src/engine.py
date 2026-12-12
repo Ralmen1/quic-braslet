@@ -25,7 +25,7 @@ from .quic_proxy import (
     extract_crypto_from_quic_initial,
     extract_sni_from_reasm,
 )
-from .relay_client import TokenRelayClient, TokenSniBridge, parse_sni_from_client_hello, safe_log
+from .relay_client import TokenRelayClient, TokenSniBridge, parse_sni_from_client_hello, parse_sni_with_offset, safe_log
 from .tg_ws_bridge import TG_PROXY_PORT, TelegramWsServer, is_telegram_dc_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -247,7 +247,7 @@ def load_windivert(dll_path: Path | None = None) -> ctypes.WinDLL:
             f"Не найден драйвер WinDivert.dll ({path}). "
             "Скачай официальный WinDivert 2.2.2 и положи WinDivert.dll + WinDivert64.sys в папку bin/."
         )
-    dll = ctypes.WinDLL(str(path))
+    dll = ctypes.WinDLL(str(path), use_last_error=True)
     dll.WinDivertOpen.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int16, ctypes.c_uint64]
     dll.WinDivertOpen.restype = ctypes.c_void_p
     dll.WinDivertRecv.argtypes = [
@@ -323,30 +323,33 @@ def build_ipv6_udp_packet(
 def parse_ipv4_tcp_tls(pkt: bytes) -> tuple[int, int, str, int, str, int, bytes, str, int] | None:
     if len(pkt) < 60 or (pkt[0] >> 4) != 4 or pkt[9] != 6:
         return None
+    total_len = struct.unpack("!H", pkt[2:4])[0]
+    frag = struct.unpack("!H", pkt[6:8])[0]
+    # Skip IP-fragmented packets (MF or non-zero fragment offset)
+    if (frag & 0x3FFF) != 0 or total_len > len(pkt):
+        return None
     ihl = (pkt[0] & 0x0F) * 4
-    if ihl < 20 or len(pkt) < ihl + 20:
+    if ihl < 20 or total_len < ihl + 20:
         return None
     tcp_hdr_len = ((pkt[ihl + 12] >> 4) & 0x0F) * 4
-    if tcp_hdr_len < 20 or len(pkt) < ihl + tcp_hdr_len + 45:
+    if tcp_hdr_len < 20 or total_len < ihl + tcp_hdr_len + 45:
         return None
-    payload = pkt[ihl + tcp_hdr_len :]
+    payload = pkt[ihl + tcp_hdr_len : total_len]
     if payload[0] != 0x16 or payload[5] != 0x01:
         return None
-    sni = parse_sni_from_client_hello(payload[5:])
-    if not sni:
+    parsed = parse_sni_with_offset(payload[5:])
+    if parsed is None:
         return None
-    sni_bytes = sni.encode("ascii", "ignore")
-    pos = payload.find(sni_bytes)
-    if pos < 0:
-        return None
+    sni, rel_off, slen = parsed
+    pos = 5 + rel_off
     labels = sni.lower().rstrip(".").split(".")
     if len(labels) >= 3 and labels[0] in ("youtubei", "instagram"):
         sni_mid = pos + 2
     elif len(labels) >= 2 and labels[-2]:
-        sld_start = len(sni_bytes) - len(labels[-1]) - 1 - len(labels[-2])
+        sld_start = slen - len(labels[-1]) - 1 - len(labels[-2])
         sni_mid = pos + max(1, sld_start + max(1, len(labels[-2]) // 2))
     else:
-        sni_mid = pos + max(1, len(sni_bytes) // 2)
+        sni_mid = pos + max(1, slen // 2)
     src_ip = socket.inet_ntoa(pkt[12:16])
     dst_ip = socket.inet_ntoa(pkt[16:20])
     src_port, dst_port = struct.unpack("!HH", pkt[ihl : ihl + 4])
@@ -548,7 +551,7 @@ TG_DIVERT_CLAUSE = (
     b"(ip and tcp and ("
     b"tcp.SrcPort == 34433 or ("
     b"(tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 5222) and "
-    b"ip.DstAddr != 149.154.164.13 and ("
+    b"ip.DstAddr != 149.154.164.13 and ip.DstAddr != 149.154.167.99 and ("
     b"(ip.DstAddr >= 149.154.160.0 and ip.DstAddr <= 149.154.175.255) or "
     b"(ip.DstAddr >= 91.108.4.0 and ip.DstAddr <= 91.108.23.255) or "
     b"(ip.DstAddr >= 91.108.56.0 and ip.DstAddr <= 91.108.59.255) or "
@@ -561,7 +564,6 @@ DIVERT_FILTER_ONLINE = (
     b"udp.DstPort == 53 or "
     b"(ip and udp.DstPort == 443) or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
-    b"(ipv6 and (udp.DstPort == 443 or tcp.DstPort == 443) and ipv6.DstAddr == 2607:6bc0::10) or "
     + TG_DIVERT_CLAUSE
     + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
@@ -628,6 +630,7 @@ class BrasletEngine:
         self.handle: int | None = None
         self._send_lock = threading.Lock()
         self._stop_lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self._ip_id = 100
         self._running = False
         self._ready = False
@@ -641,6 +644,8 @@ class BrasletEngine:
 
         self._discord_voice_seen: set[str] = set()
         self._local_tcp_seen: set[str] = set()
+        self._stale_rst_attempts: dict[tuple[str, str], tuple[int, float]] = {}
+        self._doh_warned: set[str] = set()
         self._local_quic_pending: dict[tuple[str, int, str, int], tuple[q.StreamReassembler, float]] = {}
         self._local_quic_drop_flows: dict[tuple[str, int, str, int], float] = {}
         self._tg_orig_port: dict[tuple[str, int], int] = {}
@@ -705,8 +710,9 @@ class BrasletEngine:
             try:
                 self.start(on_ready=on_ready)
             except Exception as e:
+                was_cancelled = self._cancel_event.is_set()
                 self.stop()
-                if on_error:
+                if on_error and not was_cancelled:
                     try:
                         on_error(str(e))
                     except Exception:
@@ -734,14 +740,19 @@ class BrasletEngine:
             )
         eu_host, eu_port = eu
         token = self.config.token.strip()
-        use_tls = self.config.use_tls
+        spki_pins = self.config.effective_spki_pins()
+        use_tls = True if spki_pins else self.config.use_tls
 
+        if self._cancel_event.is_set():
+            return
         self._log(f"[1/4] Подключаю основной помощник ({eu_host}:{eu_port})...")
-        self.relay_eu = TokenRelayClient("EU", eu_host, eu_port, token, use_tls=use_tls)
+        self.relay_eu = TokenRelayClient("EU", eu_host, eu_port, token, use_tls=use_tls, spki_pins=spki_pins)
+        if self._cancel_event.is_set():
+            return
         self._log("      Основной помощник подключен.")
 
         msk = parse_endpoint(self.config.msk_endpoint)
-        if msk:
+        if msk and not self._cancel_event.is_set():
             msk_host, msk_port = msk
             self._log(f"[2/4] Подключаю доп. помощник для Google Anycast ({msk_host}:{msk_port})...")
             try:
@@ -753,6 +764,8 @@ class BrasletEngine:
         else:
             self._log("[2/4] Дополнительный помощник не указан, работаю через основной.")
 
+        if self._cancel_event.is_set():
+            return
         if self.public_hybrid:
             # In built-in hybrid Online mode, only EU-bridged TCP domains resolve to 127.0.0.3.
             # Keep UDP 127.0.0.3:443 unbound so Chrome Alt-Svc: h3 (e.g. challenges.cloudflare.com,
@@ -768,6 +781,8 @@ class BrasletEngine:
                 public_quic_only=False,
             )
             self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
+        if self._cancel_event.is_set():
+            return
         self.sni_bridge = TokenSniBridge(
             LOCAL_LOOPBACK_IP,
             eu_host,
@@ -778,12 +793,15 @@ class BrasletEngine:
             relay_resolver=self.relay_eu,
             tcp_bridge_disabled=False,
             bridge_domains=self.config.active_public_ai_domains() if self.config.is_using_public_helper() else None,
+            spki_pins=spki_pins,
         )
         self.sni_bridge.start()
         iface = (self.quic_proxy.bind_ip if self.quic_proxy else "") or "auto"
         self._log(f"      Движок готов (прямой интерфейс: {iface}, без MITM).")
 
     def _start_local_components(self) -> None:
+        if self._cancel_event.is_set():
+            return
         self._log("[1/2] Включаю TCP Timestamps (RFC 7323 PAWS) для локального обхода...")
         subprocess.run(
             ["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"],
@@ -795,28 +813,50 @@ class BrasletEngine:
         self._log("      Локальный PAWS + разрез SNI и Discord Voice готовы (без серверов).")
 
     def start(self, on_ready: Any = None) -> None:
+        if self._cancel_event.is_set():
+            return
         if self.config.enable_telegram:
             _ensure_tg_firewall_rule(TG_PROXY_PORT)
+            if self._cancel_event.is_set():
+                return
             self.tg_bridge = TelegramWsServer(port=TG_PROXY_PORT, log_cb=self._log_cb)
             self.tg_bridge.start()
 
+        if self._cancel_event.is_set():
+            self.stop()
+            return
+
         if self.mode == "online":
             self._start_online_components()
+            if self._cancel_event.is_set():
+                self.stop()
+                return
             self._log("[4/4] Включаю перехват WinDivert (DNS + Discord Voice)...")
             flt = DIVERT_FILTER_ONLINE
         else:
             self._start_local_components()
+            if self._cancel_event.is_set():
+                self.stop()
+                return
             self._log("[2/2] Включаю локальный перехват WinDivert (PAWS + SNI + Discord Voice)...")
             flt = DIVERT_FILTER_LOCAL
 
-        h = self.dll.WinDivertOpen(flt, WINDIVERT_LAYER_NETWORK, 100, WINDIVERT_FLAG_NONE)
-        if not h or h == INVALID_HANDLE_VALUE:
-            err = ctypes.get_last_error()
-            raise RuntimeError(f"WinDivertOpen failed (winerr={err}). Запусти приложение от имени администратора.")
-        self.handle = h
-        self._running = True
-        self._ready = True
-        self._started_at = time.perf_counter()
+        with self._stop_lock:
+            if self._cancel_event.is_set():
+                h = None
+            else:
+                h = self.dll.WinDivertOpen(flt, WINDIVERT_LAYER_NETWORK, 100, WINDIVERT_FLAG_NONE)
+                if not h or h == INVALID_HANDLE_VALUE:
+                    err = ctypes.get_last_error()
+                    raise RuntimeError(f"WinDivertOpen failed (winerr={err}). Запусти приложение от имени администратора.")
+                self.handle = h
+                self._running = True
+                self._ready = True
+                self._started_at = time.perf_counter()
+
+        if h is None:
+            self.stop()
+            return
 
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=CREATE_NO_WINDOW)
         threading.Thread(target=self._maintenance_loop, daemon=True, name="engine-maint").start()
@@ -826,7 +866,7 @@ class BrasletEngine:
         else:
             self._log("[ГОТОВО] Локальный режим активен (без серверов).")
 
-        if on_ready:
+        if on_ready and not self._cancel_event.is_set():
             try:
                 on_ready()
             except Exception:
@@ -835,6 +875,7 @@ class BrasletEngine:
         self._recv_loop()
 
     def stop(self) -> None:
+        self._cancel_event.set()
         with self._stop_lock:
             was_running = (
                 self._running
@@ -842,42 +883,51 @@ class BrasletEngine:
                 or self.sni_bridge is not None
                 or self.quic_proxy is not None
                 or self.tg_bridge is not None
+                or self.relay_eu is not None
+                or self.relay_msk is not None
             )
             self._running = False
             self._ready = False
             h = self.handle
             self.handle = None
-            if h:
-                try:
-                    self.dll.WinDivertClose(h)
-                except Exception:
-                    pass
-            if self.sni_bridge:
-                self.sni_bridge.stop()
-                self.sni_bridge = None
-            if self.tg_bridge:
-                self.tg_bridge.stop()
-                self.tg_bridge = None
-            if self.quic_proxy:
-                self.quic_proxy.stop()
-                self.quic_proxy = None
-            if self.relay_eu:
-                self.relay_eu.close()
-                self.relay_eu = None
-            if self.relay_msk:
-                self.relay_msk.close()
-                self.relay_msk = None
-            if was_running:
-                try:
-                    subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=3, creationflags=CREATE_NO_WINDOW)
-                except Exception:
-                    pass
+            sni_br = self.sni_bridge
+            self.sni_bridge = None
+            tg_br = self.tg_bridge
+            self.tg_bridge = None
+            qp = self.quic_proxy
+            self.quic_proxy = None
+            r_eu = self.relay_eu
+            self.relay_eu = None
+            r_msk = self.relay_msk
+            self.relay_msk = None
+
+        if h:
+            try:
+                self.dll.WinDivertClose(h)
+            except Exception:
+                pass
+        if sni_br:
+            sni_br.stop()
+        if tg_br:
+            tg_br.stop()
+        if qp:
+            qp.stop()
+        if r_eu:
+            r_eu.close()
+        if r_msk:
+            r_msk.close()
+        if was_running:
+            try:
+                subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
+            except Exception:
+                pass
 
     def _recv_loop(self) -> None:
         buf_size = 65535
         raw_buf = (ctypes.c_ubyte * buf_size)()
         recv_len = ctypes.c_uint(0)
         addr = WinDivertAddress()
+        consecutive_errs = 0
 
         while self._running and self.handle:
             ok = self.dll.WinDivertRecv(
@@ -886,58 +936,67 @@ class BrasletEngine:
             if not ok:
                 if not self._running:
                     break
+                consecutive_errs += 1
+                if consecutive_errs > 32:
+                    time.sleep(0.05)
                 continue
+            consecutive_errs = 0
             n = recv_len.value
-            pkt_bytes = bytes(raw_buf[:n])
-            ip_ver = pkt_bytes[0] >> 4
-
-            if ip_ver == 6:
-                p6 = parse_ipv6_udp(pkt_bytes)
-                if p6 is not None and p6[3] == 53:
-                    src16, sport, dst16, dport, payload = p6
-                    if self._handle_dns_v6(src16, sport, dst16, dport, payload, addr):
-                        continue
-                    self._pass_outbound(raw_buf, n, addr)
-                    continue
+            if n <= 0:
                 continue
+            try:
+                pkt_bytes = bytes(raw_buf[:n])
+                ip_ver = pkt_bytes[0] >> 4
 
-            if ip_ver != 4:
-                self._pass_outbound(raw_buf, n, addr)
-                continue
-
-            proto = pkt_bytes[9]
-            if proto == 17:
-                p4 = parse_ipv4_udp(pkt_bytes)
-                if p4 is None:
-                    self._pass_outbound(raw_buf, n, addr)
-                    continue
-                src_ip, src_port, dst_ip, dst_port, payload = p4
-                if dst_port == 53:
-                    if self._handle_dns_v4(src_ip, src_port, dst_ip, dst_port, payload, addr):
-                        continue
-                    self._pass_outbound(raw_buf, n, addr)
-                    continue
-                if is_discord_voice_port(dst_port):
-                    self._handle_discord_voice_udp(src_ip, src_port, dst_ip, dst_port, payload, addr)
-                    self._pass_outbound(raw_buf, n, addr)
-                    continue
-                if dst_port == 443:
-                    if self._handle_local_quic_udp(src_ip, src_port, dst_ip, dst_port, payload):
-                        continue
+                if ip_ver == 6:
+                    p6 = parse_ipv6_udp(pkt_bytes)
+                    if p6 is not None and p6[3] == 53:
+                        src16, sport, dst16, dport, payload = p6
+                        if self._handle_dns_v6(src16, sport, dst16, dport, payload, addr):
+                            continue
                     self._pass_outbound(raw_buf, n, addr)
                     continue
 
-            elif proto == 6:
-                if self.tg_bridge and self._handle_telegram_tcp_reflect(pkt_bytes, addr):
+                if ip_ver != 4:
+                    self._pass_outbound(raw_buf, n, addr)
                     continue
-                if self.mode == "online":
-                    if self._handle_stale_tcp_reset(pkt_bytes, addr):
+
+                proto = pkt_bytes[9]
+                if proto == 17:
+                    p4 = parse_ipv4_udp(pkt_bytes)
+                    if p4 is None:
+                        self._pass_outbound(raw_buf, n, addr)
                         continue
-                    if self._handle_local_tcp_bypass(pkt_bytes, addr):
+                    src_ip, src_port, dst_ip, dst_port, payload = p4
+                    if dst_port == 53:
+                        if self._handle_dns_v4(src_ip, src_port, dst_ip, dst_port, payload, addr):
+                            continue
+                        self._pass_outbound(raw_buf, n, addr)
                         continue
-                else:
-                    if self._handle_local_tcp_bypass(pkt_bytes, addr):
+                    if is_discord_voice_port(dst_port):
+                        self._handle_discord_voice_udp(src_ip, src_port, dst_ip, dst_port, payload, addr)
+                        self._pass_outbound(raw_buf, n, addr)
                         continue
+                    if dst_port == 443:
+                        if self._handle_local_quic_udp(src_ip, src_port, dst_ip, dst_port, payload):
+                            continue
+                        self._pass_outbound(raw_buf, n, addr)
+                        continue
+
+                elif proto == 6:
+                    if self.tg_bridge and self._handle_telegram_tcp_reflect(pkt_bytes, addr):
+                        continue
+                    if self.mode == "online":
+                        if self._handle_stale_tcp_reset(pkt_bytes, addr):
+                            continue
+                        if self._handle_local_tcp_bypass(pkt_bytes, addr):
+                            continue
+                    else:
+                        if self._handle_local_tcp_bypass(pkt_bytes, addr):
+                            continue
+            except Exception:
+                # Isolate malformed packet errors so one weird packet never stops the engine
+                pass
 
             self._pass_outbound(raw_buf, n, addr)
 
@@ -1070,7 +1129,7 @@ class BrasletEngine:
         # Direction A: Telegram Desktop -> Telegram DC (443/80/5222) => reflect to local TelegramWsServer
         if src_port != TG_PROXY_PORT and dst_port in (443, 80, 5222) and is_telegram_dc_ipv4(dst_ip):
             if len(self._tg_orig_port) > 4096:
-                self._tg_orig_port.clear()
+                self._tg_orig_port.pop(next(iter(self._tg_orig_port)), None)
             self._tg_orig_port[(dst_ip, src_port)] = dst_port
             ref = bytearray(pkt_bytes)
             ref[12:16], ref[16:20] = pkt_bytes[16:20], pkt_bytes[12:16]
@@ -1103,7 +1162,7 @@ class BrasletEngine:
         for p in pkts:
             self._inject_packet(p, send_addr, calc_cksum=True)
         self.total_local_tcp_splits += 1
-        if sni not in self._local_tcp_seen:
+        if len(self._local_tcp_seen) < 2048 and sni not in self._local_tcp_seen:
             self._local_tcp_seen.add(sni)
             self._log(f"[ЛОКАЛ-TCP] {sni} ({dst_ip}) -> PAWS + разрез SNI")
         return True
@@ -1119,7 +1178,7 @@ class BrasletEngine:
             dec_pkt = build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, decoy, self._next_ip_id())
             self._inject_packet(dec_pkt, send_addr, calc_cksum=True)
         self.total_voice_bypassed += 1
-        if dst_ip not in self._discord_voice_seen:
+        if len(self._discord_voice_seen) < 1024 and dst_ip not in self._discord_voice_seen:
             self._discord_voice_seen.add(dst_ip)
             self._log(f"[DISCORD-ГОЛОС] Обход для голоса ({dst_ip}:{dst_port}) -> локально")
 
@@ -1130,11 +1189,26 @@ class BrasletEngine:
         _ihl, _thl, _sip, _sp, dst_ip, _dp, _payload, sni, _sni_mid = parsed
         if not self._is_online_loopback_domain(sni):
             return False
+        now = time.perf_counter()
+        key = (sni, dst_ip)
+        count, first_ts = self._stale_rst_attempts.get(key, (0, now))
+        if now - first_ts > 60.0:
+            count, first_ts = 0, now
+        if count >= 2:
+            # Browser keeps resolving real IP (likely Secure DNS / DoH): stop resetting to prevent RST loop!
+            if len(self._doh_warned) < 512 and sni not in self._doh_warned:
+                self._doh_warned.add(sni)
+                self._log(f"[DNS/DoH] {sni} идёт мимо системного DNS ({dst_ip}). Для EU-моста отключи Secure DNS (DoH) в браузере.")
+            return False
+        if len(self._stale_rst_attempts) > 1024:
+            self._stale_rst_attempts.clear()
+        self._stale_rst_attempts[key] = (count + 1, first_ts)
         rst = build_tcp_rst_ack_packet(pkt_bytes)
         if rst is not None:
             self._inject_packet(rst, make_inbound_addr(out_addr, is_ipv6=False), calc_cksum=True)
         self.total_stale_rst += 1
-        self._log(f"[СБРОС-КЭША] {sni} ({dst_ip}) -> обнови вкладку (F5)")
+        if count == 0:
+            self._log(f"[СБРОС-КЭША] {sni} ({dst_ip}) -> обнови вкладку (F5)")
         return True
 
     def _maintenance_loop(self) -> None:

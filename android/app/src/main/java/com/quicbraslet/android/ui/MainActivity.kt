@@ -72,6 +72,7 @@ import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.vpn.BrasletVpnService
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -535,6 +536,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var currentVersion: String
     private var lastPaletteKey: String = ""
     private var lastAnimatedMode: String = ""
+    private var lastLogRevision: Long = -1L
+    private val updateCheckInFlight = AtomicBoolean(false)
 
     private val installPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -581,7 +584,6 @@ class MainActivity : AppCompatActivity() {
         RuntimeStats.debugMode = cfg.debugMode
         currentVersion = UpdateManager.getCurrentVersion(this)
         setContentView(buildRootView())
-        RuntimeStats.addListener(statsListener)
         refreshUi()
 
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -592,6 +594,17 @@ class MainActivity : AppCompatActivity() {
 
         val fromNotif = intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false) == true
         checkUpdatesAsync(manual = false, forceDialog = fromNotif)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        RuntimeStats.addListener(statsListener)
+        refreshUi()
+    }
+
+    override fun onStop() {
+        RuntimeStats.removeListener(statsListener)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -724,9 +737,9 @@ class MainActivity : AppCompatActivity() {
                 TransitionManager.beginDelayedTransition(rootContent, AutoTransition().apply { duration = 220L })
                 logVisible = !logVisible
                 logContainer.visibility = if (logVisible) View.VISIBLE else View.GONE
+                if (logVisible) lastLogRevision = -1L
                 refreshUi()
                 if (logVisible) {
-                    lblLogs.text = RuntimeStats.getLogsText()
                     logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
                 }
             }
@@ -940,6 +953,7 @@ class MainActivity : AppCompatActivity() {
             attachPressAnimation(this, 0.95f)
             setOnClickListener {
                 RuntimeStats.clearLogs()
+                lastLogRevision = RuntimeStats.logRevision.get()
                 lblLogs.text = ""
             }
         }
@@ -1015,7 +1029,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 startWithConsentCheck()
             }
-            RuntimeStats.STATE_LOCAL, RuntimeStats.STATE_ONLINE -> stopVpnService()
+            RuntimeStats.STATE_CONNECTING, RuntimeStats.STATE_LOCAL, RuntimeStats.STATE_ONLINE -> stopVpnService()
         }
     }
 
@@ -1116,7 +1130,7 @@ class MainActivity : AppCompatActivity() {
 
         when (st) {
             RuntimeStats.STATE_CONNECTING -> {
-                btnPower.isEnabled = false
+                btnPower.isEnabled = true
                 lblTimer.setTextColor(Color.parseColor(if (dark) "#FBBF24" else "#D97706"))
                 lblTimer.text = "..."
             }
@@ -1149,8 +1163,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (logVisible) {
-            lblLogs.text = RuntimeStats.getLogsText()
-            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+            val rev = RuntimeStats.logRevision.get()
+            if (rev != lastLogRevision) {
+                lastLogRevision = rev
+                lblLogs.text = RuntimeStats.getLogsText()
+                logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+            }
         }
         refreshUpdateBanner()
     }
@@ -1169,26 +1187,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkUpdatesAsync(manual: Boolean, forceDialog: Boolean) {
+        if (!updateCheckInFlight.compareAndSet(false, true)) {
+            if (manual) {
+                Toast.makeText(this, "Проверка обновлений уже выполняется...", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (manual) {
             Toast.makeText(this, "Проверяю обновления...", Toast.LENGTH_SHORT).show()
         }
         Thread {
-            val info = UpdateManager.checkForUpdate(currentVersion)
-            UpdateManager.markCheckedNow(this)
-            handler.post {
-                if (isFinishing || isDestroyed) return@post
-                refreshUpdateBanner()
-                if (info != null) {
-                    val isNewNotification = !UpdateManager.wasVersionNotified(this, info.version)
-                    if (isNewNotification) {
-                        UpdateManager.showUpdateNotification(this, info)
-                    }
-                    if (forceDialog || manual || isNewNotification) {
-                        showUpdateDialog(info)
-                    }
-                } else if (manual) {
-                    Toast.makeText(this, "Актуальная версия v$currentVersion", Toast.LENGTH_SHORT).show()
+            try {
+                val res = UpdateManager.checkForUpdateDetailed(currentVersion)
+                if (res.status != "error") {
+                    UpdateManager.markCheckedNow(this)
                 }
+                val info = res.info
+                handler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    refreshUpdateBanner()
+                    when (res.status) {
+                        "available" -> if (info != null) {
+                            val isNewNotification = !UpdateManager.wasVersionNotified(this, info.version)
+                            if (isNewNotification) {
+                                UpdateManager.showUpdateNotification(this, info)
+                            }
+                            if (forceDialog || manual || isNewNotification) {
+                                showUpdateDialog(info)
+                            }
+                        }
+                        "error" -> if (manual) {
+                            Toast.makeText(this, "Ошибка проверки обновлений: ${res.error}", Toast.LENGTH_LONG).show()
+                        }
+                        else -> if (manual) {
+                            Toast.makeText(this, "Актуальная версия v$currentVersion", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } finally {
+                updateCheckInFlight.set(false)
             }
         }.start()
     }
@@ -1272,6 +1309,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installDownloadedApk(apkFile: File) {
+        val pkgInfo = try {
+            packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        } catch (_: Exception) {
+            null
+        }
+        if (pkgInfo == null || pkgInfo.packageName != packageName) {
+            try { apkFile.delete() } catch (_: Exception) {}
+            Toast.makeText(this, "Ошибка проверки APK: пакет не совпадает с QuicBraslet.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val curCode = try {
+            packageManager.getPackageInfo(packageName, 0).longVersionCode
+        } catch (_: Exception) {
+            0L
+        }
+        val newCode = pkgInfo.longVersionCode
+        if (curCode > 0L && newCode <= curCode) {
+            try { apkFile.delete() } catch (_: Exception) {}
+            Toast.makeText(this, "APK не новее текущей сборки.", Toast.LENGTH_LONG).show()
+            return
+        }
         if (!packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
             AlertDialog.Builder(this)
@@ -1541,17 +1599,21 @@ class MainActivity : AppCompatActivity() {
                 lblPing.text = "Неверный адрес"
                 return@setOnClickListener
             }
-            if (tok.length < 8) {
+            if (tok.length < 8 || tok.any { it.isWhitespace() }) {
                 lblPing.setTextColor(Color.parseColor("#EF4444"))
-                lblPing.text = "Токен короче 8 символов"
+                lblPing.text = "Токен: от 8 символов без пробелов"
                 return@setOnClickListener
             }
+            val isPub = (ep == DomainRouter.parseEndpoint(BrasletConfig.PUBLIC_EU_ENDPOINT) &&
+                tok == BrasletConfig.PUBLIC_QUIC_TOKEN)
+            val pins = if (isPub) BrasletConfig.PUBLIC_EU_SPKI_PINS else emptyList()
+            val tls = if (isPub) true else swTls.checked
+            if (isPub && !swTls.checked) swTls.checked = true
             btnPing.isEnabled = false
             lblPing.setTextColor(Color.parseColor("#F59E0B"))
             lblPing.text = "Проверка..."
-            val tls = swTls.checked
             Thread {
-                val (ok, msg) = HelperRelayClient.testConnection(ep.first, ep.second, tok, tls)
+                val (ok, msg) = HelperRelayClient.testConnection(ep.first, ep.second, tok, tls, spkiPins = pins)
                 handler.post {
                     btnPing.isEnabled = true
                     lblPing.setTextColor(Color.parseColor(if (ok) "#10B981" else "#EF4444"))
@@ -1662,12 +1724,27 @@ class MainActivity : AppCompatActivity() {
                 val euRaw = inEu.text.toString().trim()
                 val mskRaw = inMsk.text.toString().trim()
                 val tok = inToken.text.toString().trim()
+                if (euRaw.isNotEmpty() && DomainRouter.parseEndpoint(euRaw) == null) {
+                    Toast.makeText(this@MainActivity, "Неверный адрес основного сервера.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (mskRaw.isNotEmpty() && DomainRouter.parseEndpoint(mskRaw) == null) {
+                    Toast.makeText(this@MainActivity, "Неверный адрес доп. сервера.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (tok.isNotEmpty() && (tok.length < 8 || tok.any { it.isWhitespace() })) {
+                    Toast.makeText(this@MainActivity, "Токен должен быть от 8 символов без пробелов.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val isPub = (DomainRouter.parseEndpoint(euRaw) == DomainRouter.parseEndpoint(BrasletConfig.PUBLIC_EU_ENDPOINT) &&
+                    tok == BrasletConfig.PUBLIC_QUIC_TOKEN)
+                val finalUseTls = if (isPub) true else swTls.checked
                 val extra = inExtra.text.toString().split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
                 cfg = cfg.copy(
                     euEndpoint = euRaw,
                     mskEndpoint = mskRaw,
                     token = tok,
-                    useTls = swTls.checked,
+                    useTls = finalUseTls,
                     enableChatGpt = swGpt.checked,
                     enableClaude = swClaude.checked,
                     enableInstagram = swIg.checked,

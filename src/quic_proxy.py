@@ -89,6 +89,16 @@ def detect_physical_interface() -> tuple[str, int]:
     return "", 0
 
 
+def extract_dcid_from_quic_initial(datagram: bytes) -> bytes:
+    """Read client Destination Connection ID (DCID) from a QUIC Long Header packet."""
+    if len(datagram) < 7 or not (datagram[0] & 0x80):
+        return b""
+    dcid_len = datagram[5]
+    if dcid_len == 0 or dcid_len > 20 or 6 + dcid_len > len(datagram):
+        return b""
+    return datagram[6 : 6 + dcid_len]
+
+
 def extract_scid_from_quic_initial(datagram: bytes) -> bytes:
     """Read client Source Connection ID (SCID) from a QUIC Long Header packet."""
     if len(datagram) < 8 or not (datagram[0] & 0x80):
@@ -215,6 +225,7 @@ class QuicFlow:
     target_port: int
     relay: Any
     client_scid: bytes = b""
+    initial_dcid: bytes = b""
     post_header_mode: bool = False
     ping_pong_enabled: bool = False
     direct_sock: socket.socket | None = None
@@ -228,6 +239,7 @@ class QuicFlow:
     switched_at: float = 0.0
     direct_rx_at_switch: int = 0
     direct_tx_since_rx_at: float = 0.0
+    direct_tx_since_rx_count: int = 0
     direct_validated: bool = False
     ping_pong_count: int = 0
     stateless_resets_dropped: int = 0
@@ -296,6 +308,8 @@ class QuicBoosterProxy:
         if relay is not None:
             remote_ip = relay.resolve_host(host, timeout=2.0)
             if remote_ip and not remote_ip.startswith("127.") and remote_ip != "0.0.0.0":
+                if len(self._dns_cache) >= 1024:
+                    self._dns_cache.clear()
                 self._dns_cache[cache_key] = (remote_ip, now)
                 return remote_ip
         return None
@@ -341,7 +355,25 @@ class QuicBoosterProxy:
                 if getattr(e, "winerror", 0) in (10054, 10040):
                     continue
                 break
-            self._handle_client_packet(client_addr, data)
+            try:
+                self._handle_client_packet(client_addr, data)
+            except Exception:
+                continue
+
+    def _close_flow_resources(self, flow: QuicFlow) -> None:
+        if not flow.relay_closed:
+            try:
+                flow.relay.close_flow(flow.fid)
+            except Exception:
+                pass
+            flow.relay_closed = True
+        ds = flow.direct_sock
+        flow.direct_sock = None
+        if ds is not None:
+            try:
+                ds.close()
+            except Exception:
+                pass
 
     def _handle_client_packet(self, client_addr: tuple[str, int], data: bytes) -> None:
         now = time.perf_counter()
@@ -350,7 +382,19 @@ class QuicBoosterProxy:
         with self._lock:
             flow = self._flows.get(client_addr)
 
+        # Detect UDP client-port reuse: a new QUIC Initial with a different DCID starts a fresh flow
+        if flow is not None and is_long:
+            new_dcid = extract_dcid_from_quic_initial(data)
+            if new_dcid and flow.initial_dcid and new_dcid != flow.initial_dcid:
+                with self._lock:
+                    old = self._flows.pop(client_addr, None)
+                if old is not None:
+                    self._close_flow_resources(old)
+                flow = None
+
         if flow is None:
+            if len(self._pending) > 512 and client_addr not in self._pending:
+                self._pending.pop(next(iter(self._pending)), None)
             pend = self._pending.get(client_addr)
             if pend is None:
                 reasm = q.StreamReassembler()
@@ -374,9 +418,13 @@ class QuicBoosterProxy:
                 safe_log(f"[БРАСЛЕТ] Не удалось найти IP для {sni}", self._log_cb)
                 return
             c_scid = b""
+            c_dcid = b""
             for b_pkt in buffered:
-                c_scid = extract_scid_from_quic_initial(b_pkt)
-                if c_scid:
+                if not c_scid:
+                    c_scid = extract_scid_from_quic_initial(b_pkt)
+                if not c_dcid:
+                    c_dcid = extract_dcid_from_quic_initial(b_pkt)
+                if c_scid and c_dcid:
                     break
             is_geo = _match_suffix(sni, GEO_POST_HEADER_SUFFIXES)
             force_relay_only = _match_suffix(sni, GEO_FORCE_RELAY_ONLY_SUFFIXES)
@@ -389,7 +437,10 @@ class QuicBoosterProxy:
                 # Drop QUIC on 64KB/15s public helper so browser switches cleanly to TCP 443 local TLS-split+OOB
                 return
             use_ping_pong = is_geo and not self.public_quic_only
+            evicted: QuicFlow | None = None
             with self._lock:
+                if len(self._flows) >= 512:
+                    evicted = self._flows.pop(next(iter(self._flows)), None)
                 fid = f"f{self._next_fid}"
                 self._next_fid += 1
                 self.total_flows_created += 1
@@ -401,11 +452,14 @@ class QuicBoosterProxy:
                     target_port=443,
                     relay=relay,
                     client_scid=c_scid,
+                    initial_dcid=c_dcid,
                     post_header_mode=use_ping_pong,
                     ping_pong_enabled=use_ping_pong,
                     stage="RELAY_ONLY" if force_relay_only else "IGNITION",
                 )
                 self._flows[client_addr] = flow
+            if evicted is not None:
+                self._close_flow_resources(evicted)
             relay.open_flow(fid, ip, 443, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
             mode_tag = "RELAY-ONLY" if force_relay_only else ("POST-HEADER+PP" if is_geo else "POST-HS")
             safe_log(f"[БРАСЛЕТ] {fid} {sni} ({ip}) через {relay.name} [{mode_tag}]", self._log_cb)
@@ -449,6 +503,7 @@ class QuicBoosterProxy:
                 self.totals.direct_tx += len(data)
                 if flow.direct_tx_since_rx_at == 0.0:
                     flow.direct_tx_since_rx_at = now
+                flow.direct_tx_since_rx_count += 1
             except OSError:
                 pass
         elif not flow.relay_closed:
@@ -521,13 +576,11 @@ class QuicBoosterProxy:
                 continue
             except OSError:
                 break
-            if is_stateless_reset_packet(data, flow.client_scid):
-                flow.stateless_resets_dropped += 1
-                self.total_resets_intercepted += 1
-                self._fallback_to_relay_only(flow, f"перехвачен Stateless Reset ({len(data)}Б)")
-                break
+            # Per RFC 9000 sec 10.3.1, a transparent proxy cannot distinguish legitimate CID rotation
+            # from Stateless Reset without the endpoint's 16-byte reset token; forward cleanly to client.
             flow.last_activity = time.perf_counter()
             flow.direct_tx_since_rx_at = 0.0
+            flow.direct_tx_since_rx_count = 0
             flow.direct_validated = True
             flow.stats.direct_rx += len(data)
             self.totals.direct_rx += len(data)
@@ -543,6 +596,10 @@ class QuicBoosterProxy:
         while self._running:
             time.sleep(0.25)
             now = time.perf_counter()
+            # Evict stale incomplete QUIC Initial entries (> 5s) so _pending cannot leak memory
+            for pk, (_buf, _r, ts) in list(self._pending.items()):
+                if now - ts > 5.0:
+                    self._pending.pop(pk, None)
             with self._lock:
                 flows = list(self._flows.items())
             for key, fl in flows:
@@ -555,6 +612,7 @@ class QuicBoosterProxy:
                 elif (
                     fl.stage == "DIRECT"
                     and fl.direct_tx_since_rx_at > 0.0
+                    and fl.direct_tx_since_rx_count >= 3
                     and (now - fl.direct_tx_since_rx_at) >= 2.5
                 ):
                     self._fallback_to_relay_only(fl, "зависание прямого пути 2.5с (NAT)")

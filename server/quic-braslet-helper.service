@@ -11,6 +11,9 @@ ExecStart=/usr/bin/python3 /opt/quic-braslet/helper_server.py --listen 0.0.0.0 -
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
+LimitNOFILE=65536
+MemoryMax=512M
+CPUQuota=150%
 
 [Install]
 WantedBy=multi-user.target

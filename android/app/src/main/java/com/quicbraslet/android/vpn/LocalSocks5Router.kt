@@ -44,7 +44,11 @@ class LocalSocks5Router(
     private val activeTcpDomains: Set<String> = config.activeTcpBridgeDomains()
     private val activePublicAiDomains: Set<String> = config.activePublicAiDomains()
     private val isPublicHelper: Boolean = config.isUsingPublicHelper()
+    private val spkiPins: List<String> = config.effectiveSpkiPins()
+    private val effectiveUseTls: Boolean = if (spkiPins.isNotEmpty()) true else config.useTls
     private val pool = Executors.newCachedThreadPool()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     private val seenLogs = ConcurrentHashMap.newKeySet<String>()
     private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val nextFid = AtomicInteger(1)
@@ -52,6 +56,65 @@ class LocalSocks5Router(
     private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
     private val strategyCache = ConcurrentHashMap<String, BypassStrategy>()
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
+
+    fun onNetworkChanged() {
+        strategyCache.clear()
+        lastFallbackWinner = null
+        dnsCache.clear()
+        seenDebugUdp.clear()
+        TelegramWsBridge.clearDirectTgBlocked()
+        if (isDebug()) RuntimeStats.debug("[DEV-NET] Сеть изменилась -> сброс кэша стратегий и DNS")
+    }
+
+    private fun trackSocket(s: Socket): Boolean {
+        if (!running) {
+            try { s.close() } catch (_: Exception) {}
+            return false
+        }
+        activeSockets.add(s)
+        if (!running) {
+            activeSockets.remove(s)
+            try { s.close() } catch (_: Exception) {}
+            return false
+        }
+        return true
+    }
+
+    private fun untrackSocket(s: Socket?) {
+        if (s == null) return
+        activeSockets.remove(s)
+        try { s.close() } catch (_: Exception) {}
+    }
+
+    private fun trackDatagram(ds: DatagramSocket): Boolean {
+        if (!running) {
+            try { ds.close() } catch (_: Exception) {}
+            return false
+        }
+        activeDatagrams.add(ds)
+        if (!running) {
+            activeDatagrams.remove(ds)
+            try { ds.close() } catch (_: Exception) {}
+            return false
+        }
+        return true
+    }
+
+    private fun untrackDatagram(ds: DatagramSocket?) {
+        if (ds == null) return
+        activeDatagrams.remove(ds)
+        try { ds.close() } catch (_: Exception) {}
+    }
+
+    private fun addSeenLog(key: String): Boolean {
+        if (seenLogs.size > 512) seenLogs.clear()
+        return seenLogs.add(key)
+    }
+
+    private fun addSeenDebugUdp(key: String): Boolean {
+        if (seenDebugUdp.size > 512) seenDebugUdp.clear()
+        return seenDebugUdp.add(key)
+    }
 
     private enum class BypassStrategy {
         TLSREC_OOB,     // Multi-record TLS split across subdomain+SLD + TCP OOB (fast Wi-Fi & Cloudflare)
@@ -135,7 +198,7 @@ class LocalSocks5Router(
             euPort = eu.second
             val helperLabel = if (isPublicHelper) "встроенный публичный помощник (QUIC + ИИ)" else "основной помощник"
             RuntimeStats.log("[1/3] Подключаю $helperLabel ($euHost:$euPort)...")
-            relayEu = HelperRelayClient("EU", euHost, euPort, config.token.trim(), config.useTls, protectSocket)
+            relayEu = HelperRelayClient("EU", euHost, euPort, config.token.trim(), effectiveUseTls, protectSocket, spkiPins)
             if (isPublicHelper) {
                 RuntimeStats.log("      Публичный помощник готов (QUIC-Браслет + ChatGPT/Claude/Gemini/Grok + локальный TCP).")
             } else {
@@ -170,6 +233,14 @@ class LocalSocks5Router(
         running = false
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        for (s in activeSockets.toList()) {
+            try { s.close() } catch (_: Exception) {}
+        }
+        activeSockets.clear()
+        for (ds in activeDatagrams.toList()) {
+            try { ds.close() } catch (_: Exception) {}
+        }
+        activeDatagrams.clear()
         try { relayEu?.close() } catch (_: Exception) {}
         relayEu = null
         try { relayMsk?.close() } catch (_: Exception) {}
@@ -181,6 +252,7 @@ class LocalSocks5Router(
         while (running && !ss.isClosed) {
             try {
                 val cli = ss.accept()
+                if (!trackSocket(cli)) continue
                 pool.execute { handleSocksClient(cli) }
             } catch (_: Exception) {
                 if (!running) break
@@ -189,6 +261,7 @@ class LocalSocks5Router(
     }
 
     private fun handleSocksClient(cli: Socket) {
+        var handedOff = false
         try {
             cli.tcpNoDelay = true
             cli.soTimeout = 10000
@@ -199,65 +272,71 @@ class LocalSocks5Router(
             val ver = inp.read()
             val nMethods = inp.read()
             if (ver != 0x05 || nMethods <= 0) {
-                cli.close()
                 return
             }
-            skipExact(inp, nMethods)
+            val methods = readExact(inp, nMethods) ?: return
+            if (methods.none { (it.toInt() and 0xFF) == 0x00 }) {
+                out.write(byteArrayOf(0x05, 0xFF.toByte()))
+                out.flush()
+                return
+            }
             out.write(byteArrayOf(0x05, 0x00))
             out.flush()
 
             // 2) Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
-            val hdr = readExact(inp, 4) ?: run { cli.close(); return }
+            val hdr = readExact(inp, 4) ?: return
             if (hdr[0].toInt() != 0x05) {
-                cli.close()
                 return
             }
             val cmd = hdr[1].toInt() and 0xFF
             val atyp = hdr[3].toInt() and 0xFF
             val dstHost = when (atyp) {
                 0x01 -> {
-                    val b = readExact(inp, 4) ?: run { cli.close(); return }
+                    val b = readExact(inp, 4) ?: return
                     InetAddress.getByAddress(b).hostAddress ?: ""
                 }
                 0x03 -> {
                     val l = inp.read()
-                    if (l <= 0) { cli.close(); return }
-                    val b = readExact(inp, l) ?: run { cli.close(); return }
+                    if (l <= 0) return
+                    val b = readExact(inp, l) ?: return
                     String(b, Charsets.US_ASCII)
                 }
                 0x04 -> {
-                    val b = readExact(inp, 16) ?: run { cli.close(); return }
+                    val b = readExact(inp, 16) ?: return
                     InetAddress.getByAddress(b).hostAddress ?: ""
                 }
-                else -> { cli.close(); return }
+                else -> return
             }
-            val portBytes = readExact(inp, 2) ?: run { cli.close(); return }
+            val portBytes = readExact(inp, 2) ?: return
             val dstPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
 
             when (cmd) {
                 0x01 -> {
                     val isIpv6 = (atyp == 0x04)
-                    // Keep full dual-stack IPv6 in Local mode AND with the public QUIC+AI helper
-                    // (AI domains like claude.ai / chatgpt.com are still bridged over EU IPv4 by SNI even if app tried IPv6!).
-                    // Reject IPv6 only when a private full IPv4 TCP_BRIDGE server is configured.
-                    if (isIpv6 && config.mode == BrasletConfig.MODE_ONLINE && !isPublicHelper && !tcpBridgeDisabled) {
+                    // Keep IPv6 working for unmanaged sites; only force IPv4 fallback for Telegram DC IPv6 on IPv4-only private TCP_BRIDGE
+                    if (isIpv6 && config.mode == BrasletConfig.MODE_ONLINE && !isPublicHelper && !tcpBridgeDisabled &&
+                        config.enableTelegram && DomainRouter.isTelegramDcIpv6(dstHost)
+                    ) {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
-                        cli.close()
                         return
                     }
+                    handedOff = true
                     handleTcpConnect(cli, inp, out, dstHost, dstPort, isIpv6)
                 }
-                0x03 -> handleUdpAssociate(cli, inp, out)
+                0x03 -> {
+                    handedOff = true
+                    handleUdpAssociate(cli, inp, out)
+                }
                 else -> {
                     out.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                     out.flush()
-                    cli.close()
                 }
             }
         } catch (e: Exception) {
-            if (isDebug()) RuntimeStats.debug("[DEV-SOCKS] ERR client: ${errStr(e)}")
-            try { cli.close() } catch (_: Exception) {}
+            if (isDebug() && running) RuntimeStats.debug("[DEV-SOCKS] ERR client: ${errStr(e)}")
+        } finally {
+            if (!handedOff) untrackSocket(cli)
         }
     }
 
@@ -288,7 +367,7 @@ class LocalSocks5Router(
                 if (isTg && config.enableTelegram && TelegramWsBridge.isDirectTgKnownBlocked()) {
                     out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                     out.flush()
-                    if (seenLogs.add("tgws:active")) {
+                    if (addSeenLog("tgws:active")) {
                         RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
                     }
                     TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
@@ -296,6 +375,7 @@ class LocalSocks5Router(
                 }
                 val connectTimeoutMs = if (isTg) 1500 else 5000
                 up = Socket()
+                if (!trackSocket(up)) return
                 protectSocket(up)
                 up.tcpNoDelay = true
                 try {
@@ -307,12 +387,12 @@ class LocalSocks5Router(
                         RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer tg=$isTg ${ms}ms): ${errStr(e)}")
                     }
                     if (isTg && config.enableTelegram) {
-                        try { up.close() } catch (_: Exception) {}
+                        untrackSocket(up)
                         up = null
                         TelegramWsBridge.markDirectTgBlocked()
                         out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
-                        if (seenLogs.add("tgws:active")) {
+                        if (addSeenLog("tgws:active")) {
                             RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
                         }
                         TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
@@ -382,7 +462,7 @@ class LocalSocks5Router(
                     up = res.first
                     action = res.second.name
                     RuntimeStats.localTcpSplits.incrementAndGet()
-                    if (seenLogs.add("loc:${tls.sni}:${res.second.name}")) {
+                    if (addSeenLog("loc:${tls.sni}:${res.second.name}")) {
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> ${res.second.name} (0 серверов)")
                     }
                 } else {
@@ -411,14 +491,15 @@ class LocalSocks5Router(
                 if (isTgIp) {
                     action = "BRIDGE-TG"
                     val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                        euHost, euPort, config.token.trim(), config.useTls, dstHost, dstPort, protectSocket
+                        euHost, euPort, config.token.trim(), effectiveUseTls, dstHost, dstPort, protectSocket, spkiPins
                     )
+                    if (!trackSocket(bridgeSock)) return
                     up = bridgeSock
                     out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                     out.flush()
                     cli.soTimeout = 0
                     RuntimeStats.tcpBridgeConns.incrementAndGet()
-                    if (seenLogs.add("tcp:$dstHost")) {
+                    if (addSeenLog("tcp:$dstHost")) {
                         RuntimeStats.log("[TCP-МОСТ] $dstHost:$dstPort -> Telegram DC ($resolvedIp)")
                     }
                     val ps = if (dbg) PipeStats() else null
@@ -454,11 +535,12 @@ class LocalSocks5Router(
                     try {
                         action = "BRIDGE"
                         val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                            euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
+                            euHost, euPort, config.token.trim(), effectiveUseTls, sni, dstPort, protectSocket, spkiPins
                         )
+                        if (!trackSocket(bridgeSock)) return
                         up = bridgeSock
                         RuntimeStats.tcpBridgeConns.incrementAndGet()
-                        if (seenLogs.add("tcp:$sni")) {
+                        if (addSeenLog("tcp:$sni")) {
                             RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM EU IPv4 ($resolvedIp)")
                         }
                         if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] BRIDGE-OK $sni:$dstPort ($ipVer) -> $resolvedIp ch=${firstBuf.size}B")
@@ -501,12 +583,13 @@ class LocalSocks5Router(
                         if (!tcpBridgeDisabled && !shouldUseBridge && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicAiDomains))) {
                             try {
                                 val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                                    euHost, euPort, config.token.trim(), config.useTls, tls.sni, dstPort, protectSocket
+                                    euHost, euPort, config.token.trim(), effectiveUseTls, tls.sni, dstPort, protectSocket, spkiPins
                                 )
+                                if (!trackSocket(bridgeSock)) return
                                 up = bridgeSock
                                 action = "BRIDGE-FALLBACK"
                                 RuntimeStats.tcpBridgeConns.incrementAndGet()
-                                if (seenLogs.add("tcp-fb:${tls.sni}")) {
+                                if (addSeenLog("tcp-fb:${tls.sni}")) {
                                     RuntimeStats.log("[АВТО-МОСТ] ${tls.sni} -> EU-сервер ($resolvedIp)")
                                 }
                                 val upOut = up.getOutputStream()
@@ -527,11 +610,12 @@ class LocalSocks5Router(
                     up = res.first
                     action = res.second.name
                     RuntimeStats.localTcpSplits.incrementAndGet()
-                    if (seenLogs.add("loc:${tls.sni}:${res.second.name}")) {
+                    if (addSeenLog("loc:${tls.sni}:${res.second.name}")) {
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> ${res.second.name} (0 серверов)")
                     }
                 } else {
                     up = Socket()
+                    if (!trackSocket(up)) return
                     protectSocket(up)
                     up.tcpNoDelay = true
                     try {
@@ -562,6 +646,7 @@ class LocalSocks5Router(
             // Non-HTTP/HTTPS TCP port -> direct protected socket
             action = "DIRECT-$dstPort"
             up = Socket()
+            if (!trackSocket(up)) return
             protectSocket(up)
             up.tcpNoDelay = true
             try {
@@ -585,13 +670,13 @@ class LocalSocks5Router(
             pipeBidirectional(cli, up, null, ps, captureRxHex = false)
             if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
         } catch (e: Exception) {
-            if (dbg) {
+            if (dbg && running) {
                 val ms = System.currentTimeMillis() - t0
                 RuntimeStats.debug("[DEV-TCP#$cid] ERR $label ($dstHost:$dstPort $ipVer) act=$action ${ms}ms: ${errStr(e)}")
             }
         } finally {
-            try { cli.close() } catch (_: Exception) {}
-            try { up?.close() } catch (_: Exception) {}
+            untrackSocket(cli)
+            untrackSocket(up)
         }
     }
 
@@ -627,26 +712,44 @@ class LocalSocks5Router(
         val dbg = isDebug()
         val ipVer = if (isIpv6) "v6" else "v4"
         val key = strategyKey(sni)
+        val noOob = DomainRouter.isNoOobTlsSplit(sni)
+        val baseOrder = if (noOob) {
+            listOf(
+                BypassStrategy.TLSREC_NO_OOB,
+                BypassStrategy.DISORDER_MID,
+                BypassStrategy.TCPSPLIT_HDR2,
+                BypassStrategy.TLSREC_OOB,
+                BypassStrategy.DISOOB_MID,
+                BypassStrategy.TLSREC_DISOOB,
+            )
+        } else {
+            BypassStrategy.values().toList()
+        }
         val candidates = ArrayList<BypassStrategy>(6)
         strategyCache[key]?.let { candidates.add(it) }
-        lastFallbackWinner?.let { if (it !in candidates) candidates.add(it) }
-        for (st in BypassStrategy.values()) {
+        lastFallbackWinner?.let { w ->
+            val wIsOob = (w == BypassStrategy.TLSREC_OOB || w == BypassStrategy.DISOOB_MID || w == BypassStrategy.TLSREC_DISOOB)
+            if ((!noOob || !wIsOob) && w !in candidates) candidates.add(w)
+        }
+        for (st in baseOrder) {
             if (st !in candidates) candidates.add(st)
         }
 
         val respBuf = ByteArray(16384)
         var currentUp = initialUp
         for ((idx, strat) in candidates.withIndex()) {
+            if (!running) break
             val sock: Socket = if (idx == 0 && currentUp != null) {
                 currentUp.also { currentUp = null }
             } else {
                 val ns = Socket()
+                if (!trackSocket(ns)) break
                 protectSocket(ns)
                 ns.tcpNoDelay = true
                 try {
                     ns.connect(InetSocketAddress(dstHost, dstPort), 2500)
                 } catch (e: Exception) {
-                    try { ns.close() } catch (_: Exception) {}
+                    untrackSocket(ns)
                     if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($dstHost $ipVer) strat=$strat: ${errStr(e)}")
                     return null
                 }
@@ -665,13 +768,15 @@ class LocalSocks5Router(
                     strat == BypassStrategy.TLSREC_DISOOB
                 sock.soTimeout = if (isDisorder) 1250 else 1000
                 val r = sock.getInputStream().read(respBuf)
-                val isFatalAlert = r >= 7 &&
-                    (respBuf[0].toInt() and 0xFF) == 0x15 &&
-                    (respBuf[5].toInt() and 0xFF) == 0x02
-                if (r > 0 && !isFatalAlert) {
+                // Require genuine TLS Handshake record (0x16 0x03 ..) so DPI HTTP 302 block pages or TLS Alerts are NEVER cached as winners!
+                val isTlsServerHello = r >= 5 &&
+                    (respBuf[0].toInt() and 0xFF) == 0x16 &&
+                    (respBuf[1].toInt() and 0xFF) == 0x03
+                if (isTlsServerHello) {
                     sock.soTimeout = 0
+                    if (strategyCache.size > 512) strategyCache.clear()
                     val prev = strategyCache.put(key, strat)
-                    if (strat != BypassStrategy.TLSREC_OOB) {
+                    if (strat != BypassStrategy.TLSREC_OOB && !noOob) {
                         lastFallbackWinner = strat
                     }
                     if (dbg && prev != strat) {
@@ -688,16 +793,17 @@ class LocalSocks5Router(
                 }
                 val failReason = when {
                     r <= 0 -> "EOF($r)"
-                    else -> "TLS-ALERT(${hexPreview(respBuf, r, 7)})"
+                    (respBuf[0].toInt() and 0xFF) == 0x15 -> "TLS-ALERT(${hexPreview(respBuf, r, 7)})"
+                    else -> "NON-TLS(${hexPreview(respBuf, r, 7)})"
                 }
                 if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=$failReason -> next")
-                try { sock.close() } catch (_: Exception) {}
+                untrackSocket(sock)
             } catch (e: Exception) {
-                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
-                try { sock.close() } catch (_: Exception) {}
+                if (dbg && running) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
+                untrackSocket(sock)
             }
         }
-        try { currentUp?.close() } catch (_: Exception) {}
+        untrackSocket(currentUp)
         return null
     }
 
@@ -834,35 +940,43 @@ class LocalSocks5Router(
      */
     private fun readInitialClientChunk(inp: InputStream): ByteArray? {
         val buf = ByteArray(16384)
-        val n = try {
+        var got = try {
             inp.read(buf)
         } catch (_: SocketTimeoutException) {
             return ByteArray(0)
         } catch (_: Exception) {
             return null
         }
-        if (n <= 0) return null
+        if (got <= 0) return null
+        // Handle fragmented 1..4 byte initial TCP writes before TLS record header completes
+        if (got < 5 && (buf[0].toInt() and 0xFF) == 0x16) {
+            while (got < 5) {
+                val r = try { inp.read(buf, got, 5 - got) } catch (_: Exception) { -1 }
+                if (r <= 0) break
+                got += r
+            }
+        }
         // BoringSSL / Conscrypt / curl often writes the 5-byte TLS record header in a separate TCP write
-        // before the ClientHello body (e.g. 5 bytes then 512 bytes)! Detect both n == 5 and n >= 6.
-        val isTlsRecordHeader = n >= 5 &&
+        // before the ClientHello body (e.g. 5 bytes then 512 bytes)! Detect both got == 5 and got >= 6.
+        val headerOnlyAtStart = (got == 5)
+        val isTlsRecordHeader = got >= 5 &&
             (buf[0].toInt() and 0xFF) == 0x16 &&
             (buf[1].toInt() and 0xFF) == 0x03 &&
             (buf[2].toInt() and 0xFF) in 0x00..0x04 &&
-            (n == 5 || (buf[5].toInt() and 0xFF) == 0x01)
+            (headerOnlyAtStart || (buf[5].toInt() and 0xFF) == 0x01)
         if (isTlsRecordHeader) {
             val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
             val need = 5 + recLen
-            if (need in 48..16384 && n < need) {
+            if (need in 48..16384 && got < need) {
                 val out = ByteArrayOutputStream(need)
-                out.write(buf, 0, n)
-                var got = n
+                out.write(buf, 0, got)
                 while (got < need) {
                     val r = try { inp.read(buf, 0, minOf(buf.size, need - got)) } catch (_: Exception) { -1 }
                     if (r <= 0) break
                     out.write(buf, 0, r)
                     got += r
                     // After reading byte 5, verify it really is Handshake ClientHello (0x01)
-                    if (got >= 6 && n == 5) {
+                    if (got >= 6 && headerOnlyAtStart) {
                         val soFar = out.toByteArray()
                         if ((soFar[5].toInt() and 0xFF) != 0x01) return soFar
                     }
@@ -870,7 +984,7 @@ class LocalSocks5Router(
                 return out.toByteArray()
             }
         }
-        return buf.copyOf(n)
+        return buf.copyOf(got)
     }
 
     private fun parseHttpHost(data: ByteArray): String? {
@@ -968,6 +1082,7 @@ class LocalSocks5Router(
         @Volatile var switchedAt: Long = 0L,
         @Volatile var directRxAtSwitch: Long = 0L,
         @Volatile var directTxSinceRxAt: Long = 0L,
+        @Volatile var directTxSinceRxCount: Int = 0,
         @Volatile var directRxTotal: Long = 0L,
         @Volatile var relayBytesTotal: Long = 0L,
         @Volatile var directValidated: Boolean = false,
@@ -977,6 +1092,10 @@ class LocalSocks5Router(
 
     private fun handleUdpAssociate(ctrlSock: Socket, ctrlIn: InputStream, ctrlOut: OutputStream) {
         val udpRelay = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        if (!trackDatagram(udpRelay)) {
+            untrackSocket(ctrlSock)
+            return
+        }
         udpRelay.soTimeout = 500
         val uPort = udpRelay.localPort
         // Reply BND.ADDR = 127.0.0.1, BND.PORT = uPort
@@ -993,7 +1112,7 @@ class LocalSocks5Router(
         val assocAlive = AtomicBoolean(true)
         val directMap = ConcurrentHashMap<String, DirectUdpSession>()
         val quicFlows = ConcurrentHashMap<String, QuicBrasletFlow>()
-        val quicPending = ConcurrentHashMap<String, Pair<MutableList<ByteArray>, QuicInitialParser.StreamReassembler>>()
+        val quicPending = ConcurrentHashMap<String, Triple<MutableList<ByteArray>, QuicInitialParser.StreamReassembler, Long>>()
         val localDropKeys = ConcurrentHashMap<String, Long>()
         var tunPeer: InetSocketAddress? = null
 
@@ -1025,12 +1144,15 @@ class LocalSocks5Router(
                 return it
             }
             val ds = DatagramSocket()
+            if (!trackDatagram(ds)) {
+                return DirectUdpSession(dstIp, dstPort, ds)
+            }
             protectDatagram(ds)
             ds.soTimeout = 1000
             val sess = DirectUdpSession(dstIp, dstPort, ds)
             val prev = directMap.putIfAbsent(key, sess)
             if (prev != null) {
-                ds.close()
+                untrackDatagram(ds)
                 return prev
             }
             pool.execute {
@@ -1049,22 +1171,23 @@ class LocalSocks5Router(
                 } catch (_: Exception) {
                 } finally {
                     directMap.remove(key)
-                    try { ds.close() } catch (_: Exception) {}
+                    untrackDatagram(ds)
                 }
             }
             return sess
         }
 
-        fun fallbackFlow(fl: QuicBrasletFlow, reason: String) {
+        fun fallbackFlow(fl: QuicBrasletFlow, reason: String, fKey: String) {
             if (fl.stage == "RELAY_ONLY") return
             fl.stage = "RELAY_ONLY"
             fl.pingPongEnabled = false
             RuntimeStats.quicFallbacks.incrementAndGet()
             val ds = fl.directSock
             fl.directSock = null
-            try { ds?.close() } catch (_: Exception) {}
-            if (isPublicHelper || tcpBridgeDisabled) {
-                // On 64KB/15s public helper, do NOT hold dead QUIC flows in RELAY_ONLY; drop so app switches to TCP 443!
+            untrackDatagram(ds)
+            if (fl.relayClosed || fl.relay.isClosed || isPublicHelper || tcpBridgeDisabled) {
+                // Relay is already closed or capped (64KB/15s) -> remove flow so future packets do not blackhole!
+                quicFlows.remove(fKey, fl)
                 if (!fl.relayClosed) {
                     fl.relay.closeFlow(fl.fid)
                     fl.relayClosed = true
@@ -1075,10 +1198,11 @@ class LocalSocks5Router(
             }
         }
 
-        fun switchFlowToDirect(fl: QuicBrasletFlow) {
+        fun switchFlowToDirect(fl: QuicBrasletFlow, fKey: String) {
             if (fl.stage == "DIRECT" || fl.stage == "RELAY_ONLY") return
             if (fl.directSock == null) {
                 val ds = DatagramSocket()
+                if (!trackDatagram(ds)) return
                 protectDatagram(ds)
                 ds.soTimeout = 500
                 fl.directSock = ds
@@ -1089,13 +1213,10 @@ class LocalSocks5Router(
                         while (running && assocAlive.get() && fl.directSock === ds && fl.stage != "RELAY_ONLY") {
                             try {
                                 ds.receive(rp)
-                                // Intercept Stateless Reset BEFORE it kills browser/app QUIC session!
-                                if (QuicInitialParser.isStatelessReset(rb, fl.clientScid, rp.length)) {
-                                    fallbackFlow(fl, "перехвачен Stateless Reset")
-                                    break
-                                }
+                                // Do NOT drop short packets on CID rotation (false-positive Stateless Reset protection)
                                 fl.lastActivity = System.currentTimeMillis()
                                 fl.directTxSinceRxAt = 0L
+                                fl.directTxSinceRxCount = 0
                                 fl.directValidated = true
                                 fl.directRxTotal += rp.length
                                 RuntimeStats.directBytes.addAndGet(rp.length.toLong())
@@ -1108,20 +1229,22 @@ class LocalSocks5Router(
                             } catch (_: SocketTimeoutException) {
                                 val now = System.currentTimeMillis()
                                 if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
-                                    fallbackFlow(fl, "таймаут прямого пути 1.0с")
+                                    fallbackFlow(fl, "таймаут прямого пути 1.0с", fKey)
                                     break
                                 }
                             }
                         }
                     } catch (_: Exception) {
                     } finally {
-                        try { ds.close() } catch (_: Exception) {}
+                        untrackDatagram(ds)
                     }
                 }
             }
             fl.stage = "DIRECT"
             fl.switchedAt = System.currentTimeMillis()
             fl.directRxAtSwitch = fl.directRxTotal
+            fl.directTxSinceRxAt = 0L
+            fl.directTxSinceRxCount = 0
             if (fl.pingPongCount == 0) {
                 RuntimeStats.quicDirectFlows.incrementAndGet()
                 val kb = fl.relayBytesTotal / 1024.0
@@ -1138,7 +1261,7 @@ class LocalSocks5Router(
             } catch (_: Exception) {
             } finally {
                 assocAlive.set(false)
-                try { udpRelay.close() } catch (_: Exception) {}
+                untrackDatagram(udpRelay)
             }
         }
 
@@ -1149,23 +1272,31 @@ class LocalSocks5Router(
                 try {
                     udpRelay.receive(recvPkt)
                 } catch (_: SocketTimeoutException) {
-                    // Periodic maintenance on QUIC flows (1.0s silence fallback & relay cleanup)
+                    // Periodic maintenance on QUIC flows (1.0s silence fallback, 2.5s active TX stall, pending TTL)
                     val now = System.currentTimeMillis()
+                    for ((k, p) in quicPending) {
+                        if (now - p.third > 5_000L) quicPending.remove(k)
+                    }
+                    if (localDropKeys.size > 512) {
+                        for ((k, ts) in localDropKeys) {
+                            if (now - ts > 60_000L) localDropKeys.remove(k)
+                        }
+                    }
                     for ((k, fl) in quicFlows) {
                         if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
-                            fallbackFlow(fl, "таймаут прямого пути 1.0с")
-                        } else if (fl.stage == "DIRECT" && fl.directTxSinceRxAt > 0L && now - fl.directTxSinceRxAt >= 2500L) {
-                            fallbackFlow(fl, "зависание прямого пути 2.5с (NAT)")
+                            fallbackFlow(fl, "таймаут прямого пути 1.0с", k)
+                        } else if (fl.stage == "DIRECT" && fl.directTxSinceRxAt > 0L && fl.directTxSinceRxCount >= 3 && now - fl.directTxSinceRxAt >= 2500L) {
+                            fallbackFlow(fl, "зависание прямого пути 2.5с (NAT)", k)
                         }
                         if (now - fl.lastActivity > 180_000L) {
-                            quicFlows.remove(k)
+                            quicFlows.remove(k, fl)
                             if (!fl.relayClosed) {
                                 fl.relay.closeFlow(fl.fid)
                                 fl.relayClosed = true
                             }
                             val ds = fl.directSock
                             fl.directSock = null
-                            try { ds?.close() } catch (_: Exception) {}
+                            untrackDatagram(ds)
                         }
                     }
                     continue
@@ -1242,7 +1373,7 @@ class LocalSocks5Router(
                             sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
                         }
                         RuntimeStats.voiceBypassed.incrementAndGet()
-                        if (seenLogs.add("voice:$dstIp")) {
+                        if (addSeenLog("voice:$dstIp")) {
                             RuntimeStats.log("[DISCORD-ГОЛОС] Обход голоса ($dstIp:$dstPort) -> локально")
                         }
                     }
@@ -1282,8 +1413,9 @@ class LocalSocks5Router(
                             val chunks = QuicInitialParser.extractCryptoFrames(payload)
                             if (chunks.isNotEmpty()) {
                                 // Reassemble multi-packet post-quantum (MLKEM768) Chrome QUIC Initials before checking SNI
+                                if (quicPending.size > 128) quicPending.clear()
                                 val pend = quicPending.getOrPut(fKey) {
-                                    ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
+                                    Triple(ArrayList<ByteArray>(), QuicInitialParser.StreamReassembler(), System.currentTimeMillis())
                                 }
                                 pend.first.add(payload)
                                 for ((off, c) in chunks) pend.second.add(off, c)
@@ -1316,10 +1448,10 @@ class LocalSocks5Router(
                                 val addr = InetAddress.getByName(dstIp)
                                 for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
                                 continue
-                            } else if (isDebug() && seenDebugUdp.add("q-nocrypto:$fKey")) {
+                            } else if (isDebug() && addSeenDebugUdp("q-nocrypto:$fKey")) {
                                 RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(long-no-crypto) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                             }
-                        } else if (isDebug() && seenDebugUdp.add("q-short:$fKey")) {
+                        } else if (isDebug() && addSeenDebugUdp("q-short:$fKey")) {
                             RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(short-hdr) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                         }
                         try {
@@ -1336,7 +1468,7 @@ class LocalSocks5Router(
                     var fl = quicFlows[fKey]
                     if (fl == null) {
                         if (!isLong) {
-                            if (isDebug() && seenDebugUdp.add("oq-short:$fKey")) {
+                            if (isDebug() && addSeenDebugUdp("oq-short:$fKey")) {
                                 RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-short) $dstIp:443 hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                             }
                             val sess = getOrOpenDirect(dstIp, 443)
@@ -1345,15 +1477,16 @@ class LocalSocks5Router(
                         }
                         val chunks = QuicInitialParser.extractCryptoFrames(payload)
                         if (chunks.isEmpty()) {
-                            if (isDebug() && seenDebugUdp.add("oq-nocrypto:$fKey")) {
+                            if (isDebug() && addSeenDebugUdp("oq-nocrypto:$fKey")) {
                                 RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-no-crypto) $dstIp:443 hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                             }
                             val sess = getOrOpenDirect(dstIp, 443)
                             sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
                             continue
                         }
+                        if (quicPending.size > 128) quicPending.clear()
                         val pend = quicPending.getOrPut(fKey) {
-                            ArrayList<ByteArray>() to QuicInitialParser.StreamReassembler()
+                            Triple(ArrayList<ByteArray>(), QuicInitialParser.StreamReassembler(), System.currentTimeMillis())
                         }
                         pend.first.add(payload)
                         for ((off, c) in chunks) pend.second.add(off, c)
@@ -1382,7 +1515,7 @@ class LocalSocks5Router(
                         // On public helper (64KB/15s QUIC cap) or without local MSK helper:
                         // - Drop QUIC Initial for AI domains (ChatGPT/Claude/Gemini/Grok) so they go straight to EU IPv4 TCP_BRIDGE!
                         // - Drop QUIC Initial for Google Anycast (youtubei/www.youtube/i.ytimg) & Instagram so they fly over TCP 443 (TLS-split+OOB)!
-                        // - Keep unicast googlevideo.com / rutracker / discord CDN / x.com on QUIC-Braslet (95-98% direct)!
+                        // - Keep unicast googlevideo.com / rutracker / discord CDN / x.com on QUIC-Braslet (direct after handshake)!
                         if (isCappedHelper && (forceRelay || isGoogleAnycastWithoutMsk || DomainRouter.domainMatches(sni, activePublicAiDomains) || !DomainRouter.isBrasletDomain(sni))) {
                             RuntimeStats.localQuicDrops.incrementAndGet()
                             if (isDebug()) {
@@ -1424,7 +1557,7 @@ class LocalSocks5Router(
                             RuntimeStats.relayBytes.addAndGet(rx.size.toLong())
                             sendBackToTun(dstIp, 443, rx)
                         }
-                        if (seenLogs.add("quic:$sni")) {
+                        if (addSeenLog("quic:$sni")) {
                             RuntimeStats.log("[БРАСЛЕТ] $sni ($targetIp) через ${relay.name}")
                         }
                         for (i in 0 until pend.first.size - 1) {
@@ -1447,7 +1580,7 @@ class LocalSocks5Router(
                             (fl.serverShortSeen >= 1 && fl.clientShortSeen >= 2) ||
                                 (fl.relayBytesTotal >= 2000 && now - fl.lastClientLongAt >= 220L)
                         }
-                        if (ready) switchFlowToDirect(fl)
+                        if (ready) switchFlowToDirect(fl, fKey)
                     } else if (fl.stage == "DIRECT" && fl.pingPongEnabled && fl.directValidated && !isLong &&
                         payload.size in 260..1050 && now - fl.switchedAt >= 150L
                     ) {
@@ -1462,6 +1595,7 @@ class LocalSocks5Router(
                             ds.send(DatagramPacket(payload, payload.size, InetAddress.getByName(fl.targetIp), 443))
                             RuntimeStats.directBytes.addAndGet(payload.size.toLong())
                             if (fl.directTxSinceRxAt == 0L) fl.directTxSinceRxAt = now
+                            fl.directTxSinceRxCount++
                         } catch (_: Exception) {
                         }
                     } else if (!fl.relayClosed) {
@@ -1473,7 +1607,7 @@ class LocalSocks5Router(
                 }
 
                 // 4) Any other UDP port -> direct protected socket
-                if (isDebug() && seenDebugUdp.add("udp:$dstIp:$dstPort")) {
+                if (isDebug() && addSeenDebugUdp("udp:$dstIp:$dstPort")) {
                     RuntimeStats.debug("[DEV-UDP] $dstIp:$dstPort (${if (isUdpIpv6) "v6" else "v4"}) len=${payload.size}")
                 }
                 try {
@@ -1489,12 +1623,12 @@ class LocalSocks5Router(
             }
         } finally {
             assocAlive.set(false)
-            try { udpRelay.close() } catch (_: Exception) {}
-            try { ctrlSock.close() } catch (_: Exception) {}
+            untrackDatagram(udpRelay)
+            untrackSocket(ctrlSock)
             for ((_, s) in directMap) try { s.sock.close() } catch (_: Exception) {}
             for ((_, fl) in quicFlows) {
                 if (!fl.relayClosed) fl.relay.closeFlow(fl.fid)
-                try { fl.directSock?.close() } catch (_: Exception) {}
+                untrackDatagram(fl.directSock)
             }
         }
     }
@@ -1509,7 +1643,10 @@ class LocalSocks5Router(
         val now = System.currentTimeMillis()
         dnsCache[key]?.let { (ip, ts) -> if (now - ts < 300_000L) return ip }
         val ip = relay.resolveHost(host, 2000L)
-        if (ip != null) dnsCache[key] = ip to now
+        if (ip != null) {
+            if (dnsCache.size > 512) dnsCache.clear()
+            dnsCache[key] = ip to now
+        }
         return ip
     }
 
@@ -1522,14 +1659,5 @@ class LocalSocks5Router(
             off += r
         }
         return b
-    }
-
-    private fun skipExact(inp: InputStream, n: Int) {
-        var left = n
-        while (left > 0) {
-            val r = inp.read()
-            if (r == -1) return
-            left--
-        }
     }
 }

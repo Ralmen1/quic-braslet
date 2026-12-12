@@ -8,6 +8,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -189,11 +190,11 @@ object TelegramWsBridge {
                 shadowCipher.update(chunk, 0, length) ?: ByteArray(0)
             } catch (_: Exception) {
                 disabled = true
-                return listOf(chunk.copyOf(length))
+                return flushWith(chunk, length)
             }
             if (plain.size != length) {
                 disabled = true
-                return listOf(chunk.copyOf(length))
+                return flushWith(chunk, length)
             }
             cipherBuf.write(chunk, 0, length)
             plainBuf.write(plain, 0, length)
@@ -227,36 +228,49 @@ object TelegramWsBridge {
             return parts
         }
 
+        private fun flushWith(chunk: ByteArray, length: Int): List<ByteArray> {
+            val out = if (cipherBuf.size() > 0) {
+                cipherBuf.write(chunk, 0, length)
+                val all = cipherBuf.toByteArray()
+                cipherBuf.reset()
+                plainBuf.reset()
+                all
+            } else {
+                chunk.copyOf(length)
+            }
+            return listOf(out)
+        }
+
         private fun nextPacketLen(p: ByteArray, off: Int, avail: Int): Int? {
             if (avail <= 0) return null
             if (protoTag == PROTO_ABRIDGED) {
                 val first = p[off].toInt() and 0xFF
                 val headerLen: Int
-                val payloadLen: Int
+                val payloadLen: Long
                 if (first == 0x7F || first == 0xFF) {
                     if (avail < 4) return null
-                    val words = (p[off + 1].toInt() and 0xFF) or
-                        ((p[off + 2].toInt() and 0xFF) shl 8) or
-                        ((p[off + 3].toInt() and 0xFF) shl 16)
+                    val words = (p[off + 1].toLong() and 0xFFL) or
+                        ((p[off + 2].toLong() and 0xFFL) shl 8) or
+                        ((p[off + 3].toLong() and 0xFFL) shl 16)
                     headerLen = 4
-                    payloadLen = words * 4
+                    payloadLen = words * 4L
                 } else {
                     headerLen = 1
-                    payloadLen = (first and 0x7F) * 4
+                    payloadLen = (first and 0x7F).toLong() * 4L
                 }
-                if (payloadLen <= 0) return 0
-                val pktLen = headerLen + payloadLen
+                if (payloadLen <= 0L || headerLen + payloadLen > 4L * 1024L * 1024L) return 0
+                val pktLen = (headerLen + payloadLen).toInt()
                 return if (avail < pktLen) null else pktLen
             }
             if (protoTag == PROTO_INTERMEDIATE || protoTag == PROTO_PADDED_INTERMEDIATE) {
                 if (avail < 4) return null
-                val rawLen = (p[off].toInt() and 0xFF) or
-                    ((p[off + 1].toInt() and 0xFF) shl 8) or
-                    ((p[off + 2].toInt() and 0xFF) shl 16) or
-                    ((p[off + 3].toInt() and 0xFF) shl 24)
-                val payloadLen = rawLen and 0x7FFFFFFF
-                if (payloadLen <= 0) return 0
-                val pktLen = 4 + payloadLen
+                val rawLen = (p[off].toLong() and 0xFFL) or
+                    ((p[off + 1].toLong() and 0xFFL) shl 8) or
+                    ((p[off + 2].toLong() and 0xFFL) shl 16) or
+                    ((p[off + 3].toLong() and 0xFFL) shl 24)
+                val payloadLen = rawLen and 0x7FFFFFFFL
+                if (payloadLen <= 0L || 4L + payloadLen > 4L * 1024L * 1024L) return 0
+                val pktLen = (4L + payloadLen).toInt()
                 return if (avail < pktLen) null else pktLen
             }
             return 0
@@ -354,6 +368,7 @@ object TelegramWsBridge {
                 } catch (_: Exception) {
                 } finally {
                     try { cli.shutdownOutput() } catch (_: Exception) {}
+                    try { cli.shutdownInput() } catch (_: Exception) {}
                 }
             }, "tgws-rx-$cid").apply { isDaemon = true }
             rxThread.start()
@@ -416,27 +431,22 @@ object TelegramWsBridge {
             if (d !in domains) domains.add(d)
         }
 
-        // Try up to 4 candidates, preferring the last working transport (ws80 or wss443)
+        // Try up to 4 candidates over strict WSS TLS (never downgrade to plaintext ws://)
         var attempts = 0
         for (dom in domains) {
             if (attempts >= 4) break
             val host = "kws$dcId.$dom"
-            val modes = if (preferPlainWs80) listOf(false, true) else listOf(true, false)
-            for (useTls in modes) {
-                if (attempts >= 4) break
-                val cdKey = "$dom:$useTls"
-                val cdUntil = cooldownUntilMs[cdKey]
-                if (cdUntil != null && now < cdUntil) continue
-                attempts++
-                val conn = tryConnectWs(host, useTls, protectSocket, cid, dbg)
-                if (conn != null) {
-                    preferredDomain = dom
-                    preferPlainWs80 = !useTls
-                    cooldownUntilMs.remove(cdKey)
-                    return conn
-                } else {
-                    cooldownUntilMs[cdKey] = System.currentTimeMillis() + 30_000L
-                }
+            val cdKey = "$dom:true"
+            val cdUntil = cooldownUntilMs[cdKey]
+            if (cdUntil != null && now < cdUntil) continue
+            attempts++
+            val conn = tryConnectWs(host, true, protectSocket, cid, dbg)
+            if (conn != null) {
+                preferredDomain = dom
+                cooldownUntilMs.remove(cdKey)
+                return conn
+            } else {
+                cooldownUntilMs[cdKey] = System.currentTimeMillis() + 30_000L
             }
         }
         return null
@@ -466,6 +476,9 @@ object TelegramWsBridge {
                 val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
                 val ssl = sf.createSocket(raw, host, port, true) as SSLSocket
                 ssl.soTimeout = 3500
+                val params = ssl.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                ssl.sslParameters = params
                 ssl.startHandshake()
                 ssl
             } else {
@@ -475,6 +488,10 @@ object TelegramWsBridge {
             val keyBytes = ByteArray(16)
             rng.nextBytes(keyBytes)
             val wsKey = Base64.getEncoder().encodeToString(keyBytes)
+            val expectedAccept = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-1")
+                    .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+            )
             val req = "GET /apiws HTTP/1.1\r\n" +
                 "Host: $host\r\n" +
                 "Upgrade: websocket\r\n" +
@@ -488,15 +505,23 @@ object TelegramWsBridge {
 
             val inp = BufferedInputStream(sock.getInputStream(), 32768)
             val statusLine = readAsciiLine(inp)
-            if (!statusLine.contains(" 101 ")) {
-                if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS fail $host (tls=$useTls): $statusLine")
-                try { sock.close() } catch (_: Exception) {}
-                return null
-            }
-            // Drain remaining HTTP upgrade headers
+            var upgradeOk = false
+            var acceptOk = false
             while (true) {
                 val line = readAsciiLine(inp)
                 if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim().lowercase()
+                    val v = line.substring(idx + 1).trim()
+                    if (k == "upgrade" && v.equals("websocket", ignoreCase = true)) upgradeOk = true
+                    if (k == "sec-websocket-accept" && v == expectedAccept) acceptOk = true
+                }
+            }
+            if (!statusLine.contains(" 101 ") || !upgradeOk || !acceptOk) {
+                if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS fail $host: status=$statusLine upg=$upgradeOk acc=$acceptOk")
+                try { sock.close() } catch (_: Exception) {}
+                return null
             }
             sock.soTimeout = 0
             return WsConn(sock, inp, out, "$host:${if (useTls) 443 else 80}")

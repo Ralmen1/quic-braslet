@@ -11,8 +11,8 @@ android {
         applicationId = "com.quicbraslet.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.4.1"
+        versionCode = 17
+        versionName = "1.4.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -35,7 +35,16 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            val hasReleaseKey = !System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank()
+            val hasReleaseKey = !System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank() &&
+                !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
+                !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&
+                !System.getenv("ANDROID_KEY_PASSWORD").isNullOrBlank()
+            val requireSigning = System.getenv("RELEASE_REQUIRE_SIGNING") == "true"
+            if (requireSigning && !hasReleaseKey) {
+                throw org.gradle.api.GradleException(
+                    "RELEASE_REQUIRE_SIGNING=true but Android release keystore secrets are missing; refusing debug-signed release APK."
+                )
+            }
             // Use persistent release keystore in CI so Android in-place auto-updates always keep the same signature
             signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }

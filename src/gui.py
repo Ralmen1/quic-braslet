@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 import sys
@@ -62,6 +63,7 @@ from . import APP_TITLE, APP_VERSION
 from .app_icon import make_qicon
 from .config import (
     PUBLIC_EU_ENDPOINT,
+    PUBLIC_EU_SPKI_PINS,
     PUBLIC_QUIC_TOKEN,
     AppConfig,
     load_config,
@@ -70,7 +72,13 @@ from .config import (
 )
 from .engine import BrasletEngine
 from .relay_client import test_helper_connection
-from .updater import UpdateInfo, check_for_update, download_update_zip, stage_and_launch_windows_updater
+from .updater import (
+    UpdateCheckResult,
+    UpdateInfo,
+    check_for_update_detailed,
+    download_update_zip,
+    stage_and_launch_windows_updater,
+)
 
 MUTEX_NAME = "Global\\QuicBrasletOpenSourceSingleInstance"
 
@@ -1152,17 +1160,19 @@ class ServerSettingsDialog(QDialog):
             self.lbl_ping.setText("Неверный адрес")
             return
         tok = self.in_token.text().strip()
-        if len(tok) < 8:
+        if len(tok) < 8 or any(c.isspace() for c in tok):
             self.lbl_ping.setStyleSheet("color: #EF4444;")
-            self.lbl_ping.setText("Токен < 8 символов")
+            self.lbl_ping.setText("Некорректный токен")
             return
         self.btn_ping.setEnabled(False)
         self.lbl_ping.setStyleSheet("color: #F59E0B;")
         self.lbl_ping.setText("Проверка...")
-        use_tls = self.chk_tls.isChecked()
+        is_pub = ep == parse_endpoint(PUBLIC_EU_ENDPOINT) and tok == PUBLIC_QUIC_TOKEN
+        spki_pins = PUBLIC_EU_SPKI_PINS if is_pub else ()
+        use_tls = True if is_pub else self.chk_tls.isChecked()
 
         def _worker() -> None:
-            ok, msg = test_helper_connection(ep[0], ep[1], tok, use_tls=use_tls, timeout=5.0)
+            ok, msg = test_helper_connection(ep[0], ep[1], tok, use_tls=use_tls, timeout=5.0, spki_pins=spki_pins)
             self._ping_sig.done.emit(ok, msg)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1182,8 +1192,8 @@ class ServerSettingsDialog(QDialog):
         if msk_raw and not parse_endpoint(msk_raw):
             QMessageBox.warning(self, APP_TITLE, "Некорректный адрес доп. сервера.")
             return
-        if eu_raw and len(tok) < 8:
-            QMessageBox.warning(self, APP_TITLE, "Токен доступа должен быть не короче 8 символов.")
+        if eu_raw and (len(tok) < 8 or any(c.isspace() for c in tok)):
+            QMessageBox.warning(self, APP_TITLE, "Токен доступа должен быть не короче 8 символов и без пробелов.")
             return
         self.cfg.eu_endpoint = eu_raw
         self.cfg.msk_endpoint = msk_raw
@@ -1204,8 +1214,9 @@ class ServerSettingsDialog(QDialog):
 
 class EngineSignals(QObject):
     log_line = pyqtSignal(str)
-    ready = pyqtSignal(str)
-    error = pyqtSignal(str)
+    ready = pyqtSignal(int, str)
+    error = pyqtSignal(int, str)
+    stop_done = pyqtSignal(int, object)
     update_checked = pyqtSignal(object, bool)
     update_progress = pyqtSignal(int, int)
     update_downloaded = pyqtSignal(str)
@@ -1250,9 +1261,11 @@ class QuicBrasletWindow(QMainWindow):
         self.cfg: AppConfig = load_config()
         self.state: str = "off"
         self.engine: BrasletEngine | None = None
+        self._engine_gen: int = 0
         self._tray_hint_shown = False
         self._quitting = False
         self._available_update: UpdateInfo | None = None
+        self._has_update_banner = False
         self._notified_update_ver: str = ""
         self._update_dlg: UpdateProgressDialog | None = None
         self._log_open = False
@@ -1262,6 +1275,7 @@ class QuicBrasletWindow(QMainWindow):
         self.signals.log_line.connect(self._append_log)
         self.signals.ready.connect(self._on_engine_ready)
         self.signals.error.connect(self._on_engine_error)
+        self.signals.stop_done.connect(self._on_stop_done)
         self.signals.update_checked.connect(self._on_update_checked)
         self.signals.update_progress.connect(self._on_update_progress)
         self.signals.update_downloaded.connect(self._on_update_downloaded)
@@ -1481,6 +1495,7 @@ class QuicBrasletWindow(QMainWindow):
                 self._restore_from_tray()
 
     def _hide_to_tray(self) -> None:
+        self.stat_timer.stop()
         self.hide()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
@@ -1493,15 +1508,30 @@ class QuicBrasletWindow(QMainWindow):
 
     def _restore_from_tray(self) -> None:
         self.showNormal()
+        self._recalc_height(animate=False)
+        if not self.stat_timer.isActive():
+            self.stat_timer.start()
+        self._poll_stats()
         self.activateWindow()
         self.raise_()
 
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._recalc_height(animate=False)
+        if not self.stat_timer.isActive():
+            self.stat_timer.start()
+
     def _target_height(self) -> int:
         h = 492
-        if self.update_banner.isVisible():
+        if self._has_update_banner:
             h += 54
         if self._log_open:
             h += 204
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail_h = screen.availableGeometry().height()
+            if avail_h > 300:
+                h = min(h, avail_h - 48)
         return h
 
     def _recalc_height(self, animate: bool = False) -> None:
@@ -1509,6 +1539,8 @@ class QuicBrasletWindow(QMainWindow):
         if not animate or not self.isVisible():
             if self._height_anim is not None:
                 self._height_anim.stop()
+                self._height_anim.deleteLater()
+                self._height_anim = None
             self.log_wrap.setVisible(self._log_open)
             self.log_wrap.setMaximumHeight(204 if self._log_open else 0)
             self.setFixedHeight(target)
@@ -1517,6 +1549,8 @@ class QuicBrasletWindow(QMainWindow):
         start_h = self.height()
         if self._height_anim is not None:
             self._height_anim.stop()
+            self._height_anim.deleteLater()
+            self._height_anim = None
         if self._log_open:
             self.log_wrap.setMaximumHeight(0)
             self.log_wrap.setVisible(True)
@@ -1541,6 +1575,9 @@ class QuicBrasletWindow(QMainWindow):
                 self.log_wrap.setMaximumHeight(0)
             else:
                 self.log_wrap.setMaximumHeight(204)
+            if self._height_anim is anim:
+                self._height_anim = None
+            anim.deleteLater()
 
         anim.valueChanged.connect(_step)
         anim.finished.connect(_done)
@@ -1569,20 +1606,30 @@ class QuicBrasletWindow(QMainWindow):
             self.btn_ver.setText("...")
 
         def _worker() -> None:
-            info = check_for_update(APP_VERSION)
-            self.signals.update_checked.emit(info, manual)
+            res = check_for_update_detailed(APP_VERSION)
+            self.signals.update_checked.emit(res, manual)
 
         threading.Thread(target=_worker, daemon=True, name="update-check").start()
 
-    def _on_update_checked(self, info: UpdateInfo | None, manual: bool) -> None:
+    def _on_update_checked(self, res: UpdateCheckResult, manual: bool) -> None:
         self.btn_ver.setEnabled(True)
         self.btn_ver.setText(f"v{APP_VERSION}")
-        if info is None:
+        if res.status == "error":
+            if manual:
+                QMessageBox.warning(
+                    self,
+                    APP_TITLE,
+                    f"Не удалось проверить обновления ({res.error or 'ошибка сети'}).",
+                )
+            return
+        if res.status != "available" or res.info is None:
             if manual:
                 QMessageBox.information(self, APP_TITLE, f"Установлена актуальная версия v{APP_VERSION}.")
             return
 
+        info = res.info
         self._available_update = info
+        self._has_update_banner = True
         self.lbl_update_banner.setText(f"Доступна v{info.version}")
         self.update_banner.setVisible(True)
         self._recalc_height()
@@ -1649,9 +1696,10 @@ class QuicBrasletWindow(QMainWindow):
     def _on_update_downloaded(self, zip_path_str: str) -> None:
         if self._update_dlg is not None:
             self._update_dlg.close()
+            self._update_dlg.deleteLater()
             self._update_dlg = None
         try:
-            self._stop_engine()
+            self._stop_engine(blocking=True)
             stage_and_launch_windows_updater(Path(zip_path_str))
             self.quit_app()
         except Exception as e:
@@ -1660,6 +1708,7 @@ class QuicBrasletWindow(QMainWindow):
     def _on_update_failed(self, err: str) -> None:
         if self._update_dlg is not None:
             self._update_dlg.close()
+            self._update_dlg.deleteLater()
             self._update_dlg = None
         QMessageBox.warning(self, f"{APP_TITLE} - Ошибка загрузки", err)
 
@@ -1669,12 +1718,15 @@ class QuicBrasletWindow(QMainWindow):
             self,
             on_check_update=lambda: self._check_updates_async(manual=True),
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dlg.deleteLater()
+        if accepted:
             self._refresh_mode_ui()
-            if self.state == "online":
+            if self.state in ("local", "online", "connecting"):
                 self._append_log("[UI] Настройки обновлены, перезапуск...")
-                self._stop_engine()
-                QTimer.singleShot(250, self._start_engine)
+                self._stop_engine(on_done=self._start_engine)
             return True
         return False
 
@@ -1693,11 +1745,13 @@ class QuicBrasletWindow(QMainWindow):
         self._refresh_mode_ui()
         if self.state in ("local", "online", "connecting"):
             self._append_log(f"[UI] Режим: {'Онлайн' if mode == 'online' else 'Локальный'}")
-            self._stop_engine()
             if mode == "online" and not self.cfg.has_online_server():
-                if not self._open_settings():
+                self._stop_engine()
+                if not self._open_settings() or not self.cfg.has_online_server():
                     return
-            QTimer.singleShot(250, self._start_engine)
+                self._start_engine()
+                return
+            self._stop_engine(on_done=self._start_engine)
 
     def _refresh_mode_ui(self, animate: bool = True) -> None:
         self.seg_control.set_mode(self.cfg.mode, animate=animate)
@@ -1737,7 +1791,7 @@ class QuicBrasletWindow(QMainWindow):
     def _toggle_connection(self) -> None:
         if self.state == "off":
             self._start_engine()
-        elif self.state in ("local", "online"):
+        elif self.state in ("local", "online", "connecting"):
             self._stop_engine()
 
     def _start_engine(self) -> None:
@@ -1752,44 +1806,75 @@ class QuicBrasletWindow(QMainWindow):
             if not self._open_settings() or not self.cfg.has_online_server():
                 return
         if self.engine is not None:
-            self._stop_engine()
+            self._stop_engine(on_done=self._start_engine)
+            return
 
+        self._engine_gen += 1
+        gen = self._engine_gen
         self.state = "connecting"
         self._refresh_state_ui()
-        mode = self.cfg.mode
+        cfg_snap = copy.deepcopy(self.cfg)
+        mode = cfg_snap.mode
         try:
             self.engine = BrasletEngine(
-                config=self.cfg,
+                config=cfg_snap,
                 log_cb=lambda msg: self.signals.log_line.emit(msg),
             )
             self.engine.start_background(
-                on_ready=lambda m=mode: self.signals.ready.emit(m),
-                on_error=lambda err: self.signals.error.emit(err),
+                on_ready=lambda g=gen, m=mode: self.signals.ready.emit(g, m),
+                on_error=lambda err, g=gen: self.signals.error.emit(g, err),
             )
         except Exception as e:
-            self._on_engine_error(str(e))
+            self._on_engine_error(gen, str(e))
 
-    def _stop_engine(self) -> None:
+    def _stop_engine(self, blocking: bool = False, on_done: Any = None) -> None:
+        self._engine_gen += 1
+        gen = self._engine_gen
         eng = self.engine
         self.engine = None
-        if eng is not None:
+        self.state = "off"
+        self._refresh_state_ui()
+        self._update_metrics_labels(None)
+
+        if eng is None:
+            if on_done is not None:
+                on_done()
+            return
+
+        if blocking:
             try:
                 eng.stop()
             except Exception:
                 pass
             self._append_log("[СТОП] Отключено.")
-        self.state = "off"
-        self._refresh_state_ui()
-        self._update_metrics_labels(None)
+            if on_done is not None:
+                on_done()
+            return
 
-    def _on_engine_ready(self, mode: str) -> None:
-        if self.engine is None:
+        def _stopper() -> None:
+            try:
+                eng.stop()
+            except Exception:
+                pass
+            self.signals.log_line.emit("[СТОП] Отключено.")
+            self.signals.stop_done.emit(gen, on_done)
+
+        threading.Thread(target=_stopper, daemon=True, name="engine-stop").start()
+
+    def _on_stop_done(self, gen: int, callback: Any) -> None:
+        if callback is not None and gen == self._engine_gen and not self._quitting:
+            callback()
+
+    def _on_engine_ready(self, gen: int, mode: str) -> None:
+        if gen != self._engine_gen or self.engine is None:
             return
         self.state = mode
         self._refresh_state_ui()
         self._poll_stats()
 
-    def _on_engine_error(self, err: str) -> None:
+    def _on_engine_error(self, gen: int, err: str) -> None:
+        if gen != self._engine_gen:
+            return
         self._append_log(f"[ОШИБКА] {err}")
         self.engine = None
         self.state = "off"
@@ -1831,19 +1916,21 @@ class QuicBrasletWindow(QMainWindow):
         self._update_metrics_labels(st)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._quitting or self.state == "off":
-            self.btn_power.stop_animations()
-            self._stop_engine()
-            self.tray.hide()
+        if self._quitting or self.state == "off" or not self.tray.isSystemTrayAvailable():
             event.accept()
+            self.quit_app()
             return
         event.ignore()
         self._hide_to_tray()
 
     def quit_app(self) -> None:
+        if self._quitting:
+            return
         self._quitting = True
+        self.stat_timer.stop()
+        self.update_timer.stop()
         self.btn_power.stop_animations()
-        self._stop_engine()
+        self._stop_engine(blocking=True)
         self.tray.hide()
         QApplication.quit()
 
@@ -1880,6 +1967,6 @@ def run_gui() -> int:
     try:
         return app.exec()
     finally:
-        win._stop_engine()
+        win._stop_engine(blocking=True)
         if sys.platform == "win32" and mutex:
             ctypes.windll.kernel32.CloseHandle(mutex)

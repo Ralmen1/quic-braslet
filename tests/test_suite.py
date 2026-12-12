@@ -450,7 +450,208 @@ def test_windows_telegram_ws_bridge_and_reflection() -> None:
     assert len(frames) == 2 and len(frames[0]) == 12 and len(frames[1]) == 8
     # TLS ClientHello must not parse as Obfuscated2
     assert tg.parse_direct_obf2_init(b"\x16\x03\x01\x00\x80" + b"\x00" * 64, "149.154.167.99") is None
-    print("[PASS] 11/11 Windows Telegram DC matching, Obfuscated2 & MTProto WS packet splitter")
+    assert not tg.is_telegram_dc_ipv4("149.154.167.99")
+    print("[PASS] 11/12 Windows Telegram DC matching, Obfuscated2 & MTProto WS packet splitter")
+
+
+def test_v142_security_and_regression_fixes() -> None:
+    import base64
+    import datetime
+    import hashlib
+    import ssl
+    import tempfile
+    import zipfile
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    from src import relay_client as rc_mod
+    from src import tg_ws_bridge as tg
+    from src import updater
+
+    # 1) #01 Cancel during engine start must prevent late WinDivertOpen / on_ready
+    ready_called = []
+    e_cancel = eng.BrasletEngine(AppConfig(mode="local"))
+    e_cancel.stop()
+    e_cancel.start(on_ready=lambda: ready_called.append(True))
+    assert not ready_called and e_cancel.handle is None
+
+    # 2) #09 & #10 Truncated SNI returns None (never "exam"); uppercase SNI preserves exact offset
+    ch_upper, _, _ = q.build_tls13_client_hello("Example.COM", os.urandom(8), X25519PrivateKey.generate())
+    parsed_u = rc_mod.parse_sni_with_offset(ch_upper)
+    assert parsed_u is not None
+    sni_u, off_u, slen_u = parsed_u
+    assert sni_u == "example.com" and slen_u == len("Example.COM")
+    assert ch_upper[off_u : off_u + slen_u] == b"Example.COM"
+    assert rc_mod.parse_sni_from_client_hello(ch_upper[: off_u + 4]) is None
+
+    # 3) #32 StreamReassembler shorter retransmit must not overwrite longer chunk
+    sr = q.StreamReassembler()
+    sr.add(0, b"0123456789")
+    sr.add(0, b"012")
+    assert sr.contiguous() == b"0123456789"
+
+    # 4) #29 Service toggles & #38 IPv6 endpoint + whitespace token
+    cfg_t = AppConfig(mode="online", enable_books_forums=False, enable_telegram=False)
+    pub_doms = cfg_t.active_public_ai_domains()
+    assert "rutracker.org" not in pub_doms and "flibusta.is" not in pub_doms and "telegra.ph" not in pub_doms
+    assert parse_endpoint("[2001:db8::1]:8443") == ("2001:db8::1", 8443)
+    assert parse_endpoint("2001:db8::1") == ("2001:db8::1", 8443)
+    assert parse_endpoint("bad host:8443") is None
+    assert not AppConfig(mode="online", eu_endpoint="1.2.3.4:8443", token="bad token 123").has_online_server()
+    assert not domain_allowed("1.2.3.4", ("claude.ai",))
+
+    # 5) #04 Updater SHA256SUMS + symlink rejection + rollback script
+    fake_sha = "a" * 64
+    sums_txt = f"{fake_sha}  QuicBraslet-windows-x64.zip\n"
+    assert updater.parse_sha256sums(sums_txt, "QuicBraslet-windows-x64.zip") == fake_sha
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bad_zip = tmp / "sym.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zi = zipfile.ZipInfo("link.txt")
+            zi.create_system = 3
+            zi.external_attr = 0o120777 << 16
+            zf.writestr(zi, "target")
+        try:
+            updater.extract_update_safely(bad_zip, tmp / "stage")
+            raise AssertionError("Symlink entry in ZIP must be rejected")
+        except RuntimeError:
+            pass
+        bat = updater.write_windows_update_script(
+            tmp / "p", tmp / "app", tmp / "app" / "QuicBraslet.exe", 99999, tmp / "stage", tmp / "apply.bat"
+        )
+        assert ":rollback" in bat.read_text(encoding="utf-8")
+
+    # 6) #24 & #25 Telegram WS handshake trailing bytes + >4 MiB reject
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    k0, iv0 = os.urandom(32), os.urandom(16)
+    enc = Cipher(algorithms.AES(k0), modes.CTR(iv0)).encryptor()
+    dec = Cipher(algorithms.AES(k0), modes.CTR(iv0)).decryptor()
+    splitter = tg.MtprotoPacketSplitter(tg.PROTO_INTERMEDIATE, dec)
+    huge_hdr = enc.update(struct.pack("<I", 5 * 1024 * 1024) + b"abcd")
+    out_huge = splitter.feed(huge_hdr)
+    assert out_huge == [huge_hdr] and splitter._disabled, ">4 MiB MTProto frame must flush immediately and disable splitter"
+    s_cli, s_srv = socket.socketpair()
+    try:
+        def _ws_srv() -> None:
+            req = s_srv.recv(4096).decode("latin1")
+            key = ""
+            for line in req.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1((key + tg.WS_GUID).encode("ascii")).digest()).decode("ascii")
+            s_srv.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\nTRAILING_WS".encode("latin1")
+            )
+        th = threading.Thread(target=_ws_srv, daemon=True)
+        th.start()
+        leftover = tg.ws_handshake_on_socket(s_cli, "kws2.web.telegram.org")
+        th.join(timeout=2.0)
+        assert leftover == bytearray(b"TRAILING_WS")
+    finally:
+        s_cli.close()
+        s_srv.close()
+
+    # 7) #11 DoH stale TCP RST cap (max 2 attempts per (sni, dst_ip) within 60s)
+    doh_logs: list[str] = []
+    e_rst = eng.BrasletEngine(AppConfig(mode="online"), log_cb=doh_logs.append)
+    ch_cl, _, _ = q.build_tls13_client_hello("claude.ai", os.urandom(8), X25519PrivateKey.generate())
+    rec_cl = b"\x16\x03\x01" + struct.pack("!H", len(ch_cl)) + ch_cl
+    ip_cl = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0x00, 40 + len(rec_cl), 0x3333, 0x4000, 128, 6, 0,
+        socket.inet_aton("192.0.2.10"), socket.inet_aton("198.51.100.5"),
+    )
+    tcp_cl = struct.pack("!HHIIBBHHH", 51235, 443, 1000, 2000, (5 << 4), 0x18, 64240, 0, 0)
+    pkt_cl = ip_cl + tcp_cl + rec_cl
+    assert e_rst._handle_stale_tcp_reset(pkt_cl, eng.WinDivertAddress()) is True
+    assert e_rst._handle_stale_tcp_reset(pkt_cl, eng.WinDivertAddress()) is True
+    assert e_rst._handle_stale_tcp_reset(pkt_cl, eng.WinDivertAddress()) is False
+    assert e_rst.total_stale_rst == 2
+    assert any("[DNS/DoH]" in line for line in doh_logs)
+
+    # 8) #03 TLS SPKI pinning + #26/#38 UTF-8 token & failed-auth rate limit on live helper
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-braslet")])
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subj)
+        .issuer_name(subj)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_utc - datetime.timedelta(days=1))
+        .not_valid_after(now_utc + datetime.timedelta(days=7))
+        .sign(key, hashes.SHA256())
+    )
+    spki_der = key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    good_pin = hashlib.sha256(spki_der).hexdigest()
+    utf8_token = "токен_тест_12345"
+
+    with tempfile.TemporaryDirectory() as td:
+        cert_p = Path(td) / "c.pem"
+        key_p = Path(td) / "k.pem"
+        cert_p.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_p.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+        srv_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ssl.load_cert_chain(str(cert_p), str(key_p))
+
+        ready_port: list[int] = []
+        stop_ev = threading.Event()
+
+        def _tls_srv() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            helper = BrasletHelperServer(token=utf8_token, allow_private_targets=True)
+            async def _run() -> None:
+                srv = await asyncio.start_server(helper.handle_client, "127.0.0.1", 0, ssl=srv_ssl)
+                ready_port.append(srv.sockets[0].getsockname()[1])
+                while not stop_ev.is_set():
+                    await asyncio.sleep(0.05)
+                srv.close()
+                await srv.wait_closed()
+            loop.run_until_complete(_run())
+            loop.close()
+
+        t = threading.Thread(target=_tls_srv, daemon=True)
+        t.start()
+        for _ in range(50):
+            if ready_port:
+                break
+            time.sleep(0.05)
+        assert ready_port
+        port = ready_port[0]
+        try:
+            # Pinned plaintext refused
+            try:
+                TokenRelayClient("NO_TLS", "127.0.0.1", port, utf8_token, use_tls=False, spki_pins=(good_pin,))
+                raise AssertionError("Pinned profile must refuse plaintext")
+            except RuntimeError:
+                pass
+            # Wrong SPKI pin refused before AUTH
+            try:
+                TokenRelayClient("BAD_PIN", "127.0.0.1", port, utf8_token, use_tls=True, spki_pins=("0" * 64,))
+                raise AssertionError("Wrong SPKI pin must fail")
+            except RuntimeError as e:
+                assert "TLS_PIN_MISMATCH" in str(e)
+            # Correct SPKI pin + UTF-8 token succeeds!
+            rc_ok = TokenRelayClient("OK_PIN", "127.0.0.1", port, utf8_token, use_tls=True, spki_pins=(good_pin,))
+            assert rc_ok.resolve_host("localhost", timeout=2.0) == "127.0.0.1"
+            rc_ok.close()
+        finally:
+            stop_ev.set()
+            t.join(timeout=2.0)
+
+    print("[PASS] 12/12 v1.4.2 security & regression fixes (SPKI pin, cancel race, SNI, SHA256SUMS, WS, DoH cap)")
 
 
 if __name__ == "__main__":
@@ -465,4 +666,5 @@ if __name__ == "__main__":
     test_gui_and_dual_mode_engine_helpers()
     test_windows_auto_updater()
     test_windows_telegram_ws_bridge_and_reflection()
-    print("\nALL 11 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_v142_security_and_regression_fixes()
+    print("\nALL 12 QUICBRASLET OPEN-SOURCE TESTS PASSED!")

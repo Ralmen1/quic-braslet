@@ -8,6 +8,8 @@ Provides:
 from __future__ import annotations
 
 import base64
+import hashlib
+import ipaddress
 import socket
 import ssl
 import struct
@@ -15,6 +17,9 @@ import sys
 import threading
 import time
 from typing import Any
+
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 def safe_log(msg: str, log_cb: Any = None) -> None:
@@ -31,34 +36,88 @@ def safe_log(msg: str, log_cb: Any = None) -> None:
             pass
 
 
-def parse_sni_from_client_hello(ch: bytes) -> str | None:
-    """Extract SNI hostname from a TLS 1.2/1.3 ClientHello handshake payload (starting at 0x01)."""
+def parse_sni_with_offset(ch: bytes) -> tuple[str, int, int] | None:
+    """Strictly parse SNI hostname and its exact (offset, length) in a TLS ClientHello payload (starting at 0x01).
+
+    Returns None when the ClientHello or SNI extension is truncated or malformed (never returns partial hostnames).
+    """
+    n = len(ch)
+    if n < 42 or ch[0] != 0x01:
+        return None
     try:
         pos = 38
+        if pos >= n:
+            return None
         sid_len = ch[pos]
         pos += 1 + sid_len
+        if pos + 2 > n:
+            return None
         cs_len = struct.unpack("!H", ch[pos : pos + 2])[0]
         pos += 2 + cs_len
+        if pos >= n:
+            return None
         comp_len = ch[pos]
         pos += 1 + comp_len
+        if pos + 2 > n:
+            return None
         ext_len = struct.unpack("!H", ch[pos : pos + 2])[0]
         pos += 2
-        end = min(pos + ext_len, len(ch))
-        while pos + 4 <= end:
+        ext_end = pos + ext_len
+        if ext_end > n:
+            # Truncated extensions block: still scan only complete extensions inside available bytes
+            ext_end = n
+        while pos + 4 <= ext_end:
             et, el = struct.unpack("!HH", ch[pos : pos + 4])
-            eb = ch[pos + 4 : pos + 4 + el]
-            pos += 4 + el
-            if et == 0x0000 and len(eb) >= 5:
-                if eb[2] == 0x00:
-                    slen = struct.unpack("!H", eb[3:5])[0]
-                    return eb[5 : 5 + slen].decode("ascii", "ignore").lower()
+            eb_start = pos + 4
+            eb_end = eb_start + el
+            if eb_end > ext_end:
+                # Truncated extension: do NOT decode partial SNI!
+                return None
+            pos = eb_end
+            if et == 0x0000 and el >= 5:
+                list_len = struct.unpack("!H", ch[eb_start : eb_start + 2])[0]
+                if list_len + 2 > el:
+                    return None
+                if ch[eb_start + 2] == 0x00:
+                    slen = struct.unpack("!H", ch[eb_start + 3 : eb_start + 5])[0]
+                    name_start = eb_start + 5
+                    name_end = name_start + slen
+                    if slen == 0 or name_end > eb_end:
+                        return None
+                    raw = ch[name_start:name_end]
+                    host = raw.decode("ascii").lower()
+                    if "." in host and all(c.isalnum() or c in ".-_" for c in host):
+                        return host, name_start, slen
     except Exception:
-        pass
+        return None
     return None
 
 
-def _make_client_ssl_ctx() -> ssl.SSLContext:
-    # Self-signed server certificates are allowed because peer authenticity is enforced via shared token inside TLS.
+def parse_sni_from_client_hello(ch: bytes) -> str | None:
+    """Extract complete SNI hostname from a TLS 1.2/1.3 ClientHello handshake payload (starting at 0x01)."""
+    res = parse_sni_with_offset(ch)
+    return res[0] if res is not None else None
+
+
+def compute_cert_spki_sha256(der_cert: bytes) -> str:
+    cert = x509.load_der_x509_certificate(der_cert)
+    spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(spki).hexdigest().lower()
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _make_client_ssl_ctx(verify_ca: bool = False) -> ssl.SSLContext:
+    if verify_ca:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -66,13 +125,59 @@ def _make_client_ssl_ctx() -> ssl.SSLContext:
     return ctx
 
 
-def _connect_helper_socket(host: str, port: int, use_tls: bool = True, timeout: float = 8.0) -> socket.socket:
+def _connect_helper_socket(
+    host: str,
+    port: int,
+    use_tls: bool = True,
+    timeout: float = 8.0,
+    spki_pins: tuple[str, ...] = (),
+) -> socket.socket:
+    norm_pins = tuple(p.strip().lower().replace(":", "") for p in spki_pins if p.strip())
+    if norm_pins and not use_tls:
+        raise RuntimeError("Для защищённого профиля помощника требуется TLS.")
     raw = socket.create_connection((host, port), timeout=timeout)
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if not use_tls:
         return raw
-    ctx = _make_client_ssl_ctx()
-    tls_sock = ctx.wrap_socket(raw, server_hostname=host)
+
+    # Domain names without explicit SPKI pin try system CA verification first.
+    if not norm_pins and not _is_ip_literal(host):
+        try:
+            ctx_ca = _make_client_ssl_ctx(verify_ca=True)
+            return ctx_ca.wrap_socket(raw, server_hostname=host)
+        except ssl.SSLCertVerificationError:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raw = socket.create_connection((host, port), timeout=timeout)
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+    ctx = _make_client_ssl_ctx(verify_ca=False)
+    try:
+        tls_sock = ctx.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+
+    if norm_pins:
+        der = tls_sock.getpeercert(binary_form=True)
+        if not der:
+            tls_sock.close()
+            raise RuntimeError("TLS_PIN_MISMATCH: сервер не предъявил сертификат.")
+        got_pin = compute_cert_spki_sha256(der)
+        if got_pin not in norm_pins:
+            tls_sock.close()
+            raise RuntimeError("TLS_PIN_MISMATCH: отпечаток ключа сервера не совпадает с доверенным.")
     return tls_sock
 
 
@@ -99,27 +204,44 @@ def _recv_line(sock: socket.socket, max_len: int = 1024) -> str:
 
 
 def read_tls_client_hello_and_sni(cli: socket.socket) -> tuple[bytes, str | None]:
-    """Read full TLS ClientHello record (supports post-quantum MLKEM768) and extract SNI."""
+    """Read full TLS ClientHello across one or multiple TLS records (supports MLKEM768) and extract SNI."""
     cli.settimeout(4.0)
-    hdr = _recv_exact(cli, 5)
-    if len(hdr) < 5:
-        return hdr, None
-    if hdr[0] != 0x16:
-        rest = b""
-        try:
-            cli.settimeout(0.2)
-            rest = cli.recv(4096)
-        except Exception:
-            pass
-        return hdr + rest, None
-    rec_len = struct.unpack("!H", hdr[3:5])[0]
-    if rec_len == 0 or rec_len > 16384:
-        return hdr, None
-    body = _recv_exact(cli, rec_len)
-    full = hdr + body
-    if len(body) >= 42 and body[0] == 0x01:
-        return full, parse_sni_from_client_hello(body)
-    return full, None
+    raw_all = bytearray()
+    hs_buf = bytearray()
+    for _ in range(4):
+        hdr = _recv_exact(cli, 5)
+        if len(hdr) < 5:
+            raw_all.extend(hdr)
+            return bytes(raw_all), None
+        if hdr[0] != 0x16:
+            raw_all.extend(hdr)
+            if not hs_buf:
+                try:
+                    cli.settimeout(0.2)
+                    raw_all.extend(cli.recv(4096))
+                except Exception:
+                    pass
+            return bytes(raw_all), None
+        rec_len = struct.unpack("!H", hdr[3:5])[0]
+        if rec_len == 0 or rec_len > 16384 or len(raw_all) + 5 + rec_len > 20480:
+            raw_all.extend(hdr)
+            return bytes(raw_all), None
+        body = _recv_exact(cli, rec_len)
+        raw_all.extend(hdr)
+        raw_all.extend(body)
+        if len(body) < rec_len:
+            return bytes(raw_all), None
+        hs_buf.extend(body)
+        if len(hs_buf) >= 4 and hs_buf[0] == 0x01:
+            sni = parse_sni_from_client_hello(bytes(hs_buf))
+            if sni:
+                return bytes(raw_all), sni
+            decl_hs_len = int.from_bytes(hs_buf[1:4], "big")
+            if len(hs_buf) >= 4 + decl_hs_len:
+                return bytes(raw_all), None
+        else:
+            return bytes(raw_all), None
+    return bytes(raw_all), parse_sni_from_client_hello(bytes(hs_buf))
 
 
 class TokenRelayClient:
@@ -133,19 +255,21 @@ class TokenRelayClient:
         token: str,
         use_tls: bool = True,
         timeout: float = 8.0,
+        spki_pins: tuple[str, ...] = (),
     ) -> None:
         self.name = name
         self.host = host
         self.port = port
         self.token = token
         self.use_tls = use_tls
+        self.spki_pins = spki_pins
         self._lock = threading.Lock()
         self._callbacks: dict[str, Any] = {}
         self._dns_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
         self._dns_seq = 0
         self._closed = False
 
-        self.sock = _connect_helper_socket(host, port, use_tls=use_tls, timeout=timeout)
+        self.sock = _connect_helper_socket(host, port, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
         self.sock.settimeout(timeout)
         self.sock.sendall(f"AUTH {token} QUIC_MUX\n".encode("utf-8"))
         resp = _recv_line(self.sock)
@@ -161,7 +285,9 @@ class TokenRelayClient:
         if self._closed:
             return
         try:
+            self.sock.settimeout(5.0)
             self.sock.sendall((line + "\n").encode("ascii"))
+            self.sock.settimeout(None)
         except OSError:
             pass
 
@@ -194,6 +320,12 @@ class TokenRelayClient:
                         ev.set()
         except OSError:
             pass
+        finally:
+            with self._lock:
+                self._closed = True
+                for ev, _box in self._dns_waiters.values():
+                    ev.set()
+                self._dns_waiters.clear()
 
     def resolve_host(self, host: str, timeout: float = 2.0) -> str | None:
         ev = threading.Event()
@@ -238,16 +370,22 @@ class TokenRelayClient:
             for ev, _box in self._dns_waiters.values():
                 ev.set()
             self._dns_waiters.clear()
-            try:
-                self.sock.sendall(b"Q\n")
-            except OSError:
-                pass
+        # Non-blocking shutdown BEFORE closing makefile so close() never stalls waiting for peer FIN
         try:
-            self._rfile.close()
-        except Exception:
+            self.sock.settimeout(0.25)
+            self.sock.sendall(b"Q\n")
+        except OSError:
+            pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
             pass
         try:
             self.sock.close()
+        except Exception:
+            pass
+        try:
+            self._rfile.close()
         except Exception:
             pass
 
@@ -276,17 +414,18 @@ def test_helper_connection(
     token: str,
     use_tls: bool = True,
     timeout: float = 5.0,
+    spki_pins: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
-    """Quick live diagnostic: authenticate with helper_server.py, measure RTT and test remote IPv4 DNS."""
+    """Quick live diagnostic: authenticate with helper_server.py, verify TLS pin, measure RTT and remote DNS."""
     t0 = time.perf_counter()
     rc: TokenRelayClient | None = None
     try:
-        rc = TokenRelayClient("TEST", host, port, token, use_tls=use_tls, timeout=timeout)
+        rc = TokenRelayClient("TEST", host, port, token, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
         rtt_ms = int((time.perf_counter() - t0) * 1000)
         dns_ip = rc.resolve_host("chatgpt.com", timeout=2.5)
         if dns_ip:
             return True, f"Связь ОК ({rtt_ms} мс, IPv4 DNS готов)"
-        return True, f"Связь ОК ({rtt_ms} мс)"
+        return True, f"Связь ОК ({rtt_ms} мс, без ответа DNS)"
     except Exception as e:
         return False, f"Ошибка: {e}"
     finally:
@@ -308,12 +447,14 @@ class TokenSniBridge:
         relay_resolver: TokenRelayClient | None = None,
         tcp_bridge_disabled: bool = False,
         bridge_domains: tuple[str, ...] | None = None,
+        spki_pins: tuple[str, ...] = (),
     ) -> None:
         self.listen_ip = listen_ip
         self.helper_host = helper_host
         self.helper_port = helper_port
         self.token = token
         self.use_tls = use_tls
+        self.spki_pins = spki_pins
         self._log_cb = log_cb
         self._relay_resolver = relay_resolver
         self.tcp_bridge_disabled = tcp_bridge_disabled
@@ -324,6 +465,7 @@ class TokenSniBridge:
         self._running = False
         self.total_conns = 0
         self.total_bytes = 0
+        self.local_fallback_bytes = 0
         self._seen_hosts: set[str] = set()
         self._dns_cache: dict[str, tuple[str, float]] = {}
 
@@ -377,6 +519,9 @@ class TokenSniBridge:
     def _add_bytes(self, n: int) -> None:
         self.total_bytes += n
 
+    def _add_local_bytes(self, n: int) -> None:
+        self.local_fallback_bytes += n
+
     def _resolve_direct_ipv4(self, host: str) -> str | None:
         now = time.monotonic()
         cached = self._dns_cache.get(host)
@@ -394,6 +539,8 @@ class TokenSniBridge:
             except Exception:
                 ip = None
         if ip and not ip.startswith("127."):
+            if len(self._dns_cache) >= 1024:
+                self._dns_cache.clear()
             self._dns_cache[host] = (ip, now)
             return ip
         return None
@@ -421,42 +568,50 @@ class TokenSniBridge:
 
     @staticmethod
     def _send_local_tls_split(up: socket.socket, initial: bytes, sni: str) -> None:
-        idx = initial.find(sni.encode("ascii", "ignore"))
-        if len(initial) >= 12 and initial[0] == 0x16 and idx >= 5:
+        if len(initial) >= 12 and initial[0] == 0x16:
             decl = struct.unpack("!H", initial[3:5])[0]
-            if 5 + decl <= len(initial) and decl >= 4:
-                cuts = TokenSniBridge._compute_sni_cut_offsets(sni, idx - 5, decl)
-                hdr = initial[:3]
-                body = initial[5 : 5 + decl]
-                tail = initial[5 + decl :]
-                prev = 0
-                recs: list[bytes] = []
-                for c in cuts:
-                    if c > prev:
-                        seg = body[prev:c]
-                        recs.append(hdr + struct.pack("!H", len(seg)) + seg)
-                        prev = c
-                last_seg = body[prev:]
-                recs.append(hdr + struct.pack("!H", len(last_seg)) + last_seg + tail)
-                for i, rec in enumerate(recs):
-                    up.sendall(rec)
-                    if i == 0:
-                        try:
-                            up.send(b"a", socket.MSG_OOB)
-                        except OSError:
-                            pass
-                        time.sleep(0.005)
-                    elif i + 1 < len(recs):
-                        time.sleep(0.003)
-                return
+            if 5 + decl <= len(initial) and decl >= 42:
+                parsed = parse_sni_with_offset(initial[5 : 5 + decl])
+                if parsed is not None:
+                    _h, sni_rel_idx, _slen = parsed
+                    cuts = TokenSniBridge._compute_sni_cut_offsets(sni, sni_rel_idx, decl)
+                    hdr = initial[:3]
+                    body = initial[5 : 5 + decl]
+                    tail = initial[5 + decl :]
+                    prev = 0
+                    recs: list[bytes] = []
+                    for c in cuts:
+                        if c > prev:
+                            seg = body[prev:c]
+                            recs.append(hdr + struct.pack("!H", len(seg)) + seg)
+                            prev = c
+                    last_seg = body[prev:]
+                    recs.append(hdr + struct.pack("!H", len(last_seg)) + last_seg + tail)
+                    for i, rec in enumerate(recs):
+                        up.sendall(rec)
+                        if i == 0:
+                            try:
+                                up.send(b"a", socket.MSG_OOB)
+                            except OSError:
+                                pass
+                            time.sleep(0.005)
+                        elif i + 1 < len(recs):
+                            time.sleep(0.003)
+                    return
         up.sendall(initial)
 
-    def _track_socket(self, sock: socket.socket | None) -> None:
+    def _track_socket(self, sock: socket.socket | None) -> bool:
         if sock is None:
-            return
+            return False
         with self._active_lock:
-            if self._running:
-                self._active_sockets.add(sock)
+            if not self._running:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                return False
+            self._active_sockets.add(sock)
+            return True
 
     def _untrack_socket(self, sock: socket.socket | None) -> None:
         if sock is None:
@@ -466,7 +621,8 @@ class TokenSniBridge:
 
     def _handle_client(self, cli: socket.socket, port: int) -> None:
         up: socket.socket | None = None
-        self._track_socket(cli)
+        if not self._track_socket(cli):
+            return
         try:
             cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if port == 443:
@@ -476,7 +632,13 @@ class TokenSniBridge:
                 target_host = sni
             else:
                 cli.settimeout(4.0)
-                initial = cli.recv(4096)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                    ch = cli.recv(4096)
+                    if not ch:
+                        break
+                    buf.extend(ch)
+                initial = bytes(buf)
                 target_host = ""
                 for line in initial.decode("ascii", "ignore").splitlines():
                     if line.lower().startswith("host:"):
@@ -493,7 +655,13 @@ class TokenSniBridge:
             use_local_fallback = not allow_bridge
             resolved_ip = ""
             if not use_local_fallback:
-                up = _connect_helper_socket(self.helper_host, self.helper_port, use_tls=self.use_tls, timeout=8.0)
+                up = _connect_helper_socket(
+                    self.helper_host,
+                    self.helper_port,
+                    use_tls=self.use_tls,
+                    timeout=8.0,
+                    spki_pins=self.spki_pins,
+                )
                 up.settimeout(8.0)
                 up.sendall(f"AUTH {self.token} TCP_BRIDGE {target_host} {port}\n".encode("utf-8"))
                 resp = _recv_line(up)
@@ -516,10 +684,12 @@ class TokenSniBridge:
                 if not direct_ip:
                     return
                 up = socket.create_connection((direct_ip, port), timeout=6.0)
-                self._track_socket(up)
+                if not self._track_socket(up):
+                    up = None
+                    return
                 up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.total_conns += 1
-                if target_host not in self._seen_hosts:
+                if len(self._seen_hosts) < 2048 and target_host not in self._seen_hosts:
                     self._seen_hosts.add(target_host)
                     safe_log(f"[ЛОКАЛ-TCP] {target_host}:{port} -> TLS-разрез ({direct_ip})", self._log_cb)
                 up.settimeout(None)
@@ -528,21 +698,25 @@ class TokenSniBridge:
                     self._send_local_tls_split(up, initial, target_host)
                 else:
                     up.sendall(initial)
-                self.total_bytes += len(initial)
+                self.local_fallback_bytes += len(initial)
+                byte_cb = self._add_local_bytes
             else:
                 assert up is not None
-                self._track_socket(up)
+                if not self._track_socket(up):
+                    up = None
+                    return
                 self.total_conns += 1
-                if target_host not in self._seen_hosts:
+                if len(self._seen_hosts) < 2048 and target_host not in self._seen_hosts:
                     self._seen_hosts.add(target_host)
                     safe_log(f"[TCP-МОСТ] {target_host}:{port} -> Zero-MITM IPv4 ({resolved_ip})", self._log_cb)
                 up.settimeout(None)
                 cli.settimeout(None)
                 up.sendall(initial)
                 self.total_bytes += len(initial)
+                byte_cb = self._add_bytes
 
-            t1 = threading.Thread(target=_pipe_half, args=(cli, up, self._add_bytes), daemon=True)
-            t2 = threading.Thread(target=_pipe_half, args=(up, cli, self._add_bytes), daemon=True)
+            t1 = threading.Thread(target=_pipe_half, args=(cli, up, byte_cb), daemon=True)
+            t2 = threading.Thread(target=_pipe_half, args=(up, cli, byte_cb), daemon=True)
             t1.start()
             t2.start()
             t1.join()

@@ -6,7 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -20,15 +22,22 @@ import com.quicbraslet.android.ui.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
 import java.net.Inet6Address
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class BrasletVpnService : VpnService() {
 
     private var tunInterface: ParcelFileDescriptor? = null
-    private var router: LocalSocks5Router? = null
+    @Volatile private var router: LocalSocks5Router? = null
     private var updateThread: Thread? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkKey: String? = null
 
-    @Volatile
-    private var starting = false
+    private val lifecycleExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vpn-lifecycle").apply { isDaemon = true }
+    }
+    private val sessionGen = AtomicInteger(0)
 
     @Volatile
     private var updateWatcherAlive = false
@@ -36,23 +45,38 @@ class BrasletVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopTunnel()
-                stopSelf()
+                val myGen = sessionGen.incrementAndGet()
+                lifecycleExec.execute {
+                    if (sessionGen.get() == myGen) {
+                        stopTunnelInternal(silent = false, removeForeground = true)
+                        RuntimeStats.state = RuntimeStats.STATE_OFF
+                        RuntimeStats.notifyListeners()
+                        stopSelf()
+                    }
+                }
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
-                if (!starting) {
-                    starting = true
-                    Thread(::startTunnel, "vpn-start").start()
-                }
+                val cfgMode = try { BrasletConfig.load(this).mode } catch (_: Exception) { BrasletConfig.MODE_LOCAL }
+                try {
+                    startForeground(NOTIF_ID, buildNotification("Подключение...", cfgMode))
+                } catch (_: Exception) {}
+                val myGen = sessionGen.incrementAndGet()
+                lifecycleExec.execute { startTunnelSerialized(myGen) }
             }
         }
         return START_STICKY
     }
 
-    private fun startTunnel() {
+    private fun startTunnelSerialized(myGen: Int) {
+        var localRouter: LocalSocks5Router? = null
+        var pfd: ParcelFileDescriptor? = null
+        var tproxyStarted = false
         try {
-            stopTunnelInternal(silent = true)
+            if (sessionGen.get() != myGen) return
+            stopTunnelInternal(silent = true, removeForeground = false)
+            if (sessionGen.get() != myGen) return
+
             val cfg = BrasletConfig.load(this)
             RuntimeStats.debugMode = cfg.debugMode
             val extDir = getExternalFilesDir(null)
@@ -68,13 +92,17 @@ class BrasletVpnService : VpnService() {
             startForeground(NOTIF_ID, buildNotification("Подключение...", cfg.mode))
 
             val socksPort = 10808
-            val localRouter = LocalSocks5Router(
+            localRouter = LocalSocks5Router(
                 config = cfg,
                 listenPort = socksPort,
                 protectSocket = { sock -> protect(sock) },
                 protectDatagram = { ds -> protect(ds) },
             )
             localRouter.start()
+            if (sessionGen.get() != myGen) {
+                try { localRouter.stop() } catch (_: Exception) {}
+                return
+            }
             router = localRouter
 
             val builder = Builder()
@@ -102,8 +130,17 @@ class BrasletVpnService : VpnService() {
                 try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
             }
 
-            val pfd = builder.establish()
+            if (sessionGen.get() != myGen) {
+                stopTunnelInternal(silent = true, removeForeground = false)
+                return
+            }
+            pfd = builder.establish()
                 ?: throw IllegalStateException("Не удалось создать Android VpnService интерфейс.")
+            if (sessionGen.get() != myGen) {
+                try { pfd.close() } catch (_: Exception) {}
+                stopTunnelInternal(silent = true, removeForeground = false)
+                return
+            }
             tunInterface = pfd
 
             val ipv6Line = if (hasIpv6) "\n                  ipv6: 'fc00::1'" else ""
@@ -131,7 +168,14 @@ class BrasletVpnService : VpnService() {
             if (!ok) {
                 throw IllegalStateException("Не удалось запустить нативный туннель hev-socks5-tunnel.")
             }
+            tproxyStarted = true
 
+            if (sessionGen.get() != myGen) {
+                stopTunnelInternal(silent = true, removeForeground = false)
+                return
+            }
+
+            registerNetworkWatcher()
             RuntimeStats.startedAtMs = System.currentTimeMillis()
             RuntimeStats.state = if (cfg.mode == BrasletConfig.MODE_ONLINE) {
                 RuntimeStats.STATE_ONLINE
@@ -149,16 +193,64 @@ class BrasletVpnService : VpnService() {
             RuntimeStats.notifyListeners()
             startUpdateWatcher()
         } catch (e: Exception) {
-            val msg = e.message ?: e.javaClass.simpleName
-            RuntimeStats.lastError = msg
-            RuntimeStats.log("[ОШИБКА] $msg")
-            stopTunnelInternal(silent = true)
-            RuntimeStats.state = RuntimeStats.STATE_OFF
-            RuntimeStats.notifyListeners()
-            stopSelf()
-        } finally {
-            starting = false
+            if (tproxyStarted) {
+                try { if (TProxyService.TProxyIsRunning()) TProxyService.TProxyStopService() } catch (_: Exception) {}
+            }
+            if (router === localRouter) router = null
+            try { localRouter?.stop() } catch (_: Exception) {}
+            if (tunInterface === pfd) tunInterface = null
+            try { pfd?.close() } catch (_: Exception) {}
+
+            if (sessionGen.get() == myGen) {
+                val msg = e.message ?: e.javaClass.simpleName
+                RuntimeStats.lastError = msg
+                RuntimeStats.log("[ОШИБКА] $msg")
+                stopTunnelInternal(silent = true, removeForeground = true)
+                RuntimeStats.state = RuntimeStats.STATE_OFF
+                RuntimeStats.notifyListeners()
+                stopSelf()
+            }
         }
+    }
+
+    private fun registerNetworkWatcher() {
+        unregisterNetworkWatcher()
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            lastNetworkKey = null
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val key = network.toString()
+                    val prev = lastNetworkKey
+                    lastNetworkKey = key
+                    if (prev != null && prev != key) {
+                        router?.onNetworkChanged()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (lastNetworkKey == network.toString()) {
+                        router?.onNetworkChanged()
+                    }
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        lastNetworkKey = null
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
     }
 
     private fun detectUnderlyingIpv6(): Boolean {
@@ -232,13 +324,8 @@ class BrasletVpnService : VpnService() {
         t.start()
     }
 
-    private fun stopTunnel() {
-        stopTunnelInternal(silent = false)
-        RuntimeStats.state = RuntimeStats.STATE_OFF
-        RuntimeStats.notifyListeners()
-    }
-
-    private fun stopTunnelInternal(silent: Boolean) {
+    private fun stopTunnelInternal(silent: Boolean, removeForeground: Boolean = true) {
+        unregisterNetworkWatcher()
         updateWatcherAlive = false
         try { updateThread?.interrupt() } catch (_: Exception) {}
         updateThread = null
@@ -254,19 +341,39 @@ class BrasletVpnService : VpnService() {
         if (!silent) {
             RuntimeStats.log("[СТОП] Отключено.")
         }
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: Exception) {}
+        if (removeForeground) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onRevoke() {
-        stopTunnel()
-        stopSelf()
+        sessionGen.incrementAndGet()
+        lifecycleExec.execute {
+            stopTunnelInternal(silent = false, removeForeground = true)
+            RuntimeStats.state = RuntimeStats.STATE_OFF
+            RuntimeStats.notifyListeners()
+            stopSelf()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopTunnel()
+        sessionGen.incrementAndGet()
+        try {
+            val fut = lifecycleExec.submit {
+                stopTunnelInternal(silent = true, removeForeground = true)
+                RuntimeStats.state = RuntimeStats.STATE_OFF
+                RuntimeStats.notifyListeners()
+            }
+            fut.get(2, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            stopTunnelInternal(silent = true, removeForeground = true)
+            RuntimeStats.state = RuntimeStats.STATE_OFF
+        } finally {
+            lifecycleExec.shutdownNow()
+        }
         super.onDestroy()
     }
 
@@ -291,7 +398,7 @@ class BrasletVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val sub = if (mode == BrasletConfig.MODE_ONLINE) {
-            "95-98% трафика напрямую + Zero-MITM помощник"
+            "Локальный обход + Zero-MITM EU-мост"
         } else {
             "Локальный разрез SNI + Discord голос"
         }
