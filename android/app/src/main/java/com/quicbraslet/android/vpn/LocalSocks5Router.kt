@@ -1383,7 +1383,7 @@ class LocalSocks5Router(
                         // - Drop QUIC Initial for AI domains (ChatGPT/Claude/Gemini/Grok) so they go straight to EU IPv4 TCP_BRIDGE!
                         // - Drop QUIC Initial for Google Anycast (youtubei/www.youtube/i.ytimg) & Instagram so they fly over TCP 443 (TLS-split+OOB)!
                         // - Keep unicast googlevideo.com / rutracker / discord CDN / x.com on QUIC-Braslet (95-98% direct)!
-                        if (isCappedHelper && (forceRelay || isGoogleAnycastWithoutMsk || !DomainRouter.isBrasletDomain(sni))) {
+                        if (isCappedHelper && (forceRelay || isGoogleAnycastWithoutMsk || DomainRouter.domainMatches(sni, activePublicAiDomains) || !DomainRouter.isBrasletDomain(sni))) {
                             RuntimeStats.localQuicDrops.incrementAndGet()
                             if (isDebug()) {
                                 RuntimeStats.debug("[DEV-QUIC] DROP(online-tcp) sni=$sni $dstIp:443")

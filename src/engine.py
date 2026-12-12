@@ -753,14 +753,21 @@ class BrasletEngine:
         else:
             self._log("[2/4] Дополнительный помощник не указан, работаю через основной.")
 
-        self._log("[3/4] Запускаю движок 127.0.0.3:443 (UDP QUIC-Браслет + TCP Zero-MITM IPv4)...")
-        self.quic_proxy = QuicBoosterProxy(
-            listen_ip=LOCAL_LOOPBACK_IP,
-            listen_port=443,
-            log_cb=self._log_cb,
-            public_quic_only=self.config.is_using_public_helper(),
-        )
-        self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
+        if self.public_hybrid:
+            # In built-in hybrid Online mode, only EU-bridged TCP domains resolve to 127.0.0.3.
+            # Keep UDP 127.0.0.3:443 unbound so Chrome Alt-Svc: h3 (e.g. challenges.cloudflare.com,
+            # claude.ai, chatgpt.com) receives instant ICMP Port Unreachable and stays on TCP 443.
+            self._log("[3/4] Запускаю движок 127.0.0.3:443 (TCP Zero-MITM EU + локальный PAWS+SNI)...")
+            self.quic_proxy = None
+        else:
+            self._log("[3/4] Запускаю движок 127.0.0.3:443 (UDP QUIC-Браслет + TCP Zero-MITM IPv4)...")
+            self.quic_proxy = QuicBoosterProxy(
+                listen_ip=LOCAL_LOOPBACK_IP,
+                listen_port=443,
+                log_cb=self._log_cb,
+                public_quic_only=False,
+            )
+            self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
         self.sni_bridge = TokenSniBridge(
             LOCAL_LOOPBACK_IP,
             eu_host,
@@ -773,7 +780,7 @@ class BrasletEngine:
             bridge_domains=self.config.active_public_ai_domains() if self.config.is_using_public_helper() else None,
         )
         self.sni_bridge.start()
-        iface = self.quic_proxy.bind_ip or "auto"
+        iface = (self.quic_proxy.bind_ip if self.quic_proxy else "") or "auto"
         self._log(f"      Движок готов (прямой интерфейс: {iface}, без MITM).")
 
     def _start_local_components(self) -> None:

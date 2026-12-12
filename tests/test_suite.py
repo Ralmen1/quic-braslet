@@ -367,6 +367,8 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
     assert e_pub._build_dns_reply_if_boosted(qaaaa_yt) is not None
     qa_deepl = b"\x12\x36\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05deepl\x03com\x00" + struct.pack("!HH", 1, 1)
     assert e_pub._build_dns_reply_if_boosted(qa_deepl) is not None
+    qa_rt = b"\x12\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09rutracker\x03org\x00" + struct.pack("!HH", 1, 1)
+    assert e_pub._build_dns_reply_if_boosted(qa_rt) is not None
     cuts = TokenSniBridge._compute_sni_cut_offsets("rr3---sn-hxb54vo-304s.googlevideo.com", 10, 200)
     assert len(cuts) == 2 and cuts[0] < cuts[1]
     print("[PASS] 9/10 Dual-mode BrasletEngine DNS/stats, hybrid Online & GUI helpers")

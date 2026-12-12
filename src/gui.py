@@ -11,7 +11,18 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QAction,
     QBrush,
@@ -82,39 +93,22 @@ QFrame#UpdateBanner {
     border: 1px solid #A7F3D0;
     border-radius: 12px;
 }
-QFrame#StatusPill {
-    background-color: #F3F4F6;
-    border: 1px solid #E5E7EB;
-    border-radius: 13px;
-}
-QFrame#StatusPill[state="active"] {
-    background-color: #ECFDF5;
-    border: 1px solid #A7F3D0;
-}
-QFrame#StatusPill[state="connecting"] {
-    background-color: #FFFBEB;
-    border: 1px solid #FDE68A;
-}
 QLabel#AppTitle {
     font-size: 18px;
     font-weight: 800;
     color: #111318;
 }
-QLabel#StatusPillText {
-    font-size: 13px;
-    font-weight: 700;
-    color: #4B5563;
-}
-QLabel#StatusPillText[state="active"] {
-    color: #065F46;
-}
-QLabel#StatusPillText[state="connecting"] {
-    color: #92400E;
-}
 QLabel#TimerLabel {
     font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 13px;
+    font-size: 16px;
+    font-weight: 700;
     color: #6B7280;
+}
+QLabel#TimerLabel[state="active"] {
+    color: #059669;
+}
+QLabel#TimerLabel[state="connecting"] {
+    color: #D97706;
 }
 QLabel#MiniStat {
     font-family: "Cascadia Code", "Consolas", monospace;
@@ -135,19 +129,6 @@ QLabel#UpdateBannerText {
     font-weight: 700;
     color: #065F46;
 }
-QPushButton#IconBtn {
-    background-color: #FFFFFF;
-    border: 1px solid #E5E7EB;
-    border-radius: 10px;
-}
-QPushButton#IconBtn:hover {
-    background-color: #F3F4F6;
-    border-color: #D1D5DB;
-}
-QPushButton#IconBtn[active="true"] {
-    background-color: #111318;
-    border-color: #111318;
-}
 QPushButton#SegBtn {
     background-color: transparent;
     color: #6B7280;
@@ -156,13 +137,6 @@ QPushButton#SegBtn {
     padding: 10px 12px;
     font-size: 13px;
     font-weight: 600;
-}
-QPushButton#SegBtn:hover {
-    color: #111318;
-}
-QPushButton#SegBtn[selected="true"] {
-    background-color: #111318;
-    color: #FFFFFF;
 }
 QPushButton#VerBtn {
     background-color: transparent;
@@ -187,6 +161,11 @@ QPushButton#PrimaryBtn {
 QPushButton#PrimaryBtn:hover {
     background-color: #1F2430;
 }
+QPushButton#PrimaryBtn:pressed {
+    background-color: #090B0E;
+    padding-top: 9px;
+    padding-bottom: 7px;
+}
 QPushButton#GhostBtn {
     background-color: #FFFFFF;
     color: #374151;
@@ -199,6 +178,11 @@ QPushButton#GhostBtn {
 QPushButton#GhostBtn:hover {
     background-color: #F3F4F6;
     color: #111318;
+}
+QPushButton#GhostBtn:pressed {
+    background-color: #E5E7EB;
+    padding-top: 8px;
+    padding-bottom: 6px;
 }
 QLineEdit {
     background-color: #F9FAFB;
@@ -215,6 +199,21 @@ QLineEdit:focus {
 QCheckBox {
     color: #1F2937;
     font-size: 12px;
+    spacing: 8px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid #D1D5DB;
+    background-color: #FFFFFF;
+}
+QCheckBox::indicator:hover {
+    border-color: #9CA3AF;
+}
+QCheckBox::indicator:checked {
+    background-color: #10B981;
+    border-color: #10B981;
 }
 QProgressBar {
     background-color: #E5E7EB;
@@ -259,39 +258,22 @@ QFrame#UpdateBanner {
     border: 1px solid #10B981;
     border-radius: 12px;
 }
-QFrame#StatusPill {
-    background-color: #1B1F2A;
-    border: 1px solid #2A3040;
-    border-radius: 13px;
-}
-QFrame#StatusPill[state="active"] {
-    background-color: #0B2620;
-    border: 1px solid #065F46;
-}
-QFrame#StatusPill[state="connecting"] {
-    background-color: #261E0B;
-    border: 1px solid #92400E;
-}
 QLabel#AppTitle {
     font-size: 18px;
     font-weight: 800;
     color: #F4F6FA;
 }
-QLabel#StatusPillText {
-    font-size: 13px;
-    font-weight: 700;
-    color: #9CA3AF;
-}
-QLabel#StatusPillText[state="active"] {
-    color: #6EE7B7;
-}
-QLabel#StatusPillText[state="connecting"] {
-    color: #FCD34D;
-}
 QLabel#TimerLabel {
     font-family: "Cascadia Code", "Consolas", monospace;
-    font-size: 13px;
-    color: #8B93A6;
+    font-size: 16px;
+    font-weight: 700;
+    color: #6B7280;
+}
+QLabel#TimerLabel[state="active"] {
+    color: #34D399;
+}
+QLabel#TimerLabel[state="connecting"] {
+    color: #FBBF24;
 }
 QLabel#MiniStat {
     font-family: "Cascadia Code", "Consolas", monospace;
@@ -312,19 +294,6 @@ QLabel#UpdateBannerText {
     font-weight: 700;
     color: #6EE7B7;
 }
-QPushButton#IconBtn {
-    background-color: #161922;
-    border: 1px solid #242936;
-    border-radius: 10px;
-}
-QPushButton#IconBtn:hover {
-    background-color: #1E222E;
-    border-color: #343B4E;
-}
-QPushButton#IconBtn[active="true"] {
-    background-color: #F4F6FA;
-    border-color: #F4F6FA;
-}
 QPushButton#SegBtn {
     background-color: transparent;
     color: #8B93A6;
@@ -333,13 +302,6 @@ QPushButton#SegBtn {
     padding: 10px 12px;
     font-size: 13px;
     font-weight: 600;
-}
-QPushButton#SegBtn:hover {
-    color: #F4F6FA;
-}
-QPushButton#SegBtn[selected="true"] {
-    background-color: #F4F6FA;
-    color: #111318;
 }
 QPushButton#VerBtn {
     background-color: transparent;
@@ -364,6 +326,11 @@ QPushButton#PrimaryBtn {
 QPushButton#PrimaryBtn:hover {
     background-color: #FFFFFF;
 }
+QPushButton#PrimaryBtn:pressed {
+    background-color: #D1D5DB;
+    padding-top: 9px;
+    padding-bottom: 7px;
+}
 QPushButton#GhostBtn {
     background-color: #161922;
     color: #D1D5DB;
@@ -376,6 +343,11 @@ QPushButton#GhostBtn {
 QPushButton#GhostBtn:hover {
     background-color: #1E222E;
     color: #FFFFFF;
+}
+QPushButton#GhostBtn:pressed {
+    background-color: #252B3B;
+    padding-top: 8px;
+    padding-bottom: 6px;
 }
 QLineEdit {
     background-color: #0E1015;
@@ -391,6 +363,21 @@ QLineEdit:focus {
 QCheckBox {
     color: #D1D5DB;
     font-size: 12px;
+    spacing: 8px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid #2F3648;
+    background-color: #0E1015;
+}
+QCheckBox::indicator:hover {
+    border-color: #4B5563;
+}
+QCheckBox::indicator:checked {
+    background-color: #10B981;
+    border-color: #10B981;
 }
 QProgressBar {
     background-color: #242936;
@@ -438,79 +425,348 @@ def format_uptime(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def _make_vector_icon(kind: str, color_hex: str, size: int = 32) -> QIcon:
-    """Draw crisp 2x vector UI icons (moon, sun, sliders, terminal) via QPainter."""
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    c = QColor(color_hex)
-    pen = QPen(c, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * t)),
+        int(round(c1.green() + (c2.green() - c1.green()) * t)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * t)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * t)),
+    )
+
+
+def _draw_vector_glyph(p: QPainter, kind: str, cx: float, cy: float, s: float, color: QColor) -> None:
+    """Draw crisp vector UI glyph centered at (cx, cy) within size s."""
+    pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
-    s = float(size)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    ox = cx - s * 0.5
+    oy = cy - s * 0.5
 
     if kind == "moon":
-        path = QPainterPath()
         outer = QPainterPath()
-        outer.addEllipse(QRectF(s * 0.22, s * 0.20, s * 0.56, s * 0.56))
+        outer.addEllipse(QRectF(ox + s * 0.14, oy + s * 0.12, s * 0.72, s * 0.72))
         cut = QPainterPath()
-        cut.addEllipse(QRectF(s * 0.40, s * 0.14, s * 0.48, s * 0.48))
-        path = outer.subtracted(cut)
-        p.drawPath(path)
+        cut.addEllipse(QRectF(ox + s * 0.36, oy + s * 0.04, s * 0.62, s * 0.62))
+        p.drawPath(outer.subtracted(cut))
     elif kind == "sun":
-        cx, cy = s * 0.5, s * 0.5
-        r_in = s * 0.16
-        p.drawEllipse(QPointF(cx, cy), r_in, r_in)
+        p.drawEllipse(QPointF(cx, cy), s * 0.21, s * 0.21)
         for deg in range(0, 360, 45):
             rad = math.radians(deg)
-            x1 = cx + math.cos(rad) * (s * 0.26)
-            y1 = cy + math.sin(rad) * (s * 0.26)
-            x2 = cx + math.cos(rad) * (s * 0.36)
-            y2 = cy + math.sin(rad) * (s * 0.36)
-            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+            p.drawLine(
+                QPointF(cx + math.cos(rad) * (s * 0.33), cy + math.sin(rad) * (s * 0.33)),
+                QPointF(cx + math.cos(rad) * (s * 0.46), cy + math.sin(rad) * (s * 0.46)),
+            )
     elif kind == "sliders":
-        xs = (s * 0.25, s * 0.50, s * 0.75)
-        knobs = (s * 0.58, s * 0.34, s * 0.64)
+        xs = (ox + s * 0.20, ox + s * 0.50, ox + s * 0.80)
+        knobs = (oy + s * 0.62, oy + s * 0.34, oy + s * 0.68)
         for x, ky in zip(xs, knobs):
-            p.drawLine(QPointF(x, s * 0.18), QPointF(x, ky - s * 0.09))
-            p.drawLine(QPointF(x, ky + s * 0.09), QPointF(x, s * 0.82))
-            p.drawLine(QPointF(x - s * 0.09, ky), QPointF(x + s * 0.09, ky))
+            p.drawLine(QPointF(x, oy + s * 0.10), QPointF(x, ky - s * 0.12))
+            p.drawLine(QPointF(x, ky + s * 0.12), QPointF(x, oy + s * 0.90))
+            p.drawLine(QPointF(x - s * 0.12, ky), QPointF(x + s * 0.12, ky))
     elif kind == "terminal":
-        p.drawLine(QPointF(s * 0.20, s * 0.32), QPointF(s * 0.42, s * 0.50))
-        p.drawLine(QPointF(s * 0.42, s * 0.50), QPointF(s * 0.20, s * 0.68))
-        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.80, s * 0.68))
+        p.drawLine(QPointF(ox + s * 0.12, oy + s * 0.26), QPointF(ox + s * 0.42, oy + s * 0.50))
+        p.drawLine(QPointF(ox + s * 0.42, oy + s * 0.50), QPointF(ox + s * 0.12, oy + s * 0.74))
+        p.drawLine(QPointF(ox + s * 0.50, oy + s * 0.74), QPointF(ox + s * 0.88, oy + s * 0.74))
 
-    p.end()
-    return QIcon(pm)
+
+class AnimatedIconButton(QPushButton):
+    """Swiss vector icon button with smooth hover tint, press spring scale, and pop rotation."""
+
+    def __init__(self, kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._dark = False
+        self._active = False
+        self._scale = 1.0
+        self._hover_t = 0.0
+        self._rot = 0.0
+        self.setFixedSize(34, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+        self._scale_anim = QVariantAnimation(self)
+        self._scale_anim.valueChanged.connect(self._on_scale)
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.valueChanged.connect(self._on_hover)
+        self._rot_anim = QVariantAnimation(self)
+        self._rot_anim.valueChanged.connect(self._on_rot)
+
+    def _on_scale(self, v: Any) -> None:
+        self._scale = float(v)
+        self.update()
+
+    def _on_hover(self, v: Any) -> None:
+        self._hover_t = float(v)
+        self.update()
+
+    def _on_rot(self, v: Any) -> None:
+        self._rot = float(v)
+        self.update()
+
+    def set_icon_state(self, kind: str, dark: bool, active: bool = False) -> None:
+        self._kind = kind
+        self._dark = dark
+        self._active = active
+        self.update()
+
+    def trigger_pop(self, angle: float = 35.0) -> None:
+        self._rot_anim.stop()
+        self._rot_anim.setStartValue(-angle)
+        self._rot_anim.setEndValue(0.0)
+        self._rot_anim.setDuration(260)
+        self._rot_anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutBack))
+        self._rot_anim.start()
+
+    def _animate_scale(self, target: float, ms: int, curve: QEasingCurve.Type) -> None:
+        self._scale_anim.stop()
+        self._scale_anim.setStartValue(self._scale)
+        self._scale_anim.setEndValue(target)
+        self._scale_anim.setDuration(ms)
+        self._scale_anim.setEasingCurve(QEasingCurve(curve))
+        self._scale_anim.start()
+
+    def enterEvent(self, event: Any) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.setDuration(140)
+        self._hover_anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.setDuration(150)
+        self._hover_anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._animate_scale(0.88, 80, QEasingCurve.Type.OutCubic)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._animate_scale(1.0, 200, QEasingCurve.Type.OutBack)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w * 0.5, h * 0.5
+
+        p.translate(cx, cy)
+        p.scale(self._scale, self._scale)
+        p.translate(-cx, -cy)
+
+        if self._active:
+            bg = QColor("#F4F6FA") if self._dark else QColor("#111318")
+            border = bg
+            fg = QColor("#111318") if self._dark else QColor("#FFFFFF")
+        else:
+            bg0 = QColor("#161922") if self._dark else QColor("#FFFFFF")
+            bg1 = QColor("#1F2432") if self._dark else QColor("#F3F4F6")
+            bd0 = QColor("#242936") if self._dark else QColor("#E5E7EB")
+            bd1 = QColor("#363E52") if self._dark else QColor("#D1D5DB")
+            bg = _lerp_color(bg0, bg1, self._hover_t)
+            border = _lerp_color(bd0, bd1, self._hover_t)
+            fg = QColor("#D1D5DB") if self._dark else QColor("#374151")
+
+        p.setBrush(QBrush(bg))
+        p.setPen(QPen(border, 1.0))
+        p.drawRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 10.0, 10.0)
+
+        p.save()
+        p.translate(cx, cy)
+        if abs(self._rot) > 0.1:
+            p.rotate(self._rot)
+        _draw_vector_glyph(p, self._kind, 0.0, 0.0, 16.0, fg)
+        p.restore()
+        p.end()
 
 
 class SwissPowerButton(QPushButton):
-    """Swiss Clean concentric power button with vector power glyph and subtle glow."""
+    """Swiss Clean concentric power button with spring press, color crossfade, and living glow."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._state = "off"
         self._dark = False
         self._hover = False
-        self.setFixedSize(164, 164)
+        self._pressed = False
+
+        self._scale = 1.0
+        self._pulse = 1.0
+        self._spin = 0.0
+
+        self._c_ring = QColor("#D1D5DB")
+        self._c_glyph = QColor("#9CA3AF")
+        self._c_inner = QColor("#111318")
+        self._c_glow = QColor(16, 185, 129, 0)
+
+        self._from_colors = (self._c_ring, self._c_glyph, self._c_inner, self._c_glow)
+        self._to_colors = self._from_colors
+
+        self.setFixedSize(202, 202)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
-    def set_visual_state(self, state: str, dark: bool) -> None:
+        self._scale_anim = QVariantAnimation(self)
+        self._scale_anim.valueChanged.connect(self._on_scale)
+
+        self._color_anim = QVariantAnimation(self)
+        self._color_anim.setDuration(240)
+        self._color_anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._color_anim.valueChanged.connect(self._on_color_t)
+
+        self._pulse_anim = QVariantAnimation(self)
+        self._pulse_anim.setDuration(2200)
+        self._pulse_anim.setStartValue(0.0)
+        self._pulse_anim.setEndValue(2.0 * math.pi)
+        self._pulse_anim.setLoopCount(-1)
+        self._pulse_anim.valueChanged.connect(self._on_pulse)
+
+        self._spin_anim = QVariantAnimation(self)
+        self._spin_anim.setDuration(1100)
+        self._spin_anim.setStartValue(0.0)
+        self._spin_anim.setEndValue(360.0)
+        self._spin_anim.setLoopCount(-1)
+        self._spin_anim.valueChanged.connect(self._on_spin)
+
+    def _on_scale(self, v: Any) -> None:
+        self._scale = float(v)
+        self.update()
+
+    def _on_color_t(self, v: Any) -> None:
+        t = float(v)
+        self._c_ring = _lerp_color(self._from_colors[0], self._to_colors[0], t)
+        self._c_glyph = _lerp_color(self._from_colors[1], self._to_colors[1], t)
+        self._c_inner = _lerp_color(self._from_colors[2], self._to_colors[2], t)
+        self._c_glow = _lerp_color(self._from_colors[3], self._to_colors[3], t)
+        self.update()
+
+    def _on_pulse(self, v: Any) -> None:
+        self._pulse = 0.80 + 0.20 * (0.5 + 0.5 * math.sin(float(v)))
+        self.update()
+
+    def _on_spin(self, v: Any) -> None:
+        self._spin = float(v)
+        self.update()
+
+    def _target_palette(self) -> tuple[QColor, QColor, QColor, QColor]:
+        active = self._state in ("local", "online")
+        connecting = self._state == "connecting"
+        if active:
+            ring = QColor("#10B981")
+            glyph = QColor("#10B981")
+            glow = QColor(16, 185, 129, 58 if self._dark else 46)
+        elif connecting:
+            ring = QColor("#F59E0B")
+            glyph = QColor("#F59E0B")
+            glow = QColor(245, 158, 11, 46)
+        else:
+            if self._dark:
+                ring = QColor("#363D4E" if self._hover else "#2A3040")
+            else:
+                ring = QColor("#9CA3AF" if self._hover else "#D1D5DB")
+            glyph = QColor("#E5E7EB" if self._hover else "#9CA3AF")
+            glow = QColor(16, 185, 129, 0)
+
+        if self._dark:
+            inner = QColor("#232836" if self._hover else "#1D212C") if active else QColor("#1B1F29" if self._hover else "#12151C")
+        else:
+            inner = QColor("#1E222B" if self._hover else "#111318")
+        return ring, glyph, inner, glow
+
+    def _animate_scale(self, target: float, ms: int, curve: QEasingCurve.Type) -> None:
+        self._scale_anim.stop()
+        self._scale_anim.setStartValue(self._scale)
+        self._scale_anim.setEndValue(target)
+        self._scale_anim.setDuration(ms)
+        self._scale_anim.setEasingCurve(QEasingCurve(curve))
+        self._scale_anim.start()
+
+    def _sync_loops(self) -> None:
+        if not self.isVisible():
+            self._pulse_anim.stop()
+            self._spin_anim.stop()
+            return
+        if self._state in ("local", "online"):
+            self._spin_anim.stop()
+            if self._pulse_anim.state() != QVariantAnimation.State.Running:
+                self._pulse_anim.start()
+        elif self._state == "connecting":
+            self._pulse_anim.stop()
+            self._pulse = 1.0
+            if self._spin_anim.state() != QVariantAnimation.State.Running:
+                self._spin_anim.start()
+        else:
+            self._pulse_anim.stop()
+            self._spin_anim.stop()
+            self._pulse = 1.0
+
+    def stop_animations(self) -> None:
+        self._pulse_anim.stop()
+        self._spin_anim.stop()
+        self._color_anim.stop()
+        self._scale_anim.stop()
+
+    def set_visual_state(self, state: str, dark: bool, animate: bool = True) -> None:
         self._state = state
         self._dark = dark
-        self.update()
+        target = self._target_palette()
+        if animate and self.isVisible():
+            self._from_colors = (self._c_ring, self._c_glyph, self._c_inner, self._c_glow)
+            self._to_colors = target
+            self._color_anim.stop()
+            self._color_anim.setStartValue(0.0)
+            self._color_anim.setEndValue(1.0)
+            self._color_anim.start()
+        else:
+            self._color_anim.stop()
+            self._c_ring, self._c_glyph, self._c_inner, self._c_glow = target
+            self._from_colors = target
+            self._to_colors = target
+            self.update()
+        self._sync_loops()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_loops()
+
+    def hideEvent(self, event: Any) -> None:
+        self._pulse_anim.stop()
+        self._spin_anim.stop()
+        super().hideEvent(event)
 
     def enterEvent(self, event: Any) -> None:
         self._hover = True
-        self.update()
+        if not self._pressed:
+            self._animate_scale(1.022, 150, QEasingCurve.Type.OutCubic)
+        self.set_visual_state(self._state, self._dark, animate=True)
         super().enterEvent(event)
 
     def leaveEvent(self, event: Any) -> None:
         self._hover = False
-        self.update()
+        if not self._pressed:
+            self._animate_scale(1.0, 160, QEasingCurve.Type.OutCubic)
+        self.set_visual_state(self._state, self._dark, animate=True)
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._pressed = True
+        self._animate_scale(0.935, 85, QEasingCurve.Type.OutCubic)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._pressed = False
+        self._animate_scale(1.02 if self._hover else 1.0, 220, QEasingCurve.Type.OutBack)
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)
@@ -518,84 +774,214 @@ class SwissPowerButton(QPushButton):
         w, h = float(self.width()), float(self.height())
         cx, cy = w / 2.0, h / 2.0
 
-        active = self._state in ("local", "online")
-        connecting = self._state == "connecting"
+        # Breathing radial glow (modulated by _pulse)
+        if self._c_glow.alpha() > 1:
+            glow_r = w * (0.47 + 0.03 * self._pulse)
+            g_col = QColor(
+                self._c_glow.red(),
+                self._c_glow.green(),
+                self._c_glow.blue(),
+                int(self._c_glow.alpha() * self._pulse),
+            )
+            glow = QRadialGradient(QPointF(cx, cy), glow_r)
+            glow.setColorAt(0.55, g_col)
+            glow.setColorAt(1.0, QColor(g_col.red(), g_col.green(), g_col.blue(), 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
-        # Soft glow behind ring when active
-        if active:
-            glow = QRadialGradient(QPointF(cx, cy), w * 0.5)
-            glow.setColorAt(0.55, QColor(16, 185, 129, 52 if self._dark else 42))
-            glow.setColorAt(1.0, QColor(16, 185, 129, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(glow))
-            p.drawEllipse(QPointF(cx, cy), w * 0.5, h * 0.5)
-        elif connecting:
-            glow = QRadialGradient(QPointF(cx, cy), w * 0.5)
-            glow.setColorAt(0.55, QColor(245, 158, 11, 42))
-            glow.setColorAt(1.0, QColor(245, 158, 11, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(glow))
-            p.drawEllipse(QPointF(cx, cy), w * 0.5, h * 0.5)
+        p.translate(cx, cy)
+        p.scale(self._scale, self._scale)
+        p.translate(-cx, -cy)
 
         # Outer ring
-        ring_r = 71.0
+        ring_r = 84.0
         ring_fill = QColor("#171A22") if self._dark else QColor("#FFFFFF")
-        if active:
-            ring_border = QColor("#10B981")
-        elif connecting:
-            ring_border = QColor("#F59E0B")
-        else:
-            ring_border = QColor("#363D4E" if self._hover else "#2A3040") if self._dark else QColor("#9CA3AF" if self._hover else "#D1D5DB")
-
         p.setBrush(QBrush(ring_fill))
-        p.setPen(QPen(ring_border, 2.4))
+        p.setPen(QPen(self._c_ring, 2.8))
         p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
 
+        # Connecting spinner sweep arc on outer ring
+        if self._state == "connecting":
+            spin_pen = QPen(QColor("#FBBF24"), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(spin_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            spin_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
+            p.drawArc(spin_rect, int(-self._spin * 16), 95 * 16)
+
         # Inner circle
-        inner_r = 59.0
-        if self._dark:
-            inner_fill = QColor("#232836" if self._hover else "#1D212C") if active else QColor("#1B1F29" if self._hover else "#12151C")
-        else:
-            inner_fill = QColor("#1E222B" if self._hover else "#111318")
+        inner_r = 71.0
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(inner_fill))
+        p.setBrush(QBrush(self._c_inner))
         p.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
 
         # Vector power icon
-        if active:
-            glyph_color = QColor("#10B981")
-        elif connecting:
-            glyph_color = QColor("#F59E0B")
-        else:
-            glyph_color = QColor("#E5E7EB" if self._hover else "#9CA3AF")
-
-        g_pen = QPen(glyph_color, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        g_pen = QPen(self._c_glyph, 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setPen(g_pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        arc_r = 16.5
-        arc_rect = QRectF(cx - arc_r, cy - arc_r + 1.0, arc_r * 2.0, arc_r * 2.0)
-        # Qt angles are 1/16 degree, 0 = 3 o'clock, counter-clockwise; leave gap at top (90 deg +/- 38 deg)
+        arc_r = 21.0
+        arc_rect = QRectF(cx - arc_r, cy - arc_r + 1.5, arc_r * 2.0, arc_r * 2.0)
         p.drawArc(arc_rect, (90 + 38) * 16, (360 - 76) * 16)
-        p.drawLine(QPointF(cx, cy - arc_r - 3.5), QPointF(cx, cy - 1.5))
+        p.drawLine(QPointF(cx, cy - arc_r - 4.5), QPointF(cx, cy - 1.5))
         p.end()
 
 
-class StatusDot(QWidget):
+class SwissSegmentedControl(QFrame):
+    """Two-option segmented switch with a smoothly sliding pill indicator."""
+
+    mode_selected = pyqtSignal(str)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._color = QColor("#9CA3AF")
-        self.setFixedSize(8, 8)
+        self._dark = False
+        self._mode = "local"
+        self._pill_pos = 0.0  # 0.0 = local, 1.0 = online
+        self.setObjectName("SegCard")
 
-    def set_color(self, hex_color: str) -> None:
-        self._color = QColor(hex_color)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(5, 5, 5, 5)
+        lay.setSpacing(4)
+
+        self.btn_local = QPushButton("Локальный")
+        self.btn_local.setObjectName("SegBtn")
+        self.btn_local.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_local.clicked.connect(lambda: self.mode_selected.emit("local"))
+
+        self.btn_online = QPushButton("Онлайн")
+        self.btn_online.setObjectName("SegBtn")
+        self.btn_online.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_online.clicked.connect(lambda: self.mode_selected.emit("online"))
+
+        lay.addWidget(self.btn_local, 1)
+        lay.addWidget(self.btn_online, 1)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(210)
+        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._anim.valueChanged.connect(self._on_pos)
+
+    def _on_pos(self, v: Any) -> None:
+        self._pill_pos = float(v)
+        self._sync_text_colors()
         self.update()
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = dark
+        self._sync_text_colors()
+        self.update()
+
+    def set_mode(self, mode: str, animate: bool = True) -> None:
+        self._mode = mode
+        target = 1.0 if mode == "online" else 0.0
+        if animate and self.isVisible():
+            self._anim.stop()
+            self._anim.setStartValue(self._pill_pos)
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._anim.stop()
+            self._pill_pos = target
+            self._sync_text_colors()
+            self.update()
+
+    def _sync_text_colors(self) -> None:
+        active_c = QColor("#111318") if self._dark else QColor("#FFFFFF")
+        muted_c = QColor("#8B93A6") if self._dark else QColor("#6B7280")
+        c_local = _lerp_color(active_c, muted_c, self._pill_pos)
+        c_online = _lerp_color(muted_c, active_c, self._pill_pos)
+        self.btn_local.setStyleSheet(f"background: transparent; border: none; color: {c_local.name()};")
+        self.btn_online.setStyleSheet(f"background: transparent; border: none; color: {c_online.name()};")
 
     def paintEvent(self, event: Any) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(self._color))
-        p.drawEllipse(QRectF(0.5, 0.5, 7.0, 7.0))
+        w, h = float(self.width()), float(self.height())
+        card_bg = QColor("#161922") if self._dark else QColor("#FFFFFF")
+        card_bd = QColor("#242936") if self._dark else QColor("#E5E7EB")
+        p.setBrush(QBrush(card_bg))
+        p.setPen(QPen(card_bd, 1.0))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 14.0, 14.0)
+
+        pad = 5.0
+        gap = 4.0
+        pill_w = (w - pad * 2.0 - gap) * 0.5
+        pill_h = h - pad * 2.0
+        if pill_w > 2.0 and pill_h > 2.0:
+            x = pad + self._pill_pos * (pill_w + gap)
+            pill_bg = QColor("#F4F6FA") if self._dark else QColor("#111318")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(pill_bg))
+            p.drawRoundedRect(QRectF(x, pad, pill_w, pill_h), 10.0, 10.0)
+        p.end()
+
+
+class SwissCheckBox(QCheckBox):
+    """Swiss Clean checkbox with smooth emerald fill transition and crisp vector checkmark."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._t = 0.0
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(150)
+        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._anim.valueChanged.connect(self._on_t)
+        self.toggled.connect(self._on_toggled)
+
+    def _on_t(self, v: Any) -> None:
+        self._t = float(v)
+        self.update()
+
+    def _on_toggled(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        if self.isVisible():
+            self._anim.stop()
+            self._anim.setStartValue(self._t)
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._anim.stop()
+            self._t = target
+            self.update()
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(sh.width() + 6, max(sh.height(), 22))
+
+    def paintEvent(self, event: Any) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        h = float(self.height())
+        box = 16.0
+        bx = 1.0
+        by = (h - box) * 0.5
+        rect = QRectF(bx, by, box, box)
+
+        # Detect light/dark from text palette
+        text_col = self.palette().windowText().color()
+        is_dark = text_col.lightness() > 140
+        off_bg = QColor("#0E1015") if is_dark else QColor("#FFFFFF")
+        off_bd = QColor("#2F3648") if is_dark else QColor("#D1D5DB")
+        on_col = QColor("#10B981")
+
+        fill = _lerp_color(off_bg, on_col, self._t)
+        border = _lerp_color(off_bd, on_col, self._t)
+        p.setBrush(QBrush(fill))
+        p.setPen(QPen(border, 1.2))
+        p.drawRoundedRect(rect, 5.0, 5.0)
+
+        if self._t > 0.05:
+            ck = QColor(255, 255, 255, int(255 * self._t))
+            pen = QPen(ck, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawLine(QPointF(bx + 4.0, by + 8.3), QPointF(bx + 6.9, by + 11.2))
+            p.drawLine(QPointF(bx + 6.9, by + 11.2), QPointF(bx + 12.2, by + 5.2))
+
+        p.setPen(QPen(text_col))
+        p.setFont(self.font())
+        text_rect = QRectF(bx + box + 8.0, 0.0, float(self.width()) - (bx + box + 8.0), h)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
         p.end()
 
 
@@ -645,13 +1031,13 @@ class ServerSettingsDialog(QDialog):
         form.addRow("Токен:", self.in_token)
 
         opts_row = QHBoxLayout()
-        self.chk_show = QCheckBox("Показать токен")
+        self.chk_show = SwissCheckBox("Показать токен")
         self.chk_show.toggled.connect(
             lambda checked: self.in_token.setEchoMode(
                 QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
             )
         )
-        self.chk_tls = QCheckBox("TLS")
+        self.chk_tls = SwissCheckBox("TLS")
         self.chk_tls.setChecked(cfg.use_tls)
         opts_row.addWidget(self.chk_show)
         opts_row.addSpacing(12)
@@ -694,17 +1080,17 @@ class ServerSettingsDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(6)
-        self.chk_chatgpt = QCheckBox("ChatGPT / OpenAI")
+        self.chk_chatgpt = SwissCheckBox("ChatGPT / OpenAI")
         self.chk_chatgpt.setChecked(cfg.enable_chatgpt)
-        self.chk_claude = QCheckBox("Claude / Anthropic")
+        self.chk_claude = SwissCheckBox("Claude / Anthropic")
         self.chk_claude.setChecked(cfg.enable_claude)
-        self.chk_instagram = QCheckBox("Instagram")
+        self.chk_instagram = SwissCheckBox("Instagram")
         self.chk_instagram.setChecked(cfg.enable_instagram)
-        self.chk_telegram = QCheckBox("Telegram")
+        self.chk_telegram = SwissCheckBox("Telegram")
         self.chk_telegram.setChecked(cfg.enable_telegram)
-        self.chk_discord = QCheckBox("Discord")
+        self.chk_discord = SwissCheckBox("Discord")
         self.chk_discord.setChecked(cfg.enable_discord_tcp)
-        self.chk_books = QCheckBox("Flibusta / ntc.party")
+        self.chk_books = SwissCheckBox("Flibusta / ntc.party")
         self.chk_books.setChecked(cfg.enable_books_forums)
 
         grid.addWidget(self.chk_chatgpt, 0, 0)
@@ -738,6 +1124,18 @@ class ServerSettingsDialog(QDialog):
         btns.addWidget(btn_cancel)
         btns.addWidget(btn_save)
         lay.addLayout(btns)
+        self._fade_anim: QPropertyAnimation | None = None
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.setWindowOpacity(0.0)
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(170)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._fade_anim = anim
+        anim.start()
 
     def _fill_public_helper(self) -> None:
         self.in_eu.setText(PUBLIC_EU_ENDPOINT)
@@ -857,6 +1255,8 @@ class QuicBrasletWindow(QMainWindow):
         self._available_update: UpdateInfo | None = None
         self._notified_update_ver: str = ""
         self._update_dlg: UpdateProgressDialog | None = None
+        self._log_open = False
+        self._height_anim: QVariantAnimation | None = None
 
         self.signals = EngineSignals()
         self.signals.log_line.connect(self._append_log)
@@ -869,9 +1269,9 @@ class QuicBrasletWindow(QMainWindow):
 
         self._build_ui()
         self._build_tray()
-        self._apply_theme()
-        self._refresh_mode_ui()
-        self._refresh_state_ui()
+        self._apply_theme(animate=False)
+        self._refresh_mode_ui(animate=False)
+        self._refresh_state_ui(animate=False)
 
         self.stat_timer = QTimer(self)
         self.stat_timer.setInterval(750)
@@ -900,28 +1300,16 @@ class QuicBrasletWindow(QMainWindow):
         hdr.addWidget(lbl_title)
         hdr.addStretch()
 
-        self.btn_theme = QPushButton()
-        self.btn_theme.setObjectName("IconBtn")
-        self.btn_theme.setFixedSize(34, 34)
-        self.btn_theme.setIconSize(QSize(16, 16))
+        self.btn_theme = AnimatedIconButton("moon")
         self.btn_theme.setToolTip("Сменить тему")
-        self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_theme.clicked.connect(self._toggle_theme)
 
-        self.btn_log_toggle = QPushButton()
-        self.btn_log_toggle.setObjectName("IconBtn")
-        self.btn_log_toggle.setFixedSize(34, 34)
-        self.btn_log_toggle.setIconSize(QSize(16, 16))
+        self.btn_log_toggle = AnimatedIconButton("terminal")
         self.btn_log_toggle.setToolTip("Журнал")
-        self.btn_log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_log_toggle.clicked.connect(self._toggle_log)
 
-        self.btn_settings = QPushButton()
-        self.btn_settings.setObjectName("IconBtn")
-        self.btn_settings.setFixedSize(34, 34)
-        self.btn_settings.setIconSize(QSize(16, 16))
+        self.btn_settings = AnimatedIconButton("sliders")
         self.btn_settings.setToolTip("Настройки")
-        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.clicked.connect(self._open_settings)
 
         hdr.addWidget(self.btn_theme)
@@ -946,28 +1334,15 @@ class QuicBrasletWindow(QMainWindow):
         self.update_banner.setVisible(False)
         main.addWidget(self.update_banner)
 
-        # Center Hero: Power button + Status pill + Timer
+        # Center Hero: Large power button + Timer only
         main.addStretch(1)
         hero = QVBoxLayout()
-        hero.setSpacing(12)
+        hero.setSpacing(14)
         hero.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
         self.btn_power = SwissPowerButton()
         self.btn_power.clicked.connect(self._toggle_connection)
         hero.addWidget(self.btn_power, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self.status_pill = QFrame()
-        self.status_pill.setObjectName("StatusPill")
-        self.status_pill.setFixedHeight(28)
-        sp_lay = QHBoxLayout(self.status_pill)
-        sp_lay.setContentsMargins(12, 0, 13, 0)
-        sp_lay.setSpacing(7)
-        self.status_dot = StatusDot()
-        self.lbl_status = QLabel("Отключён")
-        self.lbl_status.setObjectName("StatusPillText")
-        sp_lay.addWidget(self.status_dot)
-        sp_lay.addWidget(self.lbl_status)
-        hero.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.lbl_timer = QLabel("00:00:00")
         self.lbl_timer.setObjectName("TimerLabel")
@@ -977,26 +1352,12 @@ class QuicBrasletWindow(QMainWindow):
         main.addLayout(hero)
         main.addStretch(1)
 
-        # Bottom Card 1: Clean Local | Online segmented switch
-        seg_card = QFrame()
-        seg_card.setObjectName("SegCard")
-        seg_lay = QHBoxLayout(seg_card)
-        seg_lay.setContentsMargins(5, 5, 5, 5)
-        seg_lay.setSpacing(4)
-
-        self.btn_local = QPushButton("Локальный")
-        self.btn_local.setObjectName("SegBtn")
-        self.btn_local.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_local.clicked.connect(lambda: self._select_mode("local"))
-
-        self.btn_online = QPushButton("Онлайн")
-        self.btn_online.setObjectName("SegBtn")
-        self.btn_online.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_online.clicked.connect(lambda: self._select_mode("online"))
-
-        seg_lay.addWidget(self.btn_local, 1)
-        seg_lay.addWidget(self.btn_online, 1)
-        main.addWidget(seg_card)
+        # Bottom Card 1: Clean Local | Online sliding pill segmented switch
+        self.seg_control = SwissSegmentedControl()
+        self.seg_control.mode_selected.connect(self._select_mode)
+        self.btn_local = self.seg_control.btn_local
+        self.btn_online = self.seg_control.btn_online
+        main.addWidget(self.seg_control)
 
         # Bottom Card 2: Single-line compact stats + clickable version
         mini_bar = QFrame()
@@ -1096,24 +1457,20 @@ class QuicBrasletWindow(QMainWindow):
     def _toggle_theme(self) -> None:
         self.cfg.theme = "light" if self._is_dark() else "dark"
         save_config(self.cfg)
-        self._apply_theme()
-        self._refresh_state_ui()
+        self.btn_theme.trigger_pop(45.0)
+        self._apply_theme(animate=True)
+        self._refresh_state_ui(animate=True)
 
-    def _apply_theme(self) -> None:
+    def _apply_theme(self, animate: bool = True) -> None:
         dark = self._is_dark()
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(DARK_STYLESHEET if dark else LIGHT_STYLESHEET)
-        ic_color = "#D1D5DB" if dark else "#374151"
-        ic_active = "#111318" if dark else "#FFFFFF"
-        self.btn_theme.setIcon(_make_vector_icon("sun" if dark else "moon", ic_color))
-        self.btn_settings.setIcon(_make_vector_icon("sliders", ic_color))
-        log_open = self.log_wrap.isVisible()
-        self.btn_log_toggle.setProperty("active", "true" if log_open else "false")
-        self.btn_log_toggle.style().unpolish(self.btn_log_toggle)
-        self.btn_log_toggle.style().polish(self.btn_log_toggle)
-        self.btn_log_toggle.setIcon(_make_vector_icon("terminal", ic_active if log_open else ic_color))
-        self.btn_power.set_visual_state(self.state, dark)
+        self.btn_theme.set_icon_state("sun" if dark else "moon", dark, active=False)
+        self.btn_settings.set_icon_state("sliders", dark, active=False)
+        self.btn_log_toggle.set_icon_state("terminal", dark, active=self._log_open)
+        self.seg_control.set_dark(dark)
+        self.btn_power.set_visual_state(self.state, dark, animate=animate)
         self._update_metrics_labels(self.engine.get_stats() if (self.engine and self.state in ("local", "online")) else None)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -1139,19 +1496,62 @@ class QuicBrasletWindow(QMainWindow):
         self.activateWindow()
         self.raise_()
 
-    def _recalc_height(self) -> None:
+    def _target_height(self) -> int:
         h = 492
         if self.update_banner.isVisible():
             h += 54
-        if self.log_wrap.isVisible():
+        if self._log_open:
             h += 204
-        self.setFixedHeight(h)
+        return h
+
+    def _recalc_height(self, animate: bool = False) -> None:
+        target = self._target_height()
+        if not animate or not self.isVisible():
+            if self._height_anim is not None:
+                self._height_anim.stop()
+            self.log_wrap.setVisible(self._log_open)
+            self.log_wrap.setMaximumHeight(204 if self._log_open else 0)
+            self.setFixedHeight(target)
+            return
+
+        start_h = self.height()
+        if self._height_anim is not None:
+            self._height_anim.stop()
+        if self._log_open:
+            self.log_wrap.setMaximumHeight(0)
+            self.log_wrap.setVisible(True)
+
+        base_h = target - (204 if self._log_open else 0)
+        anim = QVariantAnimation(self)
+        anim.setDuration(220)
+        anim.setStartValue(float(start_h))
+        anim.setEndValue(float(target))
+        anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+
+        def _step(val: Any) -> None:
+            cur = int(round(float(val)))
+            self.setFixedHeight(cur)
+            drawer_h = max(0, min(204, cur - base_h))
+            self.log_wrap.setMaximumHeight(drawer_h)
+
+        def _done() -> None:
+            self.setFixedHeight(target)
+            if not self._log_open:
+                self.log_wrap.setVisible(False)
+                self.log_wrap.setMaximumHeight(0)
+            else:
+                self.log_wrap.setMaximumHeight(204)
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(_done)
+        self._height_anim = anim
+        anim.start()
 
     def _toggle_log(self) -> None:
-        vis = not self.log_wrap.isVisible()
-        self.log_wrap.setVisible(vis)
-        self._apply_theme()
-        self._recalc_height()
+        self._log_open = not self._log_open
+        self.btn_log_toggle.trigger_pop(12.0)
+        self._apply_theme(animate=False)
+        self._recalc_height(animate=True)
 
     def _copy_log(self) -> None:
         cb = QApplication.clipboard()
@@ -1299,52 +1699,40 @@ class QuicBrasletWindow(QMainWindow):
                     return
             QTimer.singleShot(250, self._start_engine)
 
-    def _refresh_mode_ui(self) -> None:
-        mode = self.cfg.mode
-        self.btn_online.setProperty("selected", "true" if mode == "online" else "false")
-        self.btn_local.setProperty("selected", "true" if mode == "local" else "false")
-        for b in (self.btn_online, self.btn_local):
-            b.style().unpolish(b)
-            b.style().polish(b)
+    def _refresh_mode_ui(self, animate: bool = True) -> None:
+        self.seg_control.set_mode(self.cfg.mode, animate=animate)
         self._update_metrics_labels(
             self.engine.get_stats() if (self.engine and self.state in ("local", "online")) else None
         )
 
-    def _refresh_state_ui(self) -> None:
-        self.btn_power.set_visual_state(self.state, self._is_dark())
+    def _refresh_state_ui(self, animate: bool = True) -> None:
+        self.btn_power.set_visual_state(self.state, self._is_dark(), animate=animate)
         icon = make_qicon(self.state)
         self.tray.setIcon(icon)
         self.setWindowIcon(icon)
 
         if self.state == "off":
-            pill_state = "off"
+            timer_state = "off"
             self.btn_power.setEnabled(True)
-            self.status_dot.set_color("#9CA3AF")
-            self.lbl_status.setText("Отключён")
             self.lbl_timer.setText("00:00:00")
             self.act_toggle.setText("Включить")
             self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Отключён")
         elif self.state == "connecting":
-            pill_state = "connecting"
+            timer_state = "connecting"
             self.btn_power.setEnabled(False)
-            self.status_dot.set_color("#F59E0B")
-            self.lbl_status.setText("Запуск...")
             self.lbl_timer.setText("...")
             self.act_toggle.setText("Запуск...")
             self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - Запуск")
         else:
-            pill_state = "active"
+            timer_state = "active"
             self.btn_power.setEnabled(True)
-            self.status_dot.set_color("#10B981")
-            self.lbl_status.setText("Включён")
             self.act_toggle.setText("Выключить")
             mode_label = "Онлайн" if self.state == "online" else "Локальный"
             self.tray.setToolTip(f"{APP_TITLE} v{APP_VERSION} - {mode_label}")
 
-        for w in (self.status_pill, self.lbl_status):
-            w.setProperty("state", pill_state)
-            w.style().unpolish(w)
-            w.style().polish(w)
+        self.lbl_timer.setProperty("state", timer_state)
+        self.lbl_timer.style().unpolish(self.lbl_timer)
+        self.lbl_timer.style().polish(self.lbl_timer)
 
     def _toggle_connection(self) -> None:
         if self.state == "off":
@@ -1406,7 +1794,7 @@ class QuicBrasletWindow(QMainWindow):
         self.engine = None
         self.state = "off"
         self._refresh_state_ui()
-        if not self.log_wrap.isVisible():
+        if not self._log_open:
             self._toggle_log()
         QMessageBox.critical(self, f"{APP_TITLE} - Ошибка", err)
 
@@ -1444,6 +1832,7 @@ class QuicBrasletWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._quitting or self.state == "off":
+            self.btn_power.stop_animations()
             self._stop_engine()
             self.tray.hide()
             event.accept()
@@ -1453,6 +1842,7 @@ class QuicBrasletWindow(QMainWindow):
 
     def quit_app(self) -> None:
         self._quitting = True
+        self.btn_power.stop_animations()
         self._stop_engine()
         self.tray.hide()
         QApplication.quit()

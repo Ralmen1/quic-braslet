@@ -80,7 +80,7 @@ data class BrasletConfig(
             "deepl.com", "grammarly.com", "miro.com", "intel.com",
             "open.spotify.com", "spotify.com", "netflix.com", "canva.com",
             "notion.so", "proton.me", "protonmail.com",
-            "rutor.info", "nyaa.si", "flibusta.is", "ntc.party",
+            "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si", "flibusta.is", "ntc.party",
             "telegra.ph", "web.whatsapp.com", "whatsapp.net",
             "7tv.app", "tuta.com", "hetzner.com", "zona.media"
         )
