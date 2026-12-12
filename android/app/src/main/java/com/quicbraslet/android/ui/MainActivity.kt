@@ -60,7 +60,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 private class SwissPowerButtonView(context: Context) : View(context) {
-    private var state: Int = RuntimeStats.STATE_OFF
+    private var state: String = RuntimeStats.STATE_OFF
     private var isDark: Boolean = false
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -79,7 +79,7 @@ private class SwissPowerButtonView(context: Context) : View(context) {
         isFocusable = true
     }
 
-    fun setVisualState(newState: Int, dark: Boolean) {
+    fun setVisualState(newState: String, dark: Boolean) {
         if (state != newState || isDark != dark) {
             state = newState
             isDark = dark
