@@ -75,6 +75,9 @@ def test_local_paws_and_sni_split() -> None:
     assert sni == "rutracker.org" and eng.is_local_tcp_bypass(sni)
     assert not eng.is_local_tcp_bypass("ya.ru")
     assert not eng.is_local_tcp_bypass("www.google.com")
+    assert not eng.is_local_tcp_bypass("www.twitch.tv")
+    assert not eng.is_local_tcp_bypass("b9950f208a3a.j.cloudfront.hls.ttvnw.net")
+    assert not eng.is_local_tcp_bypass("static-cdn.jtvnw.net")
 
     ip_id = [100]
     pkts = eng.build_paws_fake_and_sni_split_packets(orig, ihl, p_thl, payload, sni, sni_mid, lambda: ip_id.__setitem__(0, ip_id[0] + 1) or ip_id[0])

@@ -109,6 +109,15 @@ GOOGLE_SEARCH_BYPASS_SKIP = (
     "clients2.google.com",
 )
 
+# Unblocked high-throughput streaming/CDN domains harmed by PAWS fake retransmits (keep 100% native IPv4/IPv6/QUIC)
+DIRECT_PASSTHROUGH_SUFFIXES = (
+    "twitch.tv",
+    "ttvnw.net",
+    "jtvnw.net",
+    "twitchcdn.net",
+    "live-video.net",
+)
+
 
 def resolve_windivert_dll() -> Path:
     candidates: list[Path] = []
@@ -170,7 +179,7 @@ def is_managed_domain(
 
 def is_local_tcp_bypass(sni: str) -> bool:
     h = sni.lower().rstrip(".")
-    if not h or is_ru_excluded(h) or h in GOOGLE_SEARCH_BYPASS_SKIP:
+    if not h or is_ru_excluded(h) or h in GOOGLE_SEARCH_BYPASS_SKIP or domain_matches(h, DIRECT_PASSTHROUGH_SUFFIXES):
         return False
     return True
 

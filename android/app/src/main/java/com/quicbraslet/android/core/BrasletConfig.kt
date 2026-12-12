@@ -78,7 +78,8 @@ data class BrasletConfig(
             "open.spotify.com", "spotify.com", "netflix.com", "canva.com",
             "notion.so", "proton.me", "protonmail.com",
             "rutor.info", "nyaa.si", "flibusta.is", "ntc.party",
-            "telegra.ph", "web.whatsapp.com", "whatsapp.net"
+            "telegra.ph", "web.whatsapp.com", "whatsapp.net",
+            "7tv.app", "tuta.com", "hetzner.com", "zona.media"
         )
         val SERVICE_INSTAGRAM = listOf(
             "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "fbsbx.com"
@@ -176,6 +177,11 @@ object DomainRouter {
         "www.google.com", "google.com", "clients1.google.com", "clients2.google.com"
     )
 
+    // Unblocked streaming/CDN domains (Twitch video/chat/CDN) that run fastest 100% natively without DPI split
+    val DIRECT_PASSTHROUGH_SUFFIXES = listOf(
+        "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "live-video.net"
+    )
+
     // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB
     val META_NO_OOB_SUFFIXES = listOf(
         "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com",
@@ -225,7 +231,7 @@ object DomainRouter {
 
     fun isLocalTcpBypass(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
-        if (h.isEmpty() || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP) return false
+        if (h.isEmpty() || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP || domainMatches(h, DIRECT_PASSTHROUGH_SUFFIXES)) return false
         return true
     }
 
@@ -240,9 +246,9 @@ object DomainRouter {
 
     fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
 
-    /** Match official Telegram Messenger IPv4 datacenter CIDRs (excluding standalone HTTPS-only telegra.ph 149.154.164.13). */
+    /** Match official Telegram Messenger IPv4 datacenter CIDRs (excluding HTTPS-only web hosts telegra.ph & t.me/telegram.org). */
     fun isTelegramDcIp(ip: String): Boolean {
-        if (ip == "149.154.164.13") return false
+        if (ip == "149.154.164.13" || ip == "149.154.167.99") return false
         val parts = ip.split(".")
         if (parts.size != 4) return false
         val a = parts[0].toIntOrNull() ?: return false

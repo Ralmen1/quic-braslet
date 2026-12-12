@@ -60,6 +60,10 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "telegra.ph",
         "web.whatsapp.com",
         "whatsapp.net",
+        "7tv.app",
+        "tuta.com",
+        "hetzner.com",
+        "zona.media",
     ),
     "instagram": (
         "instagram.com",
