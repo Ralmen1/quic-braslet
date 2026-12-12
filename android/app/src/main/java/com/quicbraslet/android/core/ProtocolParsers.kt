@@ -69,11 +69,18 @@ object TlsSniParser {
         if (labels.size >= 3 && labels[0].length >= 4) {
             cuts.add(sniStartInRecord + 2)
         }
-        // Cut 2: always break middle of the Second-Level Domain (e.g. "googlevideo", "fbcdn", "cdninstagram")
+        // Cut 2: always break middle of the registrable Second-Level Domain (e.g. "googlevideo", "fbcdn",
+        // "cdninstagram", "youtube", "googleapis", and "pclead" for 2-label TLDs like "*.co.uk" / "*.com.cn")
         if (labels.size >= 2) {
-            val sld = labels[labels.size - 2]
-            val tld = labels.last()
-            val sldStart = clean.length - tld.length - 1 - sld.length
+            val multiPartSld = labels.size >= 3 &&
+                labels.last().length == 2 &&
+                labels[labels.size - 2] in setOf("co", "com", "org", "net", "gov", "edu", "ac", "ne", "or")
+            val targetIdx = if (multiPartSld) labels.size - 3 else labels.size - 2
+            val sld = labels[targetIdx]
+            var sldStart = 0
+            for (i in 0 until targetIdx) {
+                sldStart += labels[i].length + 1
+            }
             if (sldStart >= 0 && sld.isNotEmpty()) {
                 val sldMid = sniStartInRecord + sldStart + maxOf(1, sld.length / 2)
                 if (cuts.isEmpty() || sldMid > cuts.last()) {
