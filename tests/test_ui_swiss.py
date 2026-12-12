@@ -421,11 +421,13 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             _process_events_ms(app, 80)
             ring_panel = win.sheet.current_page()
             assert isinstance(ring_panel, RingSettingsPanel)
-            a_before = win.phase_ctrl.angle
+            a_before = win.phase_ctrl.tick()
             ring_panel.sl_speed.setValue(20)
+            a_immediate = win.phase_ctrl.angle
+            assert _ang_diff(a_before, a_immediate) < 2.0, f"Ring jumped on speed change: {a_before} -> {a_immediate}"
             _process_events_ms(app, 40)
             a_after = win.phase_ctrl.angle
-            assert _ang_diff(a_before, a_after) < 10.0, f"Ring jumped on speed change: {a_before} -> {a_after}"
+            assert _ang_diff(a_immediate, a_after) < 10.0, f"Ring drifted unexpectedly: {a_immediate} -> {a_after}"
             win.sheet.force_close()
             _process_events_ms(app, 40)
 

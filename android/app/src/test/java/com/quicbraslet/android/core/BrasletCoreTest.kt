@@ -466,8 +466,8 @@ class BrasletCoreTest {
         val txt = RuntimeStats.getLogsText()
         assertFalse(txt.contains("dummy_android_secret_77"))
         assertTrue(txt.contains("[СКРЫТО]"))
-        assertEquals(1, RuntimeStats.getFilteredEntries(LogCategory.ERROR, "").size)
-        assertEquals(1, RuntimeStats.getFilteredEntries(null, "подключено").size)
+        assertEquals(1, RuntimeStats.getFilteredEntries("error", "").size)
+        assertEquals(1, RuntimeStats.getFilteredEntries("all", "подключено").size)
         RuntimeStats.clearLogs()
 
         // Error classification
