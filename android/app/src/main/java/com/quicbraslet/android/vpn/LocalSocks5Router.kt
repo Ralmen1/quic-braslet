@@ -10,6 +10,7 @@ import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.HelperRelayClient
 import com.quicbraslet.android.core.QuicInitialParser
 import com.quicbraslet.android.core.RuntimeStats
+import com.quicbraslet.android.core.TelegramWsBridge
 import com.quicbraslet.android.core.TlsSniParser
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -123,6 +124,7 @@ class LocalSocks5Router(
     private var euPort: Int = 8443
 
     fun start() {
+        TelegramWsBridge.clearDirectTgBlocked()
         if (config.mode == BrasletConfig.MODE_ONLINE) {
             val eu = DomainRouter.parseEndpoint(config.euEndpoint)
                 ?: throw IllegalStateException("Укажи адрес сервера-помощника в «Сайты и сервер».")
@@ -277,21 +279,44 @@ class LocalSocks5Router(
         var action = "INIT"
         var up: Socket? = null
         try {
-            // 1) LOCAL MODE (or server explicitly returned TCP_BRIDGE_DISABLED):
-            //    Always connect upstream FIRST before replying SOCKS5 OK (0x00), preserving honest TCP failover
-            //    (Telegram dns_config) + proven TLS Record Split + OOB on both IPv4 & IPv6!
+            // 1) LOCAL MODE (or server explicitly returned TCP_BRIDGE_DISABLED, or Telegram on public helper):
+            //    Always connect upstream FIRST before replying SOCKS5 OK (0x00), preserving honest TCP failover.
+            //    For Telegram DC IPs when carrier blocks AS62041 at TCP SYN -> transparently switch to Zero-VPS
+            //    Cloudflare WebSocket (/apiws) bridge!
             val isTg = DomainRouter.isTelegramDcIp(dstHost) || (isIpv6 && DomainRouter.isTelegramDcIpv6(dstHost))
             if (config.mode == BrasletConfig.MODE_LOCAL || tcpBridgeDisabled || (isPublicHelper && isTg)) {
-                val connectTimeoutMs = if (isTg) 2500 else 5000
+                if (isTg && config.enableTelegram && TelegramWsBridge.isDirectTgKnownBlocked()) {
+                    out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                    if (seenLogs.add("tgws:active")) {
+                        RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
+                    }
+                    TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
+                    return
+                }
+                val connectTimeoutMs = if (isTg) 1500 else 5000
                 up = Socket()
                 protectSocket(up)
                 up.tcpNoDelay = true
                 try {
                     up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
+                    if (isTg) TelegramWsBridge.clearDirectTgBlocked()
                 } catch (e: Exception) {
                     if (dbg) {
                         val ms = System.currentTimeMillis() - t0
                         RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer tg=$isTg ${ms}ms): ${errStr(e)}")
+                    }
+                    if (isTg && config.enableTelegram) {
+                        try { up.close() } catch (_: Exception) {}
+                        up = null
+                        TelegramWsBridge.markDirectTgBlocked()
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                        out.flush()
+                        if (seenLogs.add("tgws:active")) {
+                            RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
+                        }
+                        TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
+                        return
                     }
                     try {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))

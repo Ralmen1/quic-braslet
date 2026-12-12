@@ -216,6 +216,43 @@ class BrasletCoreTest {
         RuntimeStats.clearLogs()
     }
 
+    @Test
+    fun testTelegramWsBridgeObf2AndDcInference() {
+        assertEquals(1, TelegramWsBridge.inferDcFromIp("149.154.175.54"))
+        assertEquals(2, TelegramWsBridge.inferDcFromIp("149.154.167.41"))
+        assertEquals(3, TelegramWsBridge.inferDcFromIp("149.154.175.211"))
+        assertEquals(4, TelegramWsBridge.inferDcFromIp("149.154.167.91"))
+        assertEquals(5, TelegramWsBridge.inferDcFromIp("91.108.56.130"))
+        assertEquals(1, TelegramWsBridge.inferDcFromIp("2001:b28:f23d:f001::7"))
+        assertEquals(2, TelegramWsBridge.inferDcFromIp("2001:67c:4e8:f002::a"))
+        assertEquals(4, TelegramWsBridge.inferDcFromIp("2001:67c:4e8:f004::9"))
+        assertEquals(5, TelegramWsBridge.inferDcFromIp("2001:b28:f23f:f005::a"))
+
+        assertTrue(TelegramWsBridge.decodeCfDomain("virkgj.com").endsWith(".co.uk"))
+
+        // Build a synthetic direct Obfuscated2 64B init (Intermediate 0xEEEEEEEE, dc_idx=0)
+        val rnd = ByteArray(64) { i -> (i * 7 + 11).toByte() }
+        rnd[0] = 0x42
+        val key = rnd.copyOfRange(8, 40)
+        val iv = rnd.copyOfRange(40, 56)
+        val enc = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding")
+        enc.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"), javax.crypto.spec.IvParameterSpec(iv))
+        val ks = enc.update(rnd)
+        val tailPlain = byteArrayOf(0xEE.toByte(), 0xEE.toByte(), 0xEE.toByte(), 0xEE.toByte(), 0x00, 0x00, 0x12, 0x34)
+        val initPkt = rnd.copyOf()
+        for (i in 0 until 8) {
+            initPkt[56 + i] = ((tailPlain[i].toInt() and 0xFF) xor (ks[56 + i].toInt() and 0xFF) xor (rnd[56 + i].toInt() and 0xFF)).toByte()
+        }
+        val parsed = TelegramWsBridge.parseDirectObf2Init(initPkt, "149.154.167.41")
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.dcId)
+        assertEquals(0xEEEEEEEE.toInt(), parsed.protoTag)
+
+        // TLS ClientHello must NOT be parsed as Obfuscated2
+        val tlsRec = buildMinimalTlsClientHelloRecord("t.me")
+        assertNull(TelegramWsBridge.parseDirectObf2Init(tlsRec, "149.154.167.99"))
+    }
+
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
         val hb = host.toByteArray(Charsets.US_ASCII)
         val sniExt = ByteArrayOutputStream().apply {
