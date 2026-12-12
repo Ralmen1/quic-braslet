@@ -6,7 +6,7 @@ import threading
 import uuid
 from typing import Any, Callable
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -151,6 +151,7 @@ class SheetOverlay(QWidget):
         super().__init__(parent)
         self._palette = get_palette_fallback()
         self._stack: list[BaseSheetPage] = []
+        self._syncing_geo = False
         self.hide()
 
         outer = QVBoxLayout(self)
@@ -219,16 +220,35 @@ class SheetOverlay(QWidget):
         p.fillRect(self.rect(), col)
 
     def sync_geometry(self) -> None:
+        if self._syncing_geo:
+            return
         par = self.parentWidget()
         if par is None:
             return
-        self.setGeometry(0, 0, par.width(), par.height())
-        max_card_h = max(300, int(par.height() * 0.88))
-        self._card.setMaximumHeight(max_card_h)
-        top = self.current_page()
-        if top is not None:
-            inner_w = max(240, par.width() - 40)
-            top.setMaximumWidth(inner_w)
+        self._syncing_geo = True
+        try:
+            self.setGeometry(0, 0, par.width(), par.height())
+            max_card_h = max(240, int(par.height() * 0.88))
+            self._card.setMaximumHeight(max_card_h)
+            top = self.current_page()
+            if top is not None:
+                inner_w = max(240, par.width() - 40)
+                top.setMinimumWidth(inner_w)
+                top.setMaximumWidth(inner_w)
+                if top.layout() is not None:
+                    top.layout().activate()
+                pref_h = top.heightForWidth(inner_w) if top.hasHeightForWidth() else top.sizeHint().height()
+                if pref_h <= 0:
+                    pref_h = top.sizeHint().height()
+                max_scroll_h = max(160, max_card_h - 76)
+                self._scroll.setFixedHeight(min(pref_h + 8, max_scroll_h))
+        finally:
+            self._syncing_geo = False
+
+    def eventFilter(self, obj: object, event: object) -> bool:
+        if obj is self.current_page() and event is not None and event.type() == QEvent.Type.LayoutRequest:  # type: ignore[attr-defined]
+            self.sync_geometry()
+        return super().eventFilter(obj, event)  # type: ignore[arg-type]
 
     def open_root(self, page: BaseSheetPage) -> None:
         self._clear_stack()
@@ -271,6 +291,7 @@ class SheetOverlay(QWidget):
             old_w.setParent(None)
             old_w.deleteLater()
         self._scroll.setWidget(top)
+        top.installEventFilter(self)
         top.show()
         self.sync_geometry()
         self.page_changed.emit()
@@ -347,6 +368,7 @@ class SettingsMenuPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         prof = cfg.active_profile()
         tls_lbl = "TLS" if prof.effective_use_tls() else "TCP"
@@ -442,6 +464,7 @@ class ServersPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         top_row = QHBoxLayout()
         self._lbl_hdr = QLabel('Профили для «Онлайн»')
@@ -704,6 +727,7 @@ class ProfileEditorPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 2)
         lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self._field_labels: list[QLabel] = []
         self._err_labels: dict[str, QLabel] = {}
@@ -977,6 +1001,7 @@ class ServicesPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 2)
         lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         specs = [
             ("enable_chatgpt", "ChatGPT / OpenAI", cfg.enable_chatgpt),
@@ -1090,6 +1115,7 @@ class RingSettingsPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         prev_row = QHBoxLayout()
         prev_row.setSpacing(14)
@@ -1234,6 +1260,7 @@ class DisplaySettingsPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         specs = [
             ("Светлая тема", cfg.theme == "light", lambda v: self._on_changed({"theme": "light" if v else "dark"})),
@@ -1286,6 +1313,7 @@ class NotificationsSettingsPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 2)
         lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         specs = [
             ("Подключение", cfg.notify_connect, lambda v: self._on_changed({"notify_connect": v})),
@@ -1340,6 +1368,7 @@ class AboutPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         top = QHBoxLayout()
         self._lbl_app = QLabel(APP_TITLE)
@@ -1349,7 +1378,7 @@ class AboutPanel(BaseSheetPage):
         lay.addLayout(top)
 
         self._lbl_desc = QLabel(
-            "Обновление проверяет подпись и SHA-256 архива по SHA256SUMS.txt перед установкой."
+            "Обновление проверяет SHA-256 архива по SHA256SUMS.txt перед установкой."
         )
         self._lbl_desc.setWordWrap(True)
         lay.addWidget(self._lbl_desc)
@@ -1571,6 +1600,7 @@ class StatsPanel(BaseSheetPage):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
         lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self._chart_card = QFrame()
         self._chart_card.setObjectName("StatsChartCard")

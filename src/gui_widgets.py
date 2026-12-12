@@ -284,7 +284,7 @@ class IconBoxButton(QPushButton):
         self._scale = 1.0
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setFlat(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
