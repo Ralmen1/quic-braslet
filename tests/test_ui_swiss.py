@@ -349,6 +349,11 @@ class _FakeEngine:
 
 
 def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
+    # Verify real Windows entry point main.py imports cleanly (prevents run_gui ImportError in frozen EXE)
+    import main as app_entry
+
+    assert callable(app_entry.run_gui)
+
     app = _setup_qt_offscreen()
     from src import gui as gui_mod
     from src.gui_panels import ProfileEditorPanel, RingSettingsPanel, ServersPanel

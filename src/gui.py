@@ -1287,7 +1287,7 @@ class QuicBrasletWindow(QMainWindow):
 _ORIG_LOAD_CONFIG = load_config
 
 
-def main() -> int:
+def run_gui() -> int:
     mutex = None
     if sys.platform == "win32":
         mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
@@ -1304,5 +1304,8 @@ def main() -> int:
     return rc
 
 
+main = run_gui
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_gui())
