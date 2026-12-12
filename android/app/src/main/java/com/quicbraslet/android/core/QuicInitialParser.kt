@@ -128,8 +128,16 @@ object QuicInitialParser {
                     var ranges = rc.first.toInt()
                     var ok = true
                     while (ranges > 0) {
-                        val gap = decodeVarInt(pt, pos, n) ?: run { ok = false; break }
-                        val len = decodeVarInt(pt, gap.second, n) ?: run { ok = false; break }
+                        val gap = decodeVarInt(pt, pos, n)
+                        if (gap == null) {
+                            ok = false
+                            break
+                        }
+                        val len = decodeVarInt(pt, gap.second, n)
+                        if (len == null) {
+                            ok = false
+                            break
+                        }
                         pos = len.second
                         ranges--
                     }
