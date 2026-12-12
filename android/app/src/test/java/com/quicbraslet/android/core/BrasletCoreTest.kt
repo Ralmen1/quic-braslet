@@ -48,6 +48,7 @@ class BrasletCoreTest {
         assertTrue(DomainRouter.domainMatches("deepl.com", defaultCfg.activePublicAiDomains()))
         assertTrue(DomainRouter.domainMatches("rutor.info", defaultCfg.activePublicAiDomains()))
         assertTrue(DomainRouter.domainMatches("telegra.ph", defaultCfg.activePublicAiDomains()))
+        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", defaultCfg.activePublicAiDomains()))
 
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:67c:4e8:f002:0:0:0:a"))
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:067c:04e8:f004::a"))
@@ -261,6 +262,56 @@ class BrasletCoreTest {
         // TLS ClientHello must NOT be parsed as Obfuscated2
         val tlsRec = buildMinimalTlsClientHelloRecord("t.me")
         assertNull(TelegramWsBridge.parseDirectObf2Init(tlsRec, "149.154.167.99"))
+
+        // Clean Cloudflare Anycast fallback pool & Google IPv4 detector
+        assertTrue(TelegramWsBridge.CF_ANYCAST_FALLBACK_IPS.size >= 5)
+        assertTrue(TelegramWsBridge.CF_ANYCAST_FALLBACK_IPS.contains("104.18.2.2"))
+        assertTrue(DomainRouter.isGoogleIpv4("172.217.116.4"))
+        assertTrue(DomainRouter.isGoogleIpv4("142.251.156.4"))
+        assertFalse(DomainRouter.isGoogleIpv4("178.176.159.141"))
+        assertFalse(DomainRouter.isGoogleIpv4("104.18.2.2"))
+
+        // TlsClientHelloSplitSocket must buffer Conscrypt's fragmented 5-byte TLS record header + body
+        // and split across the SNI into multiple valid TLS Plaintext records
+        val captured = ByteArrayOutputStream()
+        val fakeSock = object : java.net.Socket() {
+            override fun getOutputStream(): java.io.OutputStream = captured
+            override fun sendUrgentData(data: Int) {}
+        }
+        val splitSock = TelegramWsBridge.TlsClientHelloSplitSocket(fakeSock, useOob = false, sleepMs = 0L)
+        val cfHello = buildMinimalTlsClientHelloRecord("kws2.pclead.co.uk")
+        val splitOut = splitSock.getOutputStream()
+        // Simulate Android Conscrypt writing 5-byte TLS header separately, flushing, then writing body
+        splitOut.write(cfHello, 0, 5)
+        splitOut.flush()
+        assertEquals("Header-only write must be buffered until full ClientHello arrives", 0, captured.size())
+        splitOut.write(cfHello, 5, cfHello.size - 5)
+        splitOut.flush()
+        val wire = captured.toByteArray()
+        assertTrue("Split TLS records must add >=10 bytes of extra record headers", wire.size >= cfHello.size + 10)
+        // Parse every TLS record on the wire and verify reassembled ClientHello matches original & breaks SNI
+        val reassembled = ByteArrayOutputStream()
+        var pos = 0
+        var recCount = 0
+        while (pos + 5 <= wire.size) {
+            assertEquals(0x16.toByte(), wire[pos])
+            val rLen = ((wire[pos + 3].toInt() and 0xFF) shl 8) or (wire[pos + 4].toInt() and 0xFF)
+            assertTrue(pos + 5 + rLen <= wire.size)
+            val pieceStr = String(wire, pos + 5, rLen, Charsets.ISO_8859_1)
+            assertFalse("Split record leaked unbroken pclead SNI", pieceStr.contains("pclead"))
+            reassembled.write(wire, pos + 5, rLen)
+            pos += 5 + rLen
+            recCount++
+        }
+        assertEquals(wire.size, pos)
+        assertTrue("Expected >= 3 split TLS records for kws2.pclead.co.uk", recCount >= 3)
+        assertArrayEquals(cfHello.copyOfRange(5, cfHello.size), reassembled.toByteArray())
+
+        // Subsequent writes pass straight through untouched
+        val beforeTail = captured.size()
+        splitOut.write("TAIL".toByteArray(Charsets.US_ASCII))
+        splitOut.flush()
+        assertEquals(beforeTail + 4, captured.size())
     }
 
     @Test

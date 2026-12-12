@@ -77,6 +77,17 @@ def decode_cf_domain(enc: str) -> str:
 
 DEFAULT_CF_DOMAINS: tuple[str, ...] = tuple(decode_cf_domain(d) for d in _DEFAULT_ENCODED_CF_DOMAINS)
 
+# Clean Cloudflare Anycast IPv4 edge pool for carriers/hotspots that drop 104.21/172.67/188.114 on TCP:443
+CF_ANYCAST_FALLBACK_IPS: tuple[str, ...] = (
+    "104.18.2.2",
+    "162.159.135.42",
+    "172.64.155.1",
+    "104.18.0.1",
+    "104.19.192.1",
+    "104.18.32.7",
+    "162.159.136.234",
+)
+
 
 def is_telegram_dc_ipv4(ip: str) -> bool:
     if ip in TG_EXCLUDE_IPV4_HOSTS:
@@ -382,8 +393,10 @@ class TelegramWsServer:
         self._ipv6_blocked_until = 0.0
         self._cf_v6_blocked_until = 0.0
         self._cf_cooldown: dict[tuple[str, bool], float] = {}
+        self._dead_cf_ips: dict[str, float] = {}
         self._preferred_cf_domain: str | None = None
-        self._prefer_ws80 = False
+        self._preferred_cf_ip: str | None = None
+        self._prefer_ws80_until = 0.0
         self._seen_log: set[str] = set()
         self._active_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
@@ -626,6 +639,17 @@ class TelegramWsServer:
         if self._preferred_cf_domain and self._preferred_cf_domain in domains:
             domains.remove(self._preferred_cf_domain)
             domains.insert(0, self._preferred_cf_domain)
+
+        if now < self._prefer_ws80_until:
+            for dom in domains[:2]:
+                host = f"kws{dc_id}.{dom}"
+                res = self._try_connect_ws(host, use_tls=False)
+                if res is not None:
+                    s, prebuf, ip_lbl = res
+                    self._preferred_cf_domain = dom
+                    return s, prebuf, f"{host}:80@{ip_lbl}"
+            self._prefer_ws80_until = 0.0
+
         attempts = 0
         for dom in domains:
             if attempts >= 4:
@@ -637,11 +661,22 @@ class TelegramWsServer:
             attempts += 1
             res = self._try_connect_ws(host, use_tls=True)
             if res is not None:
-                s, prebuf = res
+                s, prebuf, ip_lbl = res
                 self._preferred_cf_domain = dom
                 self._cf_cooldown.pop(key, None)
-                return s, prebuf, f"{host}:443"
+                self._prefer_ws80_until = 0.0
+                return s, prebuf, f"{host}:443@{ip_lbl}"
             self._cf_cooldown[key] = time.monotonic() + 30.0
+
+        # Last-resort WS :80 fallback ONLY if all TLS :443 candidates fail (still carries E2E MTProto + Obfuscated2)
+        for dom in domains[:2]:
+            host = f"kws{dc_id}.{dom}"
+            res = self._try_connect_ws(host, use_tls=False)
+            if res is not None:
+                s, prebuf, ip_lbl = res
+                self._preferred_cf_domain = dom
+                self._prefer_ws80_until = time.monotonic() + 180.0
+                return s, prebuf, f"{host}:80@{ip_lbl}"
         return None
 
     def _count_tx(self, n: int) -> None:
@@ -652,34 +687,56 @@ class TelegramWsServer:
         self.total_bytes += n
         self.rx_bytes += n
 
-    def _try_connect_ws(self, host: str, use_tls: bool = True) -> tuple[socket.socket, bytearray] | None:
+    def _try_connect_ws(self, host: str, use_tls: bool = True) -> tuple[socket.socket, bytearray, str] | None:
         port = 443 if use_tls else 80
         try:
             infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
         except OSError:
-            return None
-        if not infos:
-            return None
+            infos = []
         v6_infos = [i for i in infos if i[0] == socket.AF_INET6]
         v4_infos = [i for i in infos if i[0] == socket.AF_INET]
 
         now = time.monotonic()
-        candidates: list[tuple[int, int, int, Any, bool]] = []
+        candidates: list[tuple[int, int, int, Any, bool, str]] = []
         if v6_infos and now >= self._cf_v6_blocked_until:
             fam, stype, proto, _, sa = v6_infos[0]
-            candidates.append((fam, stype, proto, sa, True))
-        if v4_infos:
-            fam, stype, proto, _, sa = v4_infos[0]
-            candidates.append((fam, stype, proto, sa, False))
+            candidates.append((fam, stype, proto, sa, True, str(sa[0])))
 
-        for fam, stype, proto, sa, is_v6 in candidates:
+        seen_v4: set[str] = set()
+
+        def _add_v4(ip_str: str | None) -> None:
+            if not ip_str or ip_str in seen_v4:
+                return
+            if use_tls and now < self._dead_cf_ips.get(ip_str, 0.0):
+                return
+            seen_v4.add(ip_str)
+            candidates.append((socket.AF_INET, socket.SOCK_STREAM, 0, (ip_str, port), False, ip_str))
+
+        if use_tls:
+            _add_v4(self._preferred_cf_ip)
+        for _fam, _stype, _proto, _, sa in v4_infos[:2]:
+            _add_v4(str(sa[0]))
+        if use_tls:
+            added = 0
+            for ip in CF_ANYCAST_FALLBACK_IPS:
+                if added >= 3:
+                    break
+                if ip not in seen_v4 and now >= self._dead_cf_ips.get(ip, 0.0):
+                    _add_v4(ip)
+                    added += 1
+        elif not seen_v4:
+            _add_v4(CF_ANYCAST_FALLBACK_IPS[0])
+
+        for fam, stype, proto, sa, is_v6, ip_lbl in candidates[:5]:
             raw: socket.socket | None = None
             sock: socket.socket | None = None
+            connected = False
             try:
                 raw = socket.socket(fam, stype, proto)
                 raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                raw.settimeout(2.0 if is_v6 else 3.0)
+                raw.settimeout(1.8 if is_v6 else 2.2)
                 raw.connect(sa)
+                connected = True
                 if use_tls:
                     sock = self._ssl_ctx.wrap_socket(raw, server_hostname=host)
                 else:
@@ -688,10 +745,17 @@ class TelegramWsServer:
                 if prebuf is None:
                     sock.close()
                     continue
-                return sock, prebuf
+                if use_tls and not is_v6:
+                    self._preferred_cf_ip = ip_lbl
+                    self._dead_cf_ips.pop(ip_lbl, None)
+                return sock, prebuf, ip_lbl
             except OSError:
                 if is_v6:
-                    self._cf_v6_blocked_until = time.monotonic() + 60.0
+                    self._cf_v6_blocked_until = time.monotonic() + 300.0
+                elif use_tls and not connected:
+                    self._dead_cf_ips[ip_lbl] = time.monotonic() + 300.0
+                    if self._preferred_cf_ip == ip_lbl:
+                        self._preferred_cf_ip = None
                 if sock is not None:
                     try:
                         sock.close()

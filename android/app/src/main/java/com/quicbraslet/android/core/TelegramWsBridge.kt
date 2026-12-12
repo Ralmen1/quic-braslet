@@ -64,8 +64,23 @@ object TelegramWsBridge {
         5 to "2001:b28:f23f:f005::a",
     )
 
+    // Clean Cloudflare Anycast IPv4 edge pool for carriers that blackhole free-tier 104.21/172.67/188.114 on TCP:443.
+    // Every IP below is an official Cloudflare Anycast edge serving full verified TLS 1.3 HTTPS certs for proxied zones.
+    internal val CF_ANYCAST_FALLBACK_IPS = listOf(
+        "104.18.2.2",
+        "162.159.135.42",
+        "172.64.155.1",
+        "104.18.0.1",
+        "104.19.192.1",
+        "104.18.32.7",
+        "162.159.136.234",
+    )
+
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val deadCfIps = ConcurrentHashMap<String, Long>()
     @Volatile private var preferredDomain: String? = null
+    @Volatile private var preferredCfIp: String? = null
+    @Volatile private var preferWs80UntilMs: Long = 0L
     @Volatile private var directTgBlockedUntilMs: Long = 0L
     @Volatile private var ipv6DcBlockedUntilMs: Long = 0L
     @Volatile private var cfV6BlockedUntilMs: Long = 0L
@@ -74,15 +89,31 @@ object TelegramWsBridge {
     fun isDirectTgKnownBlocked(): Boolean = System.currentTimeMillis() < directTgBlockedUntilMs
 
     fun markDirectTgBlocked() {
-        directTgBlockedUntilMs = System.currentTimeMillis() + 60_000L
+        directTgBlockedUntilMs = System.currentTimeMillis() + 300_000L
     }
 
     fun clearDirectTgBlocked() {
         directTgBlockedUntilMs = 0L
         ipv6DcBlockedUntilMs = 0L
         cfV6BlockedUntilMs = 0L
+        preferWs80UntilMs = 0L
+        preferredCfIp = null
         cooldownUntilMs.clear()
+        deadCfIps.clear()
         loggedDirectV6 = false
+    }
+
+    private fun isDeadCfIp(ip: String): Boolean {
+        val until = deadCfIps[ip] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        deadCfIps.remove(ip, until)
+        return false
+    }
+
+    private fun markDeadCfIp(ip: String) {
+        if (deadCfIps.size > 128) deadCfIps.clear()
+        deadCfIps[ip] = System.currentTimeMillis() + 300_000L
+        if (preferredCfIp == ip) preferredCfIp = null
     }
 
     fun decodeCfDomain(enc: String): String {
@@ -402,7 +433,7 @@ object TelegramWsBridge {
                     try { v6Sock.close() } catch (_: Exception) {}
                 }
             } else {
-                ipv6DcBlockedUntilMs = System.currentTimeMillis() + 60_000L
+                ipv6DcBlockedUntilMs = System.currentTimeMillis() + 300_000L
             }
         }
 
@@ -539,7 +570,23 @@ object TelegramWsBridge {
             if (d !in domains) domains.add(d)
         }
 
-        // Try up to 4 candidates over strict WSS TLS (never downgrade to plaintext ws://)
+        // Fast path if WSS :443 was already proven blocked on this carrier recently
+        if (now < preferWs80UntilMs) {
+            var ws80Attempts = 0
+            for (dom in domains) {
+                if (ws80Attempts >= 2) break
+                val host = "kws$dcId.$dom"
+                ws80Attempts++
+                val conn = tryConnectWs(host, useTls = false, protectSocket, cid, dbg)
+                if (conn != null) {
+                    preferredDomain = dom
+                    return conn
+                }
+            }
+            preferWs80UntilMs = 0L
+        }
+
+        // Phase 1 (Primary): Strict verified WSS TLS 1.3 (:443) across DNS + clean Cloudflare Anycast IPs
         var attempts = 0
         for (dom in domains) {
             if (attempts >= 4) break
@@ -548,13 +595,29 @@ object TelegramWsBridge {
             val cdUntil = cooldownUntilMs[cdKey]
             if (cdUntil != null && now < cdUntil) continue
             attempts++
-            val conn = tryConnectWs(host, true, protectSocket, cid, dbg)
+            val conn = tryConnectWs(host, useTls = true, protectSocket, cid, dbg)
             if (conn != null) {
                 preferredDomain = dom
                 cooldownUntilMs.remove(cdKey)
+                preferWs80UntilMs = 0L
                 return conn
             } else {
                 cooldownUntilMs[cdKey] = System.currentTimeMillis() + 30_000L
+            }
+        }
+
+        // Phase 2 (Last-resort fallback ONLY if all TLS :443 endpoints failed on this carrier):
+        // WS :80 carries Telegram's already end-to-end encrypted MTProto 2.0 + Obfuscated2 stream.
+        var ws80Attempts = 0
+        for (dom in domains) {
+            if (ws80Attempts >= 2) break
+            val host = "kws$dcId.$dom"
+            ws80Attempts++
+            val conn = tryConnectWs(host, useTls = false, protectSocket, cid, dbg)
+            if (conn != null) {
+                preferredDomain = dom
+                preferWs80UntilMs = System.currentTimeMillis() + 180_000L
+                return conn
             }
         }
         return null
@@ -562,55 +625,95 @@ object TelegramWsBridge {
 
     /**
      * Wraps a connected TCP Socket so the very first TLS ClientHello record written by SSLSocket
-     * is split into two valid TLS records (bypassing SNI-based DPI drops on Cloudflare IPv4 :443)
-     * while preserving full TLS 1.3 + HTTPS certificate/hostname verification.
+     * is buffered across fragmented writes (Android Conscrypt frequently writes the 5-byte TLS
+     * record header separately!) and split across the SNI into multiple valid RFC 5246/8446 TLS
+     * records (+ optional TCP OOB byte), while preserving full TLS 1.3 + HTTPS cert verification.
      */
-    private class TlsClientHelloSplitSocket(private val delegate: Socket) : Socket() {
+    internal class TlsClientHelloSplitSocket(
+        private val delegate: Socket,
+        private val useOob: Boolean = true,
+        private val sleepMs: Long = 4L,
+    ) : Socket() {
         private val splitOut: OutputStream = object : FilterOutputStream(delegate.getOutputStream()) {
             private var didSplit = false
+            private val pending = ByteArrayOutputStream(2048)
+            private var expectedTotal = -1
+
+            private fun emitRawAndFinish(data: ByteArray) {
+                didSplit = true
+                pending.reset()
+                out.write(data)
+                out.flush()
+            }
+
+            private fun tryFlushSplit() {
+                val cur = pending.toByteArray()
+                if (cur.isEmpty()) return
+                if ((cur[0].toInt() and 0xFF) != 0x16) {
+                    emitRawAndFinish(cur)
+                    return
+                }
+                if (cur.size < 5) return
+                if ((cur[1].toInt() and 0xFF) != 0x03 || (cur[2].toInt() and 0xFF) !in 0x00..0x04) {
+                    emitRawAndFinish(cur)
+                    return
+                }
+                if (expectedTotal < 0) {
+                    val recLen = ((cur[3].toInt() and 0xFF) shl 8) or (cur[4].toInt() and 0xFF)
+                    if (recLen < 8 || 5 + recLen > 16384) {
+                        emitRawAndFinish(cur)
+                        return
+                    }
+                    expectedTotal = 5 + recLen
+                }
+                if (cur.size < expectedTotal) return
+
+                didSplit = true
+                pending.reset()
+                val parsed = TlsSniParser.parseTlsRecord(cur, expectedTotal)
+                val cuts = parsed?.splitOffsets
+                    ?: listOf(5 + minOf(maxOf(2, (expectedTotal - 5) / 3), expectedTotal - 7))
+                val recs = TlsSniParser.splitTlsRecordMulti(cur, cuts)
+                if (recs != null && recs.size >= 2) {
+                    for ((i, rec) in recs.withIndex()) {
+                        out.write(rec)
+                        out.flush()
+                        if (i == 0 && useOob) {
+                            try { delegate.sendUrgentData(0x61) } catch (_: Exception) {}
+                        }
+                        if (i < recs.size - 1 && sleepMs > 0L) {
+                            try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+                        }
+                    }
+                } else {
+                    out.write(cur)
+                    out.flush()
+                }
+            }
 
             override fun write(b: Int) {
-                out.write(b)
+                if (didSplit) {
+                    out.write(b)
+                    return
+                }
+                pending.write(b)
+                tryFlushSplit()
             }
 
             override fun write(b: ByteArray, off: Int, len: Int) {
-                if (!didSplit && len >= 12 &&
-                    (b[off].toInt() and 0xFF) == 0x16 &&
-                    (b[off + 1].toInt() and 0xFF) == 0x03
-                ) {
-                    val recLen = ((b[off + 3].toInt() and 0xFF) shl 8) or (b[off + 4].toInt() and 0xFF)
-                    if (recLen >= 8 && 5 + recLen <= len) {
-                        didSplit = true
-                        val verHi = b[off + 1]
-                        val verLo = b[off + 2]
-                        val splitAt = minOf(maxOf(2, recLen / 3), recLen - 2)
-                        val rem = recLen - splitAt
-                        val r1 = ByteArray(5 + splitAt)
-                        r1[0] = 0x16; r1[1] = verHi; r1[2] = verLo
-                        r1[3] = ((splitAt ushr 8) and 0xFF).toByte()
-                        r1[4] = (splitAt and 0xFF).toByte()
-                        System.arraycopy(b, off + 5, r1, 5, splitAt)
-
-                        val r2 = ByteArray(5 + rem)
-                        r2[0] = 0x16; r2[1] = verHi; r2[2] = verLo
-                        r2[3] = ((rem ushr 8) and 0xFF).toByte()
-                        r2[4] = (rem and 0xFF).toByte()
-                        System.arraycopy(b, off + 5 + splitAt, r2, 5, rem)
-
-                        out.write(r1)
-                        out.flush()
-                        try { Thread.sleep(3) } catch (_: InterruptedException) {}
-                        out.write(r2)
-                        val trailing = len - (5 + recLen)
-                        if (trailing > 0) {
-                            out.write(b, off + 5 + recLen, trailing)
-                        }
-                        out.flush()
-                        return
-                    }
+                if (len <= 0) return
+                if (didSplit) {
+                    out.write(b, off, len)
+                    return
                 }
-                didSplit = true
-                out.write(b, off, len)
+                pending.write(b, off, len)
+                tryFlushSplit()
+            }
+
+            override fun flush() {
+                if (didSplit) {
+                    out.flush()
+                }
             }
         }
 
@@ -648,25 +751,76 @@ object TelegramWsBridge {
             InetAddress.getAllByName(host).toList()
         } catch (e: Exception) {
             if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] DNS err $host: ${e.javaClass.simpleName}:${e.message}")
-            return null
+            emptyList()
         }
         val now = System.currentTimeMillis()
         val v6 = allAddrs.firstOrNull { it is Inet6Address }
-        val v4 = allAddrs.firstOrNull { it is Inet4Address }
 
         // Prefer Cloudflare IPv6 first (much less throttled by TSPU on dual-stack networks)
         if (v6 != null && now >= cfV6BlockedUntilMs) {
-            val connV6 = tryConnectWsAddr(host, v6, port, useTls, splitTls = false, protectSocket, cid, dbg)
+            val connV6 = tryConnectWsAddr(host, v6, port, useTls, splitTls = false, useOob = false, protectSocket, cid, dbg)
             if (connV6 != null) return connV6
-            cfV6BlockedUntilMs = System.currentTimeMillis() + 60_000L
+            cfV6BlockedUntilMs = System.currentTimeMillis() + 300_000L
         }
-        if (v4 != null) {
-            // On IPv4 :443, split TLS ClientHello into 2 TLS records to evade SNI DPI drops on 104.21.x.x
-            if (useTls) {
-                val connSplit = tryConnectWsAddr(host, v4, port, useTls = true, splitTls = true, protectSocket, cid, dbg)
-                if (connSplit != null) return connSplit
+
+        // Build ordered IPv4 candidate list: cached working CF IP -> non-dead DNS IPv4s -> clean Anycast IPv4 edges
+        val v4Targets = ArrayList<InetAddress>(6)
+        val seenIp = HashSet<String>()
+        fun addIpStr(ipStr: String?) {
+            if (ipStr.isNullOrBlank() || !seenIp.add(ipStr)) return
+            if (useTls && isDeadCfIp(ipStr)) return
+            try {
+                v4Targets.add(InetAddress.getByName(ipStr))
+            } catch (_: Exception) {}
+        }
+
+        if (useTls) {
+            addIpStr(preferredCfIp)
+        }
+        for (a in allAddrs) {
+            if (a is Inet4Address) {
+                addIpStr(a.hostAddress)
             }
-            return tryConnectWsAddr(host, v4, port, useTls, splitTls = false, protectSocket, cid, dbg)
+        }
+        if (useTls) {
+            var addedFallback = 0
+            for (ip in CF_ANYCAST_FALLBACK_IPS) {
+                if (addedFallback >= 3) break
+                if (ip !in seenIp && !isDeadCfIp(ip)) {
+                    addIpStr(ip)
+                    addedFallback++
+                }
+            }
+        } else if (v4Targets.isEmpty()) {
+            addIpStr(CF_ANYCAST_FALLBACK_IPS.first())
+        }
+
+        for (target in v4Targets.take(4)) {
+            val ipStr = target.hostAddress ?: continue
+            if (useTls) {
+                val (connOob, connectFailed) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = true, protectSocket, cid, dbg)
+                if (connOob != null) {
+                    preferredCfIp = ipStr
+                    deadCfIps.remove(ipStr)
+                    return connOob
+                }
+                if (connectFailed) {
+                    markDeadCfIp(ipStr)
+                    continue
+                }
+                val (connNoOob, connectFailed2) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = false, protectSocket, cid, dbg)
+                if (connNoOob != null) {
+                    preferredCfIp = ipStr
+                    deadCfIps.remove(ipStr)
+                    return connNoOob
+                }
+                if (connectFailed2) {
+                    markDeadCfIp(ipStr)
+                }
+            } else {
+                val conn80 = tryConnectWsAddr(host, target, port, useTls = false, splitTls = false, useOob = false, protectSocket, cid, dbg)
+                if (conn80 != null) return conn80
+            }
         }
         return null
     }
@@ -677,30 +831,46 @@ object TelegramWsBridge {
         port: Int,
         useTls: Boolean,
         splitTls: Boolean,
+        useOob: Boolean,
         protectSocket: (Socket) -> Boolean,
         cid: Int,
         dbg: Boolean,
-    ): WsConn? {
+    ): WsConn? = tryConnectWsAddrDetailed(host, resolved, port, useTls, splitTls, useOob, protectSocket, cid, dbg).first
+
+    private fun tryConnectWsAddrDetailed(
+        host: String,
+        resolved: InetAddress,
+        port: Int,
+        useTls: Boolean,
+        splitTls: Boolean,
+        useOob: Boolean,
+        protectSocket: (Socket) -> Boolean,
+        cid: Int,
+        dbg: Boolean,
+    ): Pair<WsConn?, Boolean> {
         var raw: Socket? = null
         var sock: Socket? = null
+        var connected = false
         val ipTag = if (resolved is Inet6Address) "v6" else "v4"
+        val ipStr = resolved.hostAddress ?: "?"
         try {
             raw = Socket()
             protectSocket(raw)
             raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(resolved, port), if (resolved is Inet6Address) 2000 else 2500)
+            raw.connect(InetSocketAddress(resolved, port), if (resolved is Inet6Address) 1600 else 1800)
+            connected = true
             sock = if (useTls) {
                 val sf = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val baseSock: Socket = if (splitTls) TlsClientHelloSplitSocket(raw) else raw
+                val baseSock: Socket = if (splitTls) TlsClientHelloSplitSocket(raw, useOob = useOob) else raw
                 val ssl = sf.createSocket(baseSock, host, port, true) as SSLSocket
-                ssl.soTimeout = 3000
+                ssl.soTimeout = 2200
                 val params = ssl.sslParameters
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 ssl.sslParameters = params
                 ssl.startHandshake()
                 ssl
             } else {
-                raw.soTimeout = 3000
+                raw.soTimeout = 2200
                 raw
             }
             val keyBytes = ByteArray(16)
@@ -737,17 +907,17 @@ object TelegramWsBridge {
                 }
             }
             if (!statusLine.contains(" 101 ") || !upgradeOk || !acceptOk) {
-                if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS fail $host ($ipTag split=$splitTls): status=$statusLine upg=$upgradeOk acc=$acceptOk")
+                if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS fail $host@$ipStr ($ipTag split=$splitTls oob=$useOob): status=$statusLine upg=$upgradeOk acc=$acceptOk")
                 try { sock.close() } catch (_: Exception) {}
-                return null
+                return null to false
             }
             sock.soTimeout = 0
-            return WsConn(sock, inp, out, "$host:$port($ipTag)")
+            return WsConn(sock, inp, out, "$host:$port@$ipStr($ipTag)") to false
         } catch (e: Exception) {
-            if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS err $host ($ipTag tls=$useTls split=$splitTls): ${e.javaClass.simpleName}:${e.message}")
+            if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] WS err $host@$ipStr ($ipTag tls=$useTls split=$splitTls oob=$useOob): ${e.javaClass.simpleName}:${e.message}")
             try { sock?.close() } catch (_: Exception) {}
             try { raw?.close() } catch (_: Exception) {}
-            return null
+            return null to !connected
         }
     }
 

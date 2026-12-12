@@ -451,6 +451,7 @@ def test_windows_telegram_ws_bridge_and_reflection() -> None:
     # TLS ClientHello must not parse as Obfuscated2
     assert tg.parse_direct_obf2_init(b"\x16\x03\x01\x00\x80" + b"\x00" * 64, "149.154.167.99") is None
     assert not tg.is_telegram_dc_ipv4("149.154.167.99")
+    assert len(tg.CF_ANYCAST_FALLBACK_IPS) >= 5 and "104.18.2.2" in tg.CF_ANYCAST_FALLBACK_IPS
     print("[PASS] 11/12 Windows Telegram DC matching, Obfuscated2 & MTProto WS packet splitter")
 
 

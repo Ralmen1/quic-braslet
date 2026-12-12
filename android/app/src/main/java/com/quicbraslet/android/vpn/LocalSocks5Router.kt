@@ -17,6 +17,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -24,6 +25,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,10 +57,18 @@ class LocalSocks5Router(
     private val nextCid = AtomicInteger(1)
     private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
     private val strategyCache = ConcurrentHashMap<String, BypassStrategy>()
+    private val tlsRecOobWins = AtomicInteger(0)
+    private val fallbackWinDomains = ConcurrentHashMap<BypassStrategy, MutableSet<String>>()
+    private val deadIpv4UntilMs = ConcurrentHashMap<String, Long>()
+    private val healthyGoogleIpv4s = CopyOnWriteArrayList<String>()
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
 
     fun onNetworkChanged() {
         strategyCache.clear()
+        tlsRecOobWins.set(0)
+        fallbackWinDomains.clear()
+        deadIpv4UntilMs.clear()
+        healthyGoogleIpv4s.clear()
         lastFallbackWinner = null
         dnsCache.clear()
         seenDebugUdp.clear()
@@ -117,12 +127,73 @@ class LocalSocks5Router(
     }
 
     private enum class BypassStrategy {
-        TLSREC_OOB,     // Multi-record TLS split across subdomain+SLD + TCP OOB (fast Wi-Fi & Cloudflare)
-        DISOOB_MID,     // Non-root TCP Disorder (TTL=1 on part1) + OOB + TTL=64 on remaining parts
-        TLSREC_DISOOB,  // Multi-record TLS split + Disorder (TTL=1 on rec1) + OOB + TTL=64 on rec2..N
-        DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) + TTL=64 on remaining parts (no OOB)
-        TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + subdomain/SLD cuts
-        TLSREC_NO_OOB,  // Clean multi-record TLS split across subdomain+SLD without OOB
+        TLSREC_OOB,     // Multi-record TLS split across subdomain+SLD + TCP OOB (safe, no TTL=1)
+        TLSREC_NO_OOB,  // Clean multi-record TLS split across subdomain+SLD without OOB (safe, no TTL=1)
+        TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + subdomain/SLD cuts (safe, no TTL=1)
+        DISOOB_MID,     // Non-root TCP Disorder (TTL=1 on part1) + OOB (last resort; some carriers ban TTL=1)
+        TLSREC_DISOOB,  // Multi-record TLS split + Disorder (TTL=1 on rec1) + OOB (last resort)
+        DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) without OOB (last resort)
+    }
+
+    private fun isDisorderStrategy(strat: BypassStrategy): Boolean =
+        strat == BypassStrategy.DISOOB_MID ||
+            strat == BypassStrategy.TLSREC_DISOOB ||
+            strat == BypassStrategy.DISORDER_MID
+
+    private fun isDeadIpv4(ip: String): Boolean {
+        val until = deadIpv4UntilMs[ip] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        deadIpv4UntilMs.remove(ip, until)
+        return false
+    }
+
+    private fun markDeadIpv4(ip: String, ttlMs: Long = 90_000L) {
+        if (ip.contains(':')) return
+        if (deadIpv4UntilMs.size > 512) deadIpv4UntilMs.clear()
+        deadIpv4UntilMs[ip] = System.currentTimeMillis() + ttlMs
+        healthyGoogleIpv4s.remove(ip)
+    }
+
+    private fun recordHealthyGoogleIpv4(ip: String) {
+        if (ip.contains(':') || !DomainRouter.isGoogleIpv4(ip)) return
+        deadIpv4UntilMs.remove(ip)
+        if (ip !in healthyGoogleIpv4s) {
+            if (ip.startsWith("142.251.") || ip.startsWith("142.250.")) {
+                healthyGoogleIpv4s.add(0, ip)
+            } else {
+                healthyGoogleIpv4s.add(ip)
+            }
+            while (healthyGoogleIpv4s.size > 12) {
+                try { healthyGoogleIpv4s.removeAt(healthyGoogleIpv4s.size - 1) } catch (_: Exception) { break }
+            }
+        }
+    }
+
+    private fun pickAlternateGoogleIpv4(sni: String, tried: Set<String>): String? {
+        for (ip in healthyGoogleIpv4s) {
+            if (ip !in tried && !isDeadIpv4(ip)) return ip
+        }
+        val hostsToResolve = listOf(sni, "www.youtube.com", "redirector.googlevideo.com", "i.ytimg.com")
+        val fallbackPool = ArrayList<String>(8)
+        for (h in hostsToResolve) {
+            val addrs = try {
+                InetAddress.getAllByName(h)
+            } catch (_: Exception) {
+                continue
+            }
+            for (a in addrs) {
+                if (a is Inet4Address) {
+                    val ip = a.hostAddress ?: continue
+                    if (ip in tried || isDeadIpv4(ip) || !DomainRouter.isGoogleIpv4(ip)) continue
+                    if (ip.startsWith("142.251.") || ip.startsWith("142.250.")) {
+                        return ip
+                    }
+                    if (ip !in fallbackPool) fallbackPool.add(ip)
+                }
+            }
+            if (fallbackPool.isNotEmpty() && h != sni) break
+        }
+        return fallbackPool.firstOrNull()
     }
 
     private fun strategyKey(sni: String): String {
@@ -375,36 +446,62 @@ class LocalSocks5Router(
                     TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
                     return
                 }
-                val connectTimeoutMs = if (isTg) 1500 else 5000
-                up = Socket()
-                if (!trackSocket(up)) return
-                protectSocket(up)
-                up.tcpNoDelay = true
-                try {
-                    up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
-                    if (isTg) TelegramWsBridge.clearDirectTgBlocked()
-                } catch (e: Exception) {
-                    if (dbg) {
-                        val ms = System.currentTimeMillis() - t0
-                        RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer tg=$isTg ${ms}ms): ${errStr(e)}")
-                    }
-                    if (isTg && config.enableTelegram) {
-                        untrackSocket(up)
-                        up = null
-                        TelegramWsBridge.markDirectTgBlocked()
-                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                        out.flush()
-                        if (addSeenLog("tgws:active")) {
-                            RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
-                        }
-                        TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
+                val isGoogleV4 = !isIpv6 && !isTg && dstPort == 443 && DomainRouter.isGoogleIpv4(dstHost)
+                val deadKnown = !isIpv6 && !isTg && dstPort == 443 && isDeadIpv4(dstHost)
+                var skipInitialConnect = false
+                if (deadKnown) {
+                    if (isGoogleV4) {
+                        skipInitialConnect = true
+                    } else {
+                        if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAST-FAIL dead-ip $dstHost:443 ($ipVer)")
+                        try {
+                            out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                            out.flush()
+                        } catch (_: Exception) {}
                         return
                     }
+                }
+                val connectTimeoutMs = if (isTg) 1500 else if (dstPort == 443) 2000 else 5000
+                if (!skipInitialConnect) {
+                    up = Socket()
+                    if (!trackSocket(up)) return
+                    protectSocket(up)
+                    up.tcpNoDelay = true
                     try {
-                        out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                        out.flush()
-                    } catch (_: Exception) {}
-                    return
+                        up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
+                        if (isTg) TelegramWsBridge.clearDirectTgBlocked()
+                    } catch (e: Exception) {
+                        if (dbg) {
+                            val ms = System.currentTimeMillis() - t0
+                            RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer tg=$isTg ${ms}ms): ${errStr(e)}")
+                        }
+                        if (isTg && config.enableTelegram) {
+                            untrackSocket(up)
+                            up = null
+                            TelegramWsBridge.markDirectTgBlocked()
+                            out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                            out.flush()
+                            if (addSeenLog("tgws:active")) {
+                                RuntimeStats.log("[TELEGRAM-WS] Прямой IP Telegram заблокирован -> прозрачный Cloudflare WebSocket (0 байт на сервере)")
+                            }
+                            TelegramWsBridge.bridgeDirectClient(cli, inp, out, dstHost, dstPort, protectSocket, cid, dbg)
+                            return
+                        }
+                        untrackSocket(up)
+                        up = null
+                        if (!isIpv6 && dstPort == 443) {
+                            markDeadIpv4(dstHost)
+                        }
+                        if (isGoogleV4) {
+                            skipInitialConnect = true
+                        } else {
+                            try {
+                                out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                                out.flush()
+                            } catch (_: Exception) {}
+                            return
+                        }
+                    }
                 }
                 val connMs = if (dbg) System.currentTimeMillis() - t0 else 0L
                 out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -416,7 +513,7 @@ class LocalSocks5Router(
                     if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] OPEN $dstHost:$dstPort ($ipVer) act=$action conn=${connMs}ms")
                     cli.soTimeout = 0
                     val ps = if (dbg) PipeStats() else null
-                    pipeBidirectional(cli, up, null, ps, captureRxHex = false)
+                    pipeBidirectional(cli, up!!, null, ps, captureRxHex = false)
                     if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                     return
                 }
@@ -430,6 +527,7 @@ class LocalSocks5Router(
                     return
                 }
                 if (firstBuf.isEmpty()) {
+                    if (up == null) return
                     action = "PASS-TIMEOUT-INIT"
                     if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] INIT-TIMEOUT $dstHost:443 ($ipVer) -> pass")
                     val ps = if (dbg) PipeStats() else null
@@ -439,7 +537,6 @@ class LocalSocks5Router(
                 }
 
                 val tls = TlsSniParser.parseTlsRecord(firstBuf)
-                val upOut = up.getOutputStream()
                 val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
                     label = tls.sni
@@ -468,6 +565,28 @@ class LocalSocks5Router(
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> ${res.second.name} (0 серверов)")
                     }
                 } else {
+                    if (up == null) {
+                        if (tls != null && !isIpv6 && DomainRouter.isGoogleAnycast(tls.sni)) {
+                            val alt = pickAlternateGoogleIpv4(tls.sni, setOf(dstHost))
+                            if (alt != null) {
+                                val ns = Socket()
+                                if (trackSocket(ns)) {
+                                    protectSocket(ns)
+                                    ns.tcpNoDelay = true
+                                    try {
+                                        ns.connect(InetSocketAddress(alt, dstPort), 2000)
+                                        up = ns
+                                        recordHealthyGoogleIpv4(alt)
+                                    } catch (_: Exception) {
+                                        markDeadIpv4(alt)
+                                        untrackSocket(ns)
+                                    }
+                                }
+                            }
+                        }
+                        if (up == null) return
+                    }
+                    val upOut = up.getOutputStream()
                     if (tls != null) {
                         label = tls.sni
                         action = "PASS-EXCL"
@@ -718,8 +837,8 @@ class LocalSocks5Router(
         val baseOrder = if (noOob) {
             listOf(
                 BypassStrategy.TLSREC_NO_OOB,
-                BypassStrategy.DISORDER_MID,
                 BypassStrategy.TCPSPLIT_HDR2,
+                BypassStrategy.DISORDER_MID,
                 BypassStrategy.TLSREC_OOB,
                 BypassStrategy.DISOOB_MID,
                 BypassStrategy.TLSREC_DISOOB,
@@ -728,61 +847,107 @@ class LocalSocks5Router(
             BypassStrategy.values().toList()
         }
         val candidates = ArrayList<BypassStrategy>(6)
-        strategyCache[key]?.let { candidates.add(it) }
+        strategyCache[key]?.let { cached ->
+            // Do not keep a disorder strategy cached ahead of safe strategies if TLSREC_OOB works on this network
+            if (!isDisorderStrategy(cached) || tlsRecOobWins.get() == 0) {
+                candidates.add(cached)
+            }
+        }
         lastFallbackWinner?.let { w ->
             val wIsOob = (w == BypassStrategy.TLSREC_OOB || w == BypassStrategy.DISOOB_MID || w == BypassStrategy.TLSREC_DISOOB)
-            if ((!noOob || !wIsOob) && w !in candidates) candidates.add(w)
+            val allowGlobal = !isDisorderStrategy(w) || tlsRecOobWins.get() == 0
+            if (allowGlobal && (!noOob || !wIsOob) && w !in candidates) candidates.add(w)
         }
         for (st in baseOrder) {
             if (st !in candidates) candidates.add(st)
         }
 
+        val isGoogleAnycastV4 = !isIpv6 && DomainRouter.isGoogleAnycast(sni)
+        val triedIps = LinkedHashSet<String>()
+        var activeDstHost = dstHost
+        if (initialUp == null && isGoogleAnycastV4 && isDeadIpv4(dstHost)) {
+            triedIps.add(dstHost)
+            val alt = pickAlternateGoogleIpv4(sni, triedIps)
+            if (alt != null) {
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni dead=$dstHost -> $alt")
+                activeDstHost = alt
+            }
+        }
+        triedIps.add(activeDstHost)
+
         val respBuf = ByteArray(16384)
         var currentUp = initialUp
+        var googleFailovers = 0
         for ((idx, strat) in candidates.withIndex()) {
             if (!running) break
-            val sock: Socket = if (idx == 0 && currentUp != null) {
+            var sock: Socket? = if (idx == 0 && currentUp != null) {
                 currentUp.also { currentUp = null }
             } else {
+                null
+            }
+            while (sock == null && running) {
                 val ns = Socket()
                 if (!trackSocket(ns)) break
                 protectSocket(ns)
                 ns.tcpNoDelay = true
                 try {
-                    ns.connect(InetSocketAddress(dstHost, dstPort), 2500)
+                    ns.connect(InetSocketAddress(activeDstHost, dstPort), 2000)
+                    sock = ns
                 } catch (e: Exception) {
                     untrackSocket(ns)
-                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($dstHost $ipVer) strat=$strat: ${errStr(e)}")
+                    if (!isIpv6) markDeadIpv4(activeDstHost)
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($activeDstHost $ipVer) strat=$strat: ${errStr(e)}")
+                    if (isGoogleAnycastV4 && googleFailovers < 3) {
+                        val alt = pickAlternateGoogleIpv4(sni, triedIps)
+                        if (alt != null) {
+                            googleFailovers++
+                            triedIps.add(alt)
+                            if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni ($activeDstHost -> $alt, try#$googleFailovers)")
+                            activeDstHost = alt
+                            continue
+                        }
+                    }
                     return null
                 }
-                ns
             }
+            val activeSock = sock ?: break
 
             try {
                 if (dbg) {
                     RuntimeStats.debug(
-                        "[DEV-TCP#$cid] TRY $sni ($dstHost $ipVer) strat=$strat ch=${firstBuf.size}B cuts=$splitOffsets"
+                        "[DEV-TCP#$cid] TRY $sni ($activeDstHost $ipVer) strat=$strat ch=${firstBuf.size}B cuts=$splitOffsets"
                     )
                 }
-                sendWithStrategy(sock, sock.getOutputStream(), firstBuf, splitOffsets, isIpv6, strat, cid)
-                val isDisorder = strat == BypassStrategy.DISORDER_MID ||
-                    strat == BypassStrategy.DISOOB_MID ||
-                    strat == BypassStrategy.TLSREC_DISOOB
-                sock.soTimeout = if (isDisorder) 1250 else 1000
-                val r = sock.getInputStream().read(respBuf)
+                sendWithStrategy(activeSock, activeSock.getOutputStream(), firstBuf, splitOffsets, isIpv6, strat, cid)
+                val isDisorder = isDisorderStrategy(strat)
+                activeSock.soTimeout = if (isDisorder) 1350 else 1500
+                val r = activeSock.getInputStream().read(respBuf)
                 // Require genuine TLS Handshake record (0x16 0x03 ..) so DPI HTTP 302 block pages or TLS Alerts are NEVER cached as winners!
                 val isTlsServerHello = r >= 5 &&
                     (respBuf[0].toInt() and 0xFF) == 0x16 &&
                     (respBuf[1].toInt() and 0xFF) == 0x03
                 if (isTlsServerHello) {
-                    sock.soTimeout = 0
+                    activeSock.soTimeout = 0
+                    if (isGoogleAnycastV4) recordHealthyGoogleIpv4(activeDstHost)
                     if (strategyCache.size > 512) strategyCache.clear()
                     val prev = strategyCache.put(key, strat)
-                    if (strat != BypassStrategy.TLSREC_OOB && !noOob) {
-                        lastFallbackWinner = strat
+                    if (strat == BypassStrategy.TLSREC_OOB) {
+                        tlsRecOobWins.incrementAndGet()
+                        // If a TTL=1 disorder strategy was promoted earlier, clear it once TLSREC_OOB is proven alive
+                        lastFallbackWinner?.let { w -> if (isDisorderStrategy(w)) lastFallbackWinner = null }
+                    } else if (!noOob) {
+                        if (!isDisorder) {
+                            lastFallbackWinner = strat
+                        } else if (tlsRecOobWins.get() == 0) {
+                            val doms = fallbackWinDomains.getOrPut(strat) { ConcurrentHashMap.newKeySet() }
+                            doms.add(key)
+                            if (doms.size >= 2) {
+                                lastFallbackWinner = strat
+                            }
+                        }
                     }
                     if (dbg && prev != strat) {
-                        RuntimeStats.debug("[DEV-TCP#$cid] WIN $sni ($ipVer) strat=$strat rx0=${hexPreview(respBuf, r, 7)} (${r}B)")
+                        RuntimeStats.debug("[DEV-TCP#$cid] WIN $sni ($activeDstHost $ipVer) strat=$strat rx0=${hexPreview(respBuf, r, 7)} (${r}B)")
                     }
                     if (ps != null) {
                         ps.firstRxAtMs = System.currentTimeMillis()
@@ -791,18 +956,18 @@ class LocalSocks5Router(
                     }
                     cliOut.write(respBuf, 0, r)
                     cliOut.flush()
-                    return sock to strat
+                    return activeSock to strat
                 }
                 val failReason = when {
                     r <= 0 -> "EOF($r)"
                     (respBuf[0].toInt() and 0xFF) == 0x15 -> "TLS-ALERT(${hexPreview(respBuf, r, 7)})"
                     else -> "NON-TLS(${hexPreview(respBuf, r, 7)})"
                 }
-                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=$failReason -> next")
-                untrackSocket(sock)
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $ipVer) strat=$strat reason=$failReason -> next")
+                untrackSocket(activeSock)
             } catch (e: Exception) {
-                if (dbg && running) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
-                untrackSocket(sock)
+                if (dbg && running) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
+                untrackSocket(activeSock)
             }
         }
         untrackSocket(currentUp)
@@ -1193,8 +1358,9 @@ class LocalSocks5Router(
             fl.directSock = null
             untrackDatagram(ds)
             if (fl.relayClosed || fl.relay.isClosed || isPublicHelper || tcpBridgeDisabled) {
-                // Relay is already closed or capped (64KB/15s) -> remove flow so future packets do not blackhole!
+                // Relay is already closed or capped (64KB/15s) -> remove flow & drop QUIC for this IP for 60s so app switches cleanly to TCP!
                 quicFlows.remove(fKey, fl)
+                localDropKeys[fKey] = System.currentTimeMillis()
                 if (!fl.relayClosed) {
                     fl.relay.closeFlow(fl.fid)
                     fl.relayClosed = true
@@ -1475,6 +1641,15 @@ class LocalSocks5Router(
                     val isLong = (payload[0].toInt() and 0x80) != 0
                     var fl = quicFlows[fKey]
                     if (fl == null) {
+                        val dropTs = localDropKeys[fKey]
+                        if (dropTs != null) {
+                            if (System.currentTimeMillis() - dropTs < 60_000L) {
+                                RuntimeStats.localQuicDrops.incrementAndGet()
+                                continue
+                            } else {
+                                localDropKeys.remove(fKey)
+                            }
+                        }
                         if (!isLong) {
                             if (isDebug() && addSeenDebugUdp("oq-short:$fKey")) {
                                 RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-short) $dstIp:443 hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")

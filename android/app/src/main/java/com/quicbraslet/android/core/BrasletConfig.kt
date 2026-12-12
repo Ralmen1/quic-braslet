@@ -184,6 +184,7 @@ data class BrasletConfig(
             out.add("challenges.cloudflare.com")
         }
         if (enableTelegram) out.add("telegra.ph")
+        out.add("youtubei.googleapis.com")
         out.addAll(SERVICE_GEO_UNBLOCK)
         return out
     }
@@ -739,6 +740,25 @@ object DomainRouter {
     fun isGoogleAnycast(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
         return domainMatches(h, GOOGLE_ANYCAST_SUFFIXES) && !h.contains("googlevideo.com")
+    }
+
+    /** Match Google Anycast IPv4 frontend subnets (used for SYN-blackhole failover on mobile carriers). */
+    fun isGoogleIpv4(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return when {
+            a == 172 && b == 217 -> true
+            a == 142 && (b == 250 || b == 251) -> true
+            a == 216 && b == 58 -> true
+            a == 64 && b == 233 -> true
+            a == 74 && b == 125 -> true
+            a == 209 && b == 85 -> true
+            a == 173 && b == 194 -> true
+            a == 108 && b == 177 -> true
+            else -> false
+        }
     }
 
     fun isPostHeaderVideo(host: String): Boolean = domainMatches(host, listOf("googlevideo.com"))
