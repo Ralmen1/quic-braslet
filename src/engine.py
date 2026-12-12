@@ -329,7 +329,14 @@ def parse_ipv4_tcp_tls(pkt: bytes) -> tuple[int, int, str, int, str, int, bytes,
     pos = payload.find(sni_bytes)
     if pos < 0:
         return None
-    sni_mid = pos + max(1, len(sni_bytes) // 2)
+    labels = sni.lower().rstrip(".").split(".")
+    if len(labels) >= 3 and labels[0] in ("youtubei", "instagram"):
+        sni_mid = pos + 2
+    elif len(labels) >= 2 and labels[-2]:
+        sld_start = len(sni_bytes) - len(labels[-1]) - 1 - len(labels[-2])
+        sni_mid = pos + max(1, sld_start + max(1, len(labels[-2]) // 2))
+    else:
+        sni_mid = pos + max(1, len(sni_bytes) // 2)
     src_ip = socket.inet_ntoa(pkt[12:16])
     dst_ip = socket.inet_ntoa(pkt[16:20])
     src_port, dst_port = struct.unpack("!HH", pkt[ihl : ihl + 4])

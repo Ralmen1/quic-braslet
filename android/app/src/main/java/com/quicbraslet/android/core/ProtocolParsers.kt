@@ -2,7 +2,11 @@ package com.quicbraslet.android.core
 
 import java.security.SecureRandom
 
-data class TlsSniResult(val sni: String, val sniMidOffset: Int)
+data class TlsSniResult(
+    val sni: String,
+    val sniMidOffset: Int,
+    val splitOffsets: List<Int> = listOf(sniMidOffset),
+)
 
 object TlsSniParser {
     /**
@@ -45,7 +49,38 @@ object TlsSniParser {
     }
 
     /**
-     * Parse a full TLS record (0x16 0x03 0x01..0x03 len[2] 0x01 ...) and find SNI + split offset.
+     * Compute smart SNI split offsets inside the TLS record so BOTH long subdomain keywords
+     * (e.g. "youtubei." / "instagram.") AND the second-level domain ("googlevideo", "fbcdn",
+     * "cdninstagram", "youtube", "googleapis") are broken in every segment/record.
+     */
+    fun computeSplitOffsets(sni: String, sniStartInRecord: Int): List<Int> {
+        val clean = sni.lowercase().trimEnd('.')
+        val labels = clean.split('.')
+        val cuts = ArrayList<Int>(2)
+        // Cut 1: break long leading subdomain label (e.g. "youtubei.googleapis.com" -> "yo"|"utubei...")
+        if (labels.size >= 3 && labels[0].length >= 4) {
+            cuts.add(sniStartInRecord + 2)
+        }
+        // Cut 2: always break middle of the Second-Level Domain (e.g. "googlevideo", "fbcdn", "cdninstagram")
+        if (labels.size >= 2) {
+            val sld = labels[labels.size - 2]
+            val tld = labels.last()
+            val sldStart = clean.length - tld.length - 1 - sld.length
+            if (sldStart >= 0 && sld.isNotEmpty()) {
+                val sldMid = sniStartInRecord + sldStart + maxOf(1, sld.length / 2)
+                if (cuts.isEmpty() || sldMid > cuts.last()) {
+                    cuts.add(sldMid)
+                }
+            }
+        }
+        if (cuts.isEmpty()) {
+            cuts.add(sniStartInRecord + maxOf(1, clean.length / 2))
+        }
+        return cuts
+    }
+
+    /**
+     * Parse a full TLS record (0x16 0x03 0x01..0x03 len[2] 0x01 ...) and find SNI + smart split offsets.
      */
     fun parseTlsRecord(record: ByteArray, length: Int = record.size): TlsSniResult? {
         if (length < 48 || (record[0].toInt() and 0xFF) != 0x16 || (record[5].toInt() and 0xFF) != 0x01) {
@@ -55,38 +90,58 @@ object TlsSniParser {
         val needle = sni.toByteArray(Charsets.US_ASCII)
         val idx = indexOfBytes(record, length, needle)
         if (idx < 0) return null
-        val mid = idx + maxOf(1, needle.size / 2)
-        return TlsSniResult(sni, mid)
+        val cuts = computeSplitOffsets(sni, idx)
+        return TlsSniResult(sni, cuts.last(), cuts)
     }
 
     /**
      * Split a single TLS ClientHello record into two RFC 5246/8446-compliant TLS Plaintext records
-     * right across the middle of the SNI hostname (paired with TCP OOB for non-root DPI bypass).
+     * right across the specified offset (paired with TCP OOB for non-root DPI bypass).
      */
     fun splitTlsRecordAt(record: ByteArray, splitOffsetInRecord: Int): Pair<ByteArray, ByteArray>? {
+        val recs = splitTlsRecordMulti(record, listOf(splitOffsetInRecord)) ?: return null
+        if (recs.size < 2) return null
+        return recs[0] to recs[1]
+    }
+
+    /**
+     * Split a single TLS ClientHello record into N+1 valid RFC 5246/8446 TLS Plaintext records
+     * at all given offsets in record coordinates (breaking both subdomain keyword and SLD!).
+     */
+    fun splitTlsRecordMulti(record: ByteArray, splitOffsetsInRecord: List<Int>): List<ByteArray>? {
         if (record.size < 12 || (record[0].toInt() and 0xFF) != 0x16) return null
         val declaredLen = ((record[3].toInt() and 0xFF) shl 8) or (record[4].toInt() and 0xFF)
-        if (5 + declaredLen > record.size) return null
-        val sp = (splitOffsetInRecord - 5).coerceIn(1, declaredLen - 1)
-        val len1 = sp
-        val len2 = declaredLen - sp
+        if (5 + declaredLen > record.size || declaredLen < 2) return null
+        val pts = splitOffsetsInRecord
+            .map { (it - 5).coerceIn(1, declaredLen - 1) }
+            .distinct()
+            .sorted()
+        if (pts.isEmpty()) return null
         val extraTail = record.size - (5 + declaredLen)
-
-        val r1 = ByteArray(5 + len1)
-        r1[0] = record[0]; r1[1] = record[1]; r1[2] = record[2]
-        r1[3] = ((len1 ushr 8) and 0xFF).toByte()
-        r1[4] = (len1 and 0xFF).toByte()
-        System.arraycopy(record, 5, r1, 5, len1)
-
-        val r2 = ByteArray(5 + len2 + extraTail)
-        r2[0] = record[0]; r2[1] = record[1]; r2[2] = record[2]
-        r2[3] = ((len2 ushr 8) and 0xFF).toByte()
-        r2[4] = (len2 and 0xFF).toByte()
-        System.arraycopy(record, 5 + len1, r2, 5, len2)
-        if (extraTail > 0) {
-            System.arraycopy(record, 5 + declaredLen, r2, 5 + len2, extraTail)
+        val out = ArrayList<ByteArray>(pts.size + 1)
+        var prev = 0
+        for (p in pts) {
+            val len = p - prev
+            if (len <= 0) continue
+            val r = ByteArray(5 + len)
+            r[0] = record[0]; r[1] = record[1]; r[2] = record[2]
+            r[3] = ((len ushr 8) and 0xFF).toByte()
+            r[4] = (len and 0xFF).toByte()
+            System.arraycopy(record, 5 + prev, r, 5, len)
+            out.add(r)
+            prev = p
         }
-        return r1 to r2
+        val lastLen = declaredLen - prev
+        val last = ByteArray(5 + lastLen + extraTail)
+        last[0] = record[0]; last[1] = record[1]; last[2] = record[2]
+        last[3] = ((lastLen ushr 8) and 0xFF).toByte()
+        last[4] = (lastLen and 0xFF).toByte()
+        System.arraycopy(record, 5 + prev, last, 5, lastLen)
+        if (extraTail > 0) {
+            System.arraycopy(record, 5 + declaredLen, last, 5 + lastLen, extraTail)
+        }
+        out.add(last)
+        return out
     }
 
     private fun indexOfBytes(haystack: ByteArray, limit: Int, needle: ByteArray): Int {

@@ -53,11 +53,12 @@ class LocalSocks5Router(
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
 
     private enum class BypassStrategy {
-        TLSREC_OOB,     // 2-record TLS split at mid-SNI + TCP OOB (fast Wi-Fi & Cloudflare 4G)
-        DISOOB_MID,     // Non-root TCP Disorder (TTL=1 on part1) + OOB + TTL=64 on part2
-        DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) + TTL=64 on part2 (no OOB)
-        TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + [2..mid] + [mid..end]
-        TLSREC_NO_OOB,  // Clean 2-record TLS split at mid-SNI without OOB
+        TLSREC_OOB,     // Multi-record TLS split across subdomain+SLD + TCP OOB (fast Wi-Fi & Cloudflare)
+        DISOOB_MID,     // Non-root TCP Disorder (TTL=1 on part1) + OOB + TTL=64 on remaining parts
+        TLSREC_DISOOB,  // Multi-record TLS split + Disorder (TTL=1 on rec1) + OOB + TTL=64 on rec2..N
+        DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) + TTL=64 on remaining parts (no OOB)
+        TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + subdomain/SLD cuts
+        TLSREC_NO_OOB,  // Clean multi-record TLS split across subdomain+SLD without OOB
     }
 
     private fun strategyKey(sni: String): String {
@@ -343,7 +344,7 @@ class LocalSocks5Router(
                         isIpv6 = isIpv6,
                         firstBuf = firstBuf,
                         sni = tls.sni,
-                        sniMidOffset = tls.sniMidOffset,
+                        splitOffsets = tls.splitOffsets,
                         cid = cid,
                         ps = ps,
                     )
@@ -467,7 +468,7 @@ class LocalSocks5Router(
                         isIpv6 = isIpv6,
                         firstBuf = firstBuf,
                         sni = tls.sni,
-                        sniMidOffset = tls.sniMidOffset,
+                        splitOffsets = tls.splitOffsets,
                         cid = cid,
                         ps = ps,
                     )
@@ -572,7 +573,7 @@ class LocalSocks5Router(
         isIpv6: Boolean,
         firstBuf: ByteArray,
         sni: String,
-        sniMidOffset: Int,
+        splitOffsets: List<Int>,
         cid: Int,
         ps: PipeStats?,
     ): Pair<Socket, BypassStrategy>? {
@@ -608,12 +609,14 @@ class LocalSocks5Router(
             try {
                 if (dbg) {
                     RuntimeStats.debug(
-                        "[DEV-TCP#$cid] TRY $sni ($dstHost $ipVer) strat=$strat ch=${firstBuf.size}B split=$sniMidOffset"
+                        "[DEV-TCP#$cid] TRY $sni ($dstHost $ipVer) strat=$strat ch=${firstBuf.size}B cuts=$splitOffsets"
                     )
                 }
-                sendWithStrategy(sock, sock.getOutputStream(), firstBuf, sniMidOffset, isIpv6, strat, cid)
-                val waitMs = if (strat == BypassStrategy.DISORDER_MID || strat == BypassStrategy.DISOOB_MID) 2200 else 1600
-                sock.soTimeout = waitMs
+                sendWithStrategy(sock, sock.getOutputStream(), firstBuf, splitOffsets, isIpv6, strat, cid)
+                val isDisorder = strat == BypassStrategy.DISORDER_MID ||
+                    strat == BypassStrategy.DISOOB_MID ||
+                    strat == BypassStrategy.TLSREC_DISOOB
+                sock.soTimeout = if (isDisorder) 1700 else 1300
                 val r = sock.getInputStream().read(respBuf)
                 val isFatalAlert = r >= 7 &&
                     (respBuf[0].toInt() and 0xFF) == 0x15 &&
@@ -651,58 +654,83 @@ class LocalSocks5Router(
         return null
     }
 
+    private fun writeTcpSegments(
+        up: Socket,
+        upOut: OutputStream,
+        buf: ByteArray,
+        cuts: List<Int>,
+        disorderFirst: Boolean,
+        useOob: Boolean,
+        isIpv6: Boolean,
+        cid: Int,
+        delayMs: Long = 8L,
+    ) {
+        val pts = cuts.map { it.coerceIn(1, buf.size - 1) }.distinct().sorted()
+        val segs = ArrayList<Pair<Int, Int>>(pts.size + 1)
+        var prev = 0
+        for (c in pts) {
+            if (c > prev) {
+                segs.add(prev to (c - prev))
+                prev = c
+            }
+        }
+        if (prev < buf.size) segs.add(prev to (buf.size - prev))
+
+        for ((i, seg) in segs.withIndex()) {
+            if (i == 0 && disorderFirst) {
+                setSocketTtl(up, isIpv6, 1, cid)
+            }
+            upOut.write(buf, seg.first, seg.second)
+            upOut.flush()
+            if (i == 0 && disorderFirst) {
+                Thread.sleep(30)
+                setSocketTtl(up, isIpv6, 64, cid)
+                if (useOob) {
+                    try {
+                        up.sendUrgentData(0x61)
+                    } catch (e: Exception) {
+                        if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                    }
+                    Thread.sleep(5)
+                }
+            } else if (i < segs.size - 1) {
+                if (i == 0 && useOob) {
+                    try {
+                        up.sendUrgentData(0x61)
+                    } catch (e: Exception) {
+                        if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                    }
+                }
+                Thread.sleep(delayMs)
+            }
+        }
+    }
+
     private fun sendWithStrategy(
         up: Socket,
         upOut: OutputStream,
         firstBuf: ByteArray,
-        sniMidOffset: Int,
+        splitOffsets: List<Int>,
         isIpv6: Boolean,
         strat: BypassStrategy,
         cid: Int,
     ) {
-        val mid = sniMidOffset.coerceIn(1, firstBuf.size - 1)
         when (strat) {
-            BypassStrategy.TLSREC_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, sniMidOffset, useOob = true, cid = cid)
-            BypassStrategy.TLSREC_NO_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, sniMidOffset, useOob = false, cid = cid)
+            BypassStrategy.TLSREC_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, splitOffsets, useOob = true, disorderFirst = false, isIpv6 = isIpv6, cid = cid)
+            BypassStrategy.TLSREC_NO_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, splitOffsets, useOob = false, disorderFirst = false, isIpv6 = isIpv6, cid = cid)
+            BypassStrategy.TLSREC_DISOOB -> sendTlsRecordSplit(up, upOut, firstBuf, splitOffsets, useOob = true, disorderFirst = true, isIpv6 = isIpv6, cid = cid)
             BypassStrategy.TCPSPLIT_HDR2 -> {
-                // Split inside 5-byte TLS record header (2B + up to mid-SNI + rest): defeats stateless mobile TSPU!
-                val c1 = minOf(2, mid)
-                upOut.write(firstBuf, 0, c1)
-                upOut.flush()
-                Thread.sleep(15)
-                if (mid > c1) {
-                    upOut.write(firstBuf, c1, mid - c1)
-                    upOut.flush()
-                    Thread.sleep(10)
-                }
-                upOut.write(firstBuf, mid, firstBuf.size - mid)
-                upOut.flush()
+                // Split inside 5-byte TLS record header (2B) + all subdomain/SLD cuts
+                val cuts = ArrayList<Int>(splitOffsets.size + 1)
+                cuts.add(2)
+                cuts.addAll(splitOffsets)
+                writeTcpSegments(up, upOut, firstBuf, cuts, disorderFirst = false, useOob = false, isIpv6 = isIpv6, cid = cid, delayMs = 12L)
             }
             BypassStrategy.DISORDER_MID -> {
-                // Non-root TCP Disorder: send part1 with TTL=1 (drops at hop 1 before TSPU), then part2 with TTL=64.
-                // Server buffers part2 out-of-order; kernel retransmits part1 (~200ms) with TTL=64 -> TSPU misses ClientHello!
-                setSocketTtl(up, isIpv6, 1, cid)
-                upOut.write(firstBuf, 0, mid)
-                upOut.flush()
-                Thread.sleep(30)
-                setSocketTtl(up, isIpv6, 64, cid)
-                upOut.write(firstBuf, mid, firstBuf.size - mid)
-                upOut.flush()
+                writeTcpSegments(up, upOut, firstBuf, splitOffsets, disorderFirst = true, useOob = false, isIpv6 = isIpv6, cid = cid, delayMs = 8L)
             }
             BypassStrategy.DISOOB_MID -> {
-                setSocketTtl(up, isIpv6, 1, cid)
-                upOut.write(firstBuf, 0, mid)
-                upOut.flush()
-                Thread.sleep(30)
-                setSocketTtl(up, isIpv6, 64, cid)
-                try {
-                    up.sendUrgentData(0x61)
-                } catch (e: Exception) {
-                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
-                }
-                Thread.sleep(5)
-                upOut.write(firstBuf, mid, firstBuf.size - mid)
-                upOut.flush()
+                writeTcpSegments(up, upOut, firstBuf, splitOffsets, disorderFirst = true, useOob = true, isIpv6 = isIpv6, cid = cid, delayMs = 8L)
             }
         }
     }
@@ -711,40 +739,44 @@ class LocalSocks5Router(
         up: Socket,
         upOut: OutputStream,
         firstBuf: ByteArray,
-        sniMidOffset: Int,
+        splitOffsets: List<Int>,
         useOob: Boolean,
+        disorderFirst: Boolean = false,
+        isIpv6: Boolean = false,
         cid: Int = 0,
     ) {
-        val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, sniMidOffset)
-        if (splitPair != null) {
-            val (rec1, rec2) = splitPair
-            upOut.write(rec1)
-            upOut.flush()
-            if (useOob) {
-                // Non-root TCP OOB byte (RFC 793 URG): ignored by Cloudflare/Google/Nginx, breaks DPI SNI
-                try {
-                    up.sendUrgentData(0x61)
-                } catch (e: Exception) {
-                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+        val recs = TlsSniParser.splitTlsRecordMulti(firstBuf, splitOffsets)
+        if (recs != null && recs.size >= 2) {
+            for ((i, rec) in recs.withIndex()) {
+                if (i == 0 && disorderFirst) {
+                    setSocketTtl(up, isIpv6, 1, cid)
+                }
+                upOut.write(rec)
+                upOut.flush()
+                if (i == 0 && disorderFirst) {
+                    Thread.sleep(30)
+                    setSocketTtl(up, isIpv6, 64, cid)
+                    if (useOob) {
+                        try {
+                            up.sendUrgentData(0x61)
+                        } catch (e: Exception) {
+                            if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                        }
+                    }
+                    Thread.sleep(5)
+                } else if (i < recs.size - 1) {
+                    if (i == 0 && useOob) {
+                        try {
+                            up.sendUrgentData(0x61)
+                        } catch (e: Exception) {
+                            if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                        }
+                    }
+                    Thread.sleep(5)
                 }
             }
-            Thread.sleep(5)
-            upOut.write(rec2)
-            upOut.flush()
         } else {
-            val mid = sniMidOffset.coerceIn(1, firstBuf.size - 1)
-            upOut.write(firstBuf, 0, mid)
-            upOut.flush()
-            if (useOob) {
-                try {
-                    up.sendUrgentData(0x61)
-                } catch (e: Exception) {
-                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
-                }
-            }
-            Thread.sleep(5)
-            upOut.write(firstBuf, mid, firstBuf.size - mid)
-            upOut.flush()
+            writeTcpSegments(up, upOut, firstBuf, splitOffsets, disorderFirst = disorderFirst, useOob = useOob, isIpv6 = isIpv6, cid = cid, delayMs = 5L)
         }
     }
 

@@ -85,6 +85,36 @@ class BrasletCoreTest {
         assertFalse(String(r2, Charsets.ISO_8859_1).contains(host))
         val reassembledBody = r1.copyOfRange(5, r1.size) + r2.copyOfRange(5, r2.size)
         assertArrayEquals(rec.copyOfRange(5, rec.size), reassembledBody)
+
+        // Verify smart multi-cut splits BOTH leading subdomain keyword AND SLD on long YouTube/Instagram CDNs!
+        val cases = listOf(
+            "youtubei.googleapis.com" to listOf("youtubei", "youtube", "googleapis"),
+            "rr3---sn-hxb54vo-304s.googlevideo.com" to listOf("googlevideo"),
+            "instagram.fled1-1.fna.fbcdn.net" to listOf("instagram", "fbcdn"),
+            "scontent-arn2-1.cdninstagram.com" to listOf("cdninstagram", "instagram"),
+        )
+        for ((h, forbiddenWords) in cases) {
+            val chRec = buildMinimalTlsClientHelloRecord(h)
+            val parsed = TlsSniParser.parseTlsRecord(chRec)
+            assertNotNull(parsed)
+            assertEquals(h, parsed!!.sni)
+            assertEquals(2, parsed.splitOffsets.size)
+            val recs = TlsSniParser.splitTlsRecordMulti(chRec, parsed.splitOffsets)
+            assertNotNull(recs)
+            assertEquals(3, recs!!.size)
+            val joined = ByteArrayOutputStream()
+            for (r in recs) {
+                assertEquals(0x16.toByte(), r[0])
+                val rLen = ((r[3].toInt() and 0xFF) shl 8) or (r[4].toInt() and 0xFF)
+                assertEquals(r.size - 5, rLen)
+                val asStr = String(r, 5, rLen, Charsets.ISO_8859_1)
+                for (bad in forbiddenWords) {
+                    assertFalse("Record for $h leaked unbroken '$bad': $asStr", asStr.contains(bad))
+                }
+                joined.write(r, 5, rLen)
+            }
+            assertArrayEquals(chRec.copyOfRange(5, chRec.size), joined.toByteArray())
+        }
     }
 
     @Test
