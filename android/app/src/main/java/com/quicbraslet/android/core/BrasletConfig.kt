@@ -1,6 +1,47 @@
 package com.quicbraslet.android.core
 
 import android.content.Context
+import java.util.Locale
+import java.util.UUID
+
+data class RingPaletteSpec(
+    val key: String,
+    val labelRu: String,
+    val darkHex: String,
+    val lightHex: String,
+)
+
+data class ServerProfile(
+    val id: String,
+    val name: String,
+    val euEndpoint: String,
+    val mskEndpoint: String = "",
+    val token: String = "",
+    val useTls: Boolean = true,
+    val builtin: Boolean = false,
+) {
+    fun isValid(): Boolean {
+        val eu = DomainRouter.parseEndpoint(euEndpoint) ?: return false
+        if (mskEndpoint.isNotBlank()) {
+            val msk = DomainRouter.parseEndpoint(mskEndpoint) ?: return false
+            if (msk == eu) return false
+        }
+        val t = token.trim()
+        return t.length >= 8 && t.none { it.isWhitespace() }
+    }
+
+    fun effectiveSpkiPins(): List<String> {
+        return if (builtin || BrasletConfig.isPublicEndpointAndToken(euEndpoint, token)) {
+            BrasletConfig.PUBLIC_EU_SPKI_PINS
+        } else {
+            emptyList()
+        }
+    }
+
+    fun effectiveUseTls(): Boolean {
+        return if (builtin || effectiveSpkiPins().isNotEmpty()) true else useTls
+    }
+}
 
 data class BrasletConfig(
     val mode: String = MODE_LOCAL,
@@ -16,17 +57,96 @@ data class BrasletConfig(
     val enableBooksForums: Boolean = true,
     val extraDomains: List<String> = emptyList(),
     val debugMode: Boolean = false,
-    val theme: String = THEME_LIGHT,
+    val theme: String = THEME_DARK,
+    // v2 multi-profile & Swiss Minimal 2.0 UI settings
+    val configVersion: Int = CONFIG_VERSION,
+    val profiles: List<ServerProfile> = listOf(makeBuiltinEuProfile()),
+    val activeProfileId: String = BUILTIN_EU_PROFILE_ID,
+    val ringColor: String = "emerald",
+    val ringWidth: Int = 3,
+    val ringPeriodSec: Int = 50,
+    val ringAnimate: Boolean = true,
+    val ringGlow: Boolean = true,
+    val showTimer: Boolean = true,
+    val showMetrics: Boolean = true,
+    val notifyConnect: Boolean = true,
+    val notifyDisconnect: Boolean = true,
+    val notifyModeChange: Boolean = true,
 ) {
+    fun activeProfile(): ServerProfile {
+        return profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull() ?: makeBuiltinEuProfile()
+    }
+
+    fun getProfile(id: String): ServerProfile? = profiles.firstOrNull { it.id == id }
+
+    fun withSelectedProfile(id: String): BrasletConfig {
+        val p = getProfile(id) ?: return this
+        return copy(
+            activeProfileId = p.id,
+            euEndpoint = p.euEndpoint,
+            mskEndpoint = p.mskEndpoint,
+            token = p.token,
+            useTls = p.effectiveUseTls(),
+        )
+    }
+
+    fun withUpsertedProfile(prof: ServerProfile): BrasletConfig {
+        if (prof.builtin || prof.id == BUILTIN_EU_PROFILE_ID) return this
+        val clean = prof.copy(
+            id = prof.id.trim().ifEmpty { "srv_${UUID.randomUUID().toString().take(8)}" },
+            name = prof.name.trim(),
+            euEndpoint = prof.euEndpoint.trim(),
+            mskEndpoint = prof.mskEndpoint.trim(),
+            token = prof.token.trim(),
+            builtin = false,
+        )
+        val list = ensureBuiltinFirst(profiles).toMutableList()
+        val idx = list.indexOfFirst { it.id == clean.id }
+        if (idx >= 0) list[idx] = clean else list.add(clean)
+        val updated = copy(profiles = list)
+        return updated.withSelectedProfile(updated.activeProfileId)
+    }
+
+    fun withDeletedProfile(id: String, fallbackId: String = BUILTIN_EU_PROFILE_ID): BrasletConfig {
+        if (id == BUILTIN_EU_PROFILE_ID) return this
+        val list = ensureBuiltinFirst(profiles.filterNot { it.id == id })
+        val nextActive = if (activeProfileId == id) {
+            if (list.any { it.id == fallbackId }) fallbackId else BUILTIN_EU_PROFILE_ID
+        } else {
+            activeProfileId
+        }
+        return copy(profiles = list, activeProfileId = nextActive).withSelectedProfile(nextActive)
+    }
+
+    fun allCustomSecrets(): List<String> {
+        val out = LinkedHashSet<String>()
+        for (p in profiles) {
+            val t = p.token.trim()
+            if (t.isNotEmpty() && t != PUBLIC_QUIC_TOKEN) out.add(t)
+        }
+        val cur = token.trim()
+        if (cur.isNotEmpty() && cur != PUBLIC_QUIC_TOKEN) out.add(cur)
+        return out.toList()
+    }
+
+    fun enabledServiceCount(): Int {
+        var c = 0
+        if (enableChatGpt) c++
+        if (enableClaude) c++
+        if (enableInstagram) c++
+        if (enableTelegram) c++
+        if (enableDiscordTcp) c++
+        if (enableBooksForums) c++
+        return c
+    }
+
     fun hasOnlineServer(): Boolean {
         val t = token.trim()
         return DomainRouter.parseEndpoint(euEndpoint) != null && t.length >= 8 && t.none { it.isWhitespace() }
     }
 
     fun isUsingPublicHelper(): Boolean {
-        val ep = DomainRouter.parseEndpoint(euEndpoint)
-        val pub = DomainRouter.parseEndpoint(PUBLIC_EU_ENDPOINT)
-        return ep != null && ep == pub && token.trim() == PUBLIC_QUIC_TOKEN
+        return isPublicEndpointAndToken(euEndpoint, token)
     }
 
     fun effectiveSpkiPins(): List<String> {
@@ -69,10 +189,14 @@ data class BrasletConfig(
     }
 
     companion object {
+        const val CONFIG_VERSION = 2
         const val MODE_LOCAL = "local"
         const val MODE_ONLINE = "online"
         const val THEME_LIGHT = "light"
         const val THEME_DARK = "dark"
+        const val BUILTIN_EU_PROFILE_ID = "builtin_eu"
+        const val BUILTIN_EU_PROFILE_NAME = "Встроенный EU"
+
         // Built-in community EU helper (strictly allowlisted light domains + 64KB/15s QUIC cap)
         const val PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
         const val PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
@@ -80,6 +204,299 @@ data class BrasletConfig(
             "dcecdc44f7d1ad52b6efa16f44519d73f88e14bb08620e899e2ac3b983d08953"
         )
         private const val PREFS_NAME = "quic_braslet_prefs"
+        private val DOMAIN_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+        private val AUTH_SECRET_REGEX = Regex("(AUTH\\s+)(\\S+)", RegexOption.IGNORE_CASE)
+        private val KSGCM_SECRET_REGEX = Regex("ksgcm:[A-Za-z0-9+/=_-]+")
+
+        val RING_PALETTES = listOf(
+            RingPaletteSpec("emerald", "Изумруд", "#00DF9A", "#00845E"),
+            RingPaletteSpec("azure", "Лазурь", "#38BDF8", "#0284C7"),
+            RingPaletteSpec("lilac", "Сирень", "#A78BFA", "#7C3AED"),
+            RingPaletteSpec("rose", "Роза", "#FB7185", "#E11D48"),
+            RingPaletteSpec("amber", "Янтарь", "#FBBF24", "#D97706"),
+        )
+
+        fun paletteFor(key: String): RingPaletteSpec =
+            RING_PALETTES.firstOrNull { it.key == key } ?: RING_PALETTES[0]
+
+        fun makeBuiltinEuProfile(): ServerProfile = ServerProfile(
+            id = BUILTIN_EU_PROFILE_ID,
+            name = BUILTIN_EU_PROFILE_NAME,
+            euEndpoint = PUBLIC_EU_ENDPOINT,
+            mskEndpoint = "",
+            token = PUBLIC_QUIC_TOKEN,
+            useTls = true,
+            builtin = true,
+        )
+
+        fun isPublicEndpointAndToken(euEndpoint: String, token: String): Boolean {
+            val ep = DomainRouter.parseEndpoint(euEndpoint)
+            val pub = DomainRouter.parseEndpoint(PUBLIC_EU_ENDPOINT)
+            return ep != null && ep == pub && token.trim() == PUBLIC_QUIC_TOKEN
+        }
+
+        private fun ensureBuiltinFirst(list: List<ServerProfile>): List<ServerProfile> {
+            val out = ArrayList<ServerProfile>(list.size + 1)
+            out.add(makeBuiltinEuProfile())
+            val seen = HashSet<String>()
+            seen.add(BUILTIN_EU_PROFILE_ID)
+            for (p in list) {
+                if (p.builtin || p.id == BUILTIN_EU_PROFILE_ID) continue
+                val pid = p.id.trim().ifEmpty { "srv_${UUID.randomUUID().toString().take(8)}" }
+                if (seen.add(pid)) {
+                    out.add(p.copy(id = pid, builtin = false))
+                }
+            }
+            return out
+        }
+
+        fun validateProfileDraft(
+            name: String,
+            euRaw: String,
+            mskRaw: String,
+            tokenInput: String,
+            existingProfiles: List<ServerProfile>,
+            editingId: String? = null,
+            existingToken: String = "",
+            builtin: Boolean = false,
+        ): Map<String, String> {
+            val errs = LinkedHashMap<String, String>()
+            if (builtin) {
+                errs["name"] = "Встроенный профиль нельзя редактировать."
+                return errs
+            }
+            val cleanName = name.trim()
+            when {
+                cleanName.isEmpty() -> errs["name"] = "Укажи название профиля."
+                cleanName.length > 40 -> errs["name"] = "Название слишком длинное (до 40 символов)."
+                existingProfiles.any { it.id != editingId && it.name.trim().equals(cleanName, ignoreCase = true) } ->
+                    errs["name"] = "Профиль с таким именем уже существует."
+            }
+            val euEp = DomainRouter.parseEndpoint(euRaw)
+            if (euRaw.trim().isEmpty()) {
+                errs["euEndpoint"] = "Укажи адрес основного сервера."
+            } else if (euEp == null) {
+                errs["euEndpoint"] = "Неверный формат адреса или порт вне диапазона 1-65535."
+            }
+            val mskClean = mskRaw.trim()
+            if (mskClean.isNotEmpty()) {
+                val mskEp = DomainRouter.parseEndpoint(mskClean)
+                if (mskEp == null) {
+                    errs["mskEndpoint"] = "Неверный формат доп. адреса или порт вне 1-65535."
+                } else if (euEp != null && mskEp == euEp) {
+                    errs["mskEndpoint"] = "Дополнительный сервер не должен совпадать с основным."
+                }
+            }
+            val tok = tokenInput.trim()
+            val effective = if (tok.isEmpty() && editingId != null && existingToken.isNotBlank()) {
+                existingToken.trim()
+            } else {
+                tok
+            }
+            if (effective.length < 8) {
+                errs["token"] = "Токен должен быть не короче 8 символов."
+            } else if (effective.any { it.isWhitespace() }) {
+                errs["token"] = "Токен не должен содержать пробелы."
+            }
+            return errs
+        }
+
+        fun normalizeCustomDomains(raw: String): Pair<List<String>, List<String>> {
+            val valid = ArrayList<String>()
+            val invalid = ArrayList<String>()
+            val seen = HashSet<String>()
+            for (chunk in raw.split(',', ';', '\n', '\r')) {
+                val trimmed = chunk.trim()
+                if (trimmed.isEmpty()) continue
+                var item = trimmed.lowercase(Locale.ROOT)
+                val schemeIdx = item.indexOf("://")
+                if (schemeIdx >= 0) item = item.substring(schemeIdx + 3)
+                item = item.substringBefore('/').trim().trimStart('.').trimEnd('.')
+                if (item.startsWith("*.")) item = item.substring(2)
+                if (item.isEmpty() || item.length > 253 || !DOMAIN_REGEX.matches(item)) {
+                    invalid.add(trimmed)
+                } else if (seen.add(item)) {
+                    valid.add(item)
+                }
+            }
+            return valid to invalid
+        }
+
+        fun redactSecrets(text: String, extraSecrets: Collection<String> = emptyList()): String {
+            var out = AUTH_SECRET_REGEX.replace(text, "$1[СКРЫТО]")
+            out = KSGCM_SECRET_REGEX.replace(out, "ksgcm:[СКРЫТО]")
+            for (sec in extraSecrets) {
+                val s = sec.trim()
+                if (s.length >= 6 && s != PUBLIC_QUIC_TOKEN && out.contains(s)) {
+                    out = out.replace(s, "[СКРЫТО]")
+                }
+            }
+            return out
+        }
+
+        /** Pure-Kotlin idempotent v1 -> v2 migration helper (tested directly on JVM!). */
+        fun migrateLegacyToV2(
+            legacyEu: String,
+            legacyMsk: String,
+            legacyToken: String,
+            legacyUseTls: Boolean,
+        ): Pair<List<ServerProfile>, String> {
+            val eu = legacyEu.trim()
+            val msk = legacyMsk.trim()
+            val tok = legacyToken.trim()
+            val list = ArrayList<ServerProfile>()
+            list.add(makeBuiltinEuProfile())
+            return if ((eu.isNotEmpty() || tok.isNotEmpty() || msk.isNotEmpty()) && !isPublicEndpointAndToken(eu, tok)) {
+                val migrated = ServerProfile(
+                    id = "migrated_v1",
+                    name = "Мой сервер",
+                    euEndpoint = eu,
+                    mskEndpoint = msk,
+                    token = tok,
+                    useTls = legacyUseTls,
+                    builtin = false,
+                )
+                list.add(migrated)
+                list to migrated.id
+            } else {
+                list to BUILTIN_EU_PROFILE_ID
+            }
+        }
+
+        /** Pure-Kotlin profiles JSON serializer (encrypted tokens handled by caller). */
+        fun serializeProfiles(profiles: List<ServerProfile>, encryptToken: (String) -> String = { it }): String {
+            val sb = StringBuilder("[")
+            var first = true
+            for (p in profiles) {
+                if (p.builtin || p.id == BUILTIN_EU_PROFILE_ID) continue
+                if (!first) sb.append(',')
+                first = false
+                sb.append('{')
+                sb.append("\"id\":\"").append(jsonEsc(p.id)).append("\",")
+                sb.append("\"name\":\"").append(jsonEsc(p.name)).append("\",")
+                sb.append("\"eu\":\"").append(jsonEsc(p.euEndpoint)).append("\",")
+                sb.append("\"msk\":\"").append(jsonEsc(p.mskEndpoint)).append("\",")
+                sb.append("\"tok\":\"").append(jsonEsc(encryptToken(p.token))).append("\",")
+                sb.append("\"tls\":").append(if (p.useTls) "true" else "false")
+                sb.append('}')
+            }
+            sb.append(']')
+            return sb.toString()
+        }
+
+        /** Pure-Kotlin profiles JSON parser; returns null on corrupt JSON so caller refuses overwrite. */
+        fun parseProfiles(json: String, decryptToken: (String) -> String = { it }): List<ServerProfile>? {
+            val trimmed = json.trim()
+            if (trimmed.isEmpty() || trimmed == "[]") return listOf(makeBuiltinEuProfile())
+            if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null
+            val out = ArrayList<ServerProfile>()
+            out.add(makeBuiltinEuProfile())
+            val seen = HashSet<String>()
+            seen.add(BUILTIN_EU_PROFILE_ID)
+            var i = 1
+            while (i < trimmed.length) {
+                while (i < trimmed.length && (trimmed[i].isWhitespace() || trimmed[i] == ',')) i++
+                if (i >= trimmed.length || trimmed[i] == ']') break
+                if (trimmed[i] != '{') return null
+                val end = findMatchingBrace(trimmed, i)
+                if (end < 0) return null
+                val obj = trimmed.substring(i, end + 1)
+                val id = extractJsonStr(obj, "id") ?: return null
+                val name = extractJsonStr(obj, "name") ?: "Сервер"
+                val eu = extractJsonStr(obj, "eu") ?: ""
+                val msk = extractJsonStr(obj, "msk") ?: ""
+                val tok = decryptToken(extractJsonStr(obj, "tok") ?: "")
+                val tls = extractJsonBool(obj, "tls") ?: true
+                if (id != BUILTIN_EU_PROFILE_ID && seen.add(id)) {
+                    out.add(ServerProfile(id = id, name = name, euEndpoint = eu, mskEndpoint = msk, token = tok, useTls = tls, builtin = false))
+                }
+                i = end + 1
+            }
+            return out
+        }
+
+        private fun jsonEsc(s: String): String {
+            val sb = StringBuilder(s.length + 8)
+            for (c in s) {
+                when (c) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> sb.append(c)
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun findMatchingBrace(s: String, start: Int): Int {
+            var depth = 0
+            var inStr = false
+            var esc = false
+            for (i in start until s.length) {
+                val c = s[i]
+                if (inStr) {
+                    if (esc) esc = false
+                    else if (c == '\\') esc = true
+                    else if (c == '"') inStr = false
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) return i
+                        }
+                    }
+                }
+            }
+            return -1
+        }
+
+        private fun extractJsonStr(obj: String, key: String): String? {
+            val needle = "\"$key\""
+            val idx = obj.indexOf(needle)
+            if (idx < 0) return null
+            var p = idx + needle.length
+            while (p < obj.length && (obj[p].isWhitespace() || obj[p] == ':')) p++
+            if (p >= obj.length || obj[p] != '"') return null
+            p++
+            val sb = StringBuilder()
+            while (p < obj.length) {
+                val c = obj[p]
+                if (c == '\\' && p + 1 < obj.length) {
+                    when (val n = obj[p + 1]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        else -> sb.append(n)
+                    }
+                    p += 2
+                } else if (c == '"') {
+                    return sb.toString()
+                } else {
+                    sb.append(c)
+                    p++
+                }
+            }
+            return null
+        }
+
+        private fun extractJsonBool(obj: String, key: String): Boolean? {
+            val needle = "\"$key\""
+            val idx = obj.indexOf(needle)
+            if (idx < 0) return null
+            var p = idx + needle.length
+            while (p < obj.length && (obj[p].isWhitespace() || obj[p] == ':')) p++
+            return when {
+                obj.startsWith("true", p) -> true
+                obj.startsWith("false", p) -> false
+                else -> null
+            }
+        }
 
         val SERVICE_CHATGPT = listOf(
             "chatgpt.com", "openai.com", "oaistatic.com",
@@ -114,22 +531,49 @@ data class BrasletConfig(
             "flibusta.is", "ntc.party", "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si"
         )
 
+        @Volatile
+        var lastLoadError: String = ""
+
         fun load(context: Context): BrasletConfig {
+            lastLoadError = ""
             val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedVer = p.getInt("config_version", if (p.contains("mode") || p.contains("eu_endpoint")) 1 else 0)
             val mode = p.getString("mode", MODE_LOCAL) ?: MODE_LOCAL
             val extraRaw = p.getString("extra_domains", "") ?: ""
             val extra = extraRaw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-            val savedEu = (p.getString("eu_endpoint", "") ?: "").trim()
-            val savedTok = (p.getString("token", "") ?: "").trim()
-            // Auto-populate built-in public QUIC helper when no custom server is configured yet
-            val eu = if (savedEu.isEmpty() && savedTok.isEmpty()) PUBLIC_EU_ENDPOINT else savedEu
-            val tok = if (savedEu.isEmpty() && savedTok.isEmpty()) PUBLIC_QUIC_TOKEN else savedTok
-            return BrasletConfig(
+            // Preserve existing user's saved theme (v1 defaulted to light; fresh v2 defaults to dark)
+            val defaultTheme = if (savedVer == 1) THEME_LIGHT else THEME_DARK
+            val theme = if (p.getString("theme", defaultTheme) == THEME_LIGHT) THEME_LIGHT else THEME_DARK
+
+            val profiles: List<ServerProfile>
+            val activeId: String
+            var needMigrationSave = false
+            if (savedVer >= CONFIG_VERSION) {
+                val rawJson = p.getString("profiles_json", "[]") ?: "[]"
+                val parsed = parseProfiles(rawJson) { SecretVault.unprotect(it) }
+                if (parsed == null) {
+                    lastLoadError = "Не удалось прочитать список профилей; исходные данные сохранены."
+                    profiles = listOf(makeBuiltinEuProfile())
+                    activeId = BUILTIN_EU_PROFILE_ID
+                } else {
+                    profiles = ensureBuiltinFirst(parsed)
+                    val cand = p.getString("active_profile_id", BUILTIN_EU_PROFILE_ID) ?: BUILTIN_EU_PROFILE_ID
+                    activeId = if (profiles.any { it.id == cand }) cand else BUILTIN_EU_PROFILE_ID
+                }
+            } else {
+                val savedEu = (p.getString("eu_endpoint", "") ?: "").trim()
+                val savedMsk = (p.getString("msk_endpoint", "") ?: "").trim()
+                val savedTok = SecretVault.unprotect((p.getString("token", "") ?: "").trim())
+                val savedTls = p.getBoolean("use_tls", true)
+                val (migratedList, migratedActive) = migrateLegacyToV2(savedEu, savedMsk, savedTok, savedTls)
+                profiles = migratedList
+                activeId = migratedActive
+                needMigrationSave = (savedVer == 1)
+            }
+
+            val ringColor = p.getString("ring_color", "emerald") ?: "emerald"
+            val cfg = BrasletConfig(
                 mode = if (mode == MODE_ONLINE) MODE_ONLINE else MODE_LOCAL,
-                euEndpoint = eu,
-                mskEndpoint = (p.getString("msk_endpoint", "") ?: "").trim(),
-                token = tok,
-                useTls = p.getBoolean("use_tls", true),
                 enableChatGpt = p.getBoolean("enable_chatgpt", true),
                 enableClaude = p.getBoolean("enable_claude", true),
                 enableInstagram = p.getBoolean("enable_instagram", true),
@@ -138,27 +582,60 @@ data class BrasletConfig(
                 enableBooksForums = p.getBoolean("enable_books_forums", true),
                 extraDomains = extra,
                 debugMode = p.getBoolean("debug_mode", false),
-                theme = if (p.getString("theme", THEME_LIGHT) == THEME_DARK) THEME_DARK else THEME_LIGHT,
-            )
+                theme = theme,
+                configVersion = CONFIG_VERSION,
+                profiles = profiles,
+                activeProfileId = activeId,
+                ringColor = paletteFor(ringColor).key,
+                ringWidth = p.getInt("ring_width", 3).coerceIn(1, 6),
+                ringPeriodSec = p.getInt("ring_period_sec", 50).coerceIn(10, 100),
+                ringAnimate = p.getBoolean("ring_animate", true),
+                ringGlow = p.getBoolean("ring_glow", true),
+                showTimer = p.getBoolean("show_timer", true),
+                showMetrics = p.getBoolean("show_metrics", true),
+                notifyConnect = p.getBoolean("notify_connect", true),
+                notifyDisconnect = p.getBoolean("notify_disconnect", true),
+                notifyModeChange = p.getBoolean("notify_mode_change", true),
+            ).withSelectedProfile(activeId)
+
+            if (needMigrationSave) {
+                save(context, cfg)
+            }
+            return cfg
         }
 
         fun save(context: Context, cfg: BrasletConfig) {
+            val synced = cfg.withSelectedProfile(cfg.activeProfileId)
             val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val profilesJson = serializeProfiles(synced.profiles) { SecretVault.protect(it) }
             p.edit()
-                .putString("mode", cfg.mode)
-                .putString("eu_endpoint", cfg.euEndpoint.trim())
-                .putString("msk_endpoint", cfg.mskEndpoint.trim())
-                .putString("token", cfg.token.trim())
-                .putBoolean("use_tls", cfg.useTls)
-                .putBoolean("enable_chatgpt", cfg.enableChatGpt)
-                .putBoolean("enable_claude", cfg.enableClaude)
-                .putBoolean("enable_instagram", cfg.enableInstagram)
-                .putBoolean("enable_telegram", cfg.enableTelegram)
-                .putBoolean("enable_discord_tcp", cfg.enableDiscordTcp)
-                .putBoolean("enable_books_forums", cfg.enableBooksForums)
-                .putString("extra_domains", cfg.extraDomains.joinToString(", "))
-                .putBoolean("debug_mode", cfg.debugMode)
-                .putString("theme", cfg.theme)
+                .putInt("config_version", CONFIG_VERSION)
+                .putString("mode", synced.mode)
+                .putString("active_profile_id", synced.activeProfileId)
+                .putString("profiles_json", profilesJson)
+                .putString("eu_endpoint", synced.euEndpoint.trim())
+                .putString("msk_endpoint", synced.mskEndpoint.trim())
+                .putString("token", SecretVault.protect(synced.token.trim()))
+                .putBoolean("use_tls", synced.useTls)
+                .putBoolean("enable_chatgpt", synced.enableChatGpt)
+                .putBoolean("enable_claude", synced.enableClaude)
+                .putBoolean("enable_instagram", synced.enableInstagram)
+                .putBoolean("enable_telegram", synced.enableTelegram)
+                .putBoolean("enable_discord_tcp", synced.enableDiscordTcp)
+                .putBoolean("enable_books_forums", synced.enableBooksForums)
+                .putString("extra_domains", synced.extraDomains.joinToString(", "))
+                .putBoolean("debug_mode", synced.debugMode)
+                .putString("theme", synced.theme)
+                .putString("ring_color", synced.ringColor)
+                .putInt("ring_width", synced.ringWidth.coerceIn(1, 6))
+                .putInt("ring_period_sec", synced.ringPeriodSec.coerceIn(10, 100))
+                .putBoolean("ring_animate", synced.ringAnimate)
+                .putBoolean("ring_glow", synced.ringGlow)
+                .putBoolean("show_timer", synced.showTimer)
+                .putBoolean("show_metrics", synced.showMetrics)
+                .putBoolean("notify_connect", synced.notifyConnect)
+                .putBoolean("notify_disconnect", synced.notifyDisconnect)
+                .putBoolean("notify_mode_change", synced.notifyModeChange)
                 .apply()
         }
     }
@@ -190,7 +667,7 @@ object DomainRouter {
 
     val RU_EXCLUDE_SUFFIXES = listOf(
         ".ru", ".su", ".xn--p1ai", ".by",
-        "yandex.com", "yandex.net", "vk.com", "vk.me", "vkuservideo.net",
+        "yandex.com", "yandex.net", "yastatic.net", "vk.com", "vk.me", "vkuservideo.net",
         "userapi.com", "ok.ru", "mail.ru", "sberbank.ru", "gosuslugi.ru",
         "ozon.ru", "wildberries.ru", "tbank.ru", "avito.ru", "kinopoisk.ru", "2gis.ru"
     )

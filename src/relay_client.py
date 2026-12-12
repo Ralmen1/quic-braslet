@@ -16,6 +16,7 @@ import struct
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from cryptography import x509
@@ -269,6 +270,7 @@ class TokenRelayClient:
         self._dns_seq = 0
         self._closed = False
 
+        t_conn0 = time.perf_counter()
         self.sock = _connect_helper_socket(host, port, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
         self.sock.settimeout(timeout)
         self.sock.sendall(f"AUTH {token} QUIC_MUX\n".encode("utf-8"))
@@ -276,6 +278,7 @@ class TokenRelayClient:
         if not resp.startswith("OK"):
             self.sock.close()
             raise RuntimeError(f"Helper {name} ({host}:{port}) rejected auth: {resp!r}")
+        self.connect_rtt_ms: int = max(1, int(round((time.perf_counter() - t_conn0) * 1000.0)))
         self.sock.settimeout(None)
         self._rfile = self.sock.makefile("r", encoding="ascii", errors="ignore", newline="\n")
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name=f"relay-{name}")
@@ -408,6 +411,63 @@ def _pipe_half(src: socket.socket, dst: socket.socket, counter_cb: Any = None) -
             pass
 
 
+@dataclass(frozen=True)
+class HelperProbeResult:
+    ok: bool
+    category: str  # "ok" | "timeout" | "tls" | "auth" | "unreachable" | "cancelled"
+    rtt_ms: int | None
+    used_tls: bool
+    dns_ok: bool
+    message: str
+
+
+def test_helper_connection_detailed(
+    host: str,
+    port: int,
+    token: str,
+    use_tls: bool = True,
+    timeout: float = 5.0,
+    spki_pins: tuple[str, ...] = (),
+    cancel_event: threading.Event | None = None,
+) -> HelperProbeResult:
+    """Live diagnostic with explicit error classification (timeout/tls/auth/unreachable) and cancel check."""
+    if cancel_event is not None and cancel_event.is_set():
+        return HelperProbeResult(False, "cancelled", None, use_tls, False, "Проверка отменена")
+    t0 = time.perf_counter()
+    rc: TokenRelayClient | None = None
+    try:
+        rc = TokenRelayClient("TEST", host, port, token, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
+        rtt_ms = max(1, int(round((time.perf_counter() - t0) * 1000.0)))
+        if cancel_event is not None and cancel_event.is_set():
+            return HelperProbeResult(False, "cancelled", rtt_ms, use_tls, False, "Проверка отменена")
+        dns_ip = rc.resolve_host("chatgpt.com", timeout=2.5)
+        if cancel_event is not None and cancel_event.is_set():
+            return HelperProbeResult(False, "cancelled", rtt_ms, use_tls, bool(dns_ip), "Проверка отменена")
+        proto = "TLS" if use_tls else "TCP"
+        if dns_ip:
+            return HelperProbeResult(True, "ok", rtt_ms, use_tls, True, f"Ответ за {rtt_ms} мс · {proto} · DNS ОК")
+        return HelperProbeResult(True, "ok", rtt_ms, use_tls, False, f"Ответ за {rtt_ms} мс · {proto} · без ответа DNS")
+    except (TimeoutError, socket.timeout):
+        return HelperProbeResult(False, "timeout", None, use_tls, False, "Таймаут ожидания ответа от сервера")
+    except ssl.SSLError as e:
+        return HelperProbeResult(False, "tls", None, use_tls, False, f"Ошибка TLS: {e.reason or e.__class__.__name__}")
+    except Exception as e:
+        msg = str(e)
+        low = msg.lower()
+        if "tls_pin_mismatch" in low or "отпечаток" in low or "tls" in low:
+            return HelperProbeResult(False, "tls", None, use_tls, False, "Ошибка TLS: неверный сертификат или пин")
+        if "rejected auth" in low or "unauthorized" in low or "rate_limited" in low or "bad_auth" in low:
+            if "rate_limited" in low:
+                return HelperProbeResult(False, "auth", None, use_tls, False, "Отказ авторизации: слишком много попыток")
+            return HelperProbeResult(False, "auth", None, use_tls, False, "Отказ авторизации: неверный токен")
+        if "timed out" in low or "timeout" in low:
+            return HelperProbeResult(False, "timeout", None, use_tls, False, "Таймаут ожидания ответа от сервера")
+        return HelperProbeResult(False, "unreachable", None, use_tls, False, "Сервер недоступен или отклонил соединение")
+    finally:
+        if rc is not None:
+            rc.close()
+
+
 def test_helper_connection(
     host: str,
     port: int,
@@ -417,20 +477,8 @@ def test_helper_connection(
     spki_pins: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
     """Quick live diagnostic: authenticate with helper_server.py, verify TLS pin, measure RTT and remote DNS."""
-    t0 = time.perf_counter()
-    rc: TokenRelayClient | None = None
-    try:
-        rc = TokenRelayClient("TEST", host, port, token, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
-        rtt_ms = int((time.perf_counter() - t0) * 1000)
-        dns_ip = rc.resolve_host("chatgpt.com", timeout=2.5)
-        if dns_ip:
-            return True, f"Связь ОК ({rtt_ms} мс, IPv4 DNS готов)"
-        return True, f"Связь ОК ({rtt_ms} мс, без ответа DNS)"
-    except Exception as e:
-        return False, f"Ошибка: {e}"
-    finally:
-        if rc is not None:
-            rc.close()
+    res = test_helper_connection_detailed(host, port, token, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
+    return res.ok, res.message
 
 
 class TokenSniBridge:
@@ -465,7 +513,11 @@ class TokenSniBridge:
         self._running = False
         self.total_conns = 0
         self.total_bytes = 0
+        self.rx_bytes = 0
+        self.tx_bytes = 0
         self.local_fallback_bytes = 0
+        self.local_rx_bytes = 0
+        self.local_tx_bytes = 0
         self._seen_hosts: set[str] = set()
         self._dns_cache: dict[str, tuple[str, float]] = {}
 
@@ -519,8 +571,24 @@ class TokenSniBridge:
     def _add_bytes(self, n: int) -> None:
         self.total_bytes += n
 
+    def _add_bridge_tx(self, n: int) -> None:
+        self.total_bytes += n
+        self.tx_bytes += n
+
+    def _add_bridge_rx(self, n: int) -> None:
+        self.total_bytes += n
+        self.rx_bytes += n
+
     def _add_local_bytes(self, n: int) -> None:
         self.local_fallback_bytes += n
+
+    def _add_local_tx(self, n: int) -> None:
+        self.local_fallback_bytes += n
+        self.local_tx_bytes += n
+
+    def _add_local_rx(self, n: int) -> None:
+        self.local_fallback_bytes += n
+        self.local_rx_bytes += n
 
     def _resolve_direct_ipv4(self, host: str) -> str | None:
         now = time.monotonic()
@@ -699,7 +767,9 @@ class TokenSniBridge:
                 else:
                     up.sendall(initial)
                 self.local_fallback_bytes += len(initial)
-                byte_cb = self._add_local_bytes
+                self.local_tx_bytes += len(initial)
+                tx_cb = self._add_local_tx
+                rx_cb = self._add_local_rx
             else:
                 assert up is not None
                 if not self._track_socket(up):
@@ -713,10 +783,12 @@ class TokenSniBridge:
                 cli.settimeout(None)
                 up.sendall(initial)
                 self.total_bytes += len(initial)
-                byte_cb = self._add_bytes
+                self.tx_bytes += len(initial)
+                tx_cb = self._add_bridge_tx
+                rx_cb = self._add_bridge_rx
 
-            t1 = threading.Thread(target=_pipe_half, args=(cli, up, byte_cb), daemon=True)
-            t2 = threading.Thread(target=_pipe_half, args=(up, cli, byte_cb), daemon=True)
+            t1 = threading.Thread(target=_pipe_half, args=(cli, up, tx_cb), daemon=True)
+            t2 = threading.Thread(target=_pipe_half, args=(up, cli, rx_cb), daemon=True)
             t1.start()
             t2.start()
             t1.join()

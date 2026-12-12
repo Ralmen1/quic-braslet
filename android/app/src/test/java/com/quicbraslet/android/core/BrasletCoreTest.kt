@@ -29,6 +29,8 @@ class BrasletCoreTest {
         assertTrue(DomainRouter.isTcpBridgeDomain("web.telegram.org", active))
         assertFalse(DomainRouter.isManagedDomain("ya.ru", active))
         assertFalse(DomainRouter.isManagedDomain("www.google.com", active))
+        assertTrue(DomainRouter.isRuExcluded("yastatic.net"))
+        assertTrue(DomainRouter.isRuExcluded("cdn.yastatic.net"))
 
         assertTrue(DomainRouter.isTelegramDcIp("149.154.167.51"))
         assertTrue(DomainRouter.isTelegramDcIp("149.154.175.53"))
@@ -328,6 +330,151 @@ class BrasletCoreTest {
         } finally {
             try { srv.close() } catch (_: Exception) {}
         }
+    }
+
+    @Test
+    fun testRingPhaseContinuityAndSpeedChange() {
+        var now = 100.0
+        val ctrl = RingPhaseController(initialPeriodSec = 50.0, clockSec = { now }, initialAngle = 15.0)
+        assertEquals(15.0, ctrl.tick(), 1e-6)
+
+        repeat(10) {
+            now += 1.0
+            ctrl.tick()
+        }
+        assertEquals(87.0, ctrl.angle, 1e-6)
+
+        // Speed change commits elapsed time under OLD period (50s -> +36 deg -> 123 deg) without jump
+        repeat(4) {
+            now += 1.0
+            ctrl.tick()
+        }
+        now += 1.0
+        assertEquals(123.0, ctrl.setPeriod(20.0), 1e-6)
+
+        // Next 2s advance under NEW 20s period (+36 deg -> 159 deg)
+        now += 2.0
+        assertEquals(159.0, ctrl.tick(), 1e-6)
+
+        // Pause & resume across 40s background idle produces zero phase jump
+        now += 1.0
+        val pausedAngle = ctrl.pause()
+        assertEquals(177.0, pausedAngle, 1e-6)
+        now += 40.0
+        assertEquals(pausedAngle, ctrl.tick(), 1e-6)
+        assertEquals(pausedAngle, ctrl.resume(), 1e-6)
+        now += 0.5
+        assertEquals(186.0, ctrl.tick(), 1e-6)
+
+        // OS sleep jump (>5s single frame) must not teleport dot
+        now += 120.0
+        assertEquals(186.0, ctrl.tick(), 1e-6)
+    }
+
+    @Test
+    fun testTrafficSamplerAndCounterReset() {
+        val ts = TrafficSampler(windowSeconds = 30)
+        val s0 = ts.record(0L, 0L, null, nowSec = 10.0)
+        assertEquals(0.0, s0.rxMbps!!, 1e-6)
+        assertEquals("—", UiFormatters.formatLatencyMs(s0.latencyMs))
+
+        val s1 = ts.record(2L * 1_048_576L, 1_048_576L, 45L, nowSec = 11.0)
+        assertEquals(2.0, s1.rxMbps!!, 1e-6)
+        assertEquals(1.0, s1.txMbps!!, 1e-6)
+        assertEquals(3L * 1_048_576L, s1.windowBytes)
+        assertEquals("2,0 МБ/с", UiFormatters.formatSpeedMbps(s1.rxMbps))
+        assertEquals("3,00 МБ", UiFormatters.formatBytesRu(s1.windowBytes))
+        assertEquals("45 мс", UiFormatters.formatLatencyMs(s1.latencyMs))
+
+        // Counter reset -> re-baselines to 0.0 without negative/spike values
+        val s2 = ts.record(1024L, 512L, 50L, nowSec = 12.0)
+        assertEquals(0.0, s2.rxMbps!!, 1e-6)
+        assertEquals(0.0, s2.txMbps!!, 1e-6)
+
+        // Unavailable counters -> honest null -> "—"
+        val s3 = ts.record(null, null, null, nowSec = 13.0)
+        assertNull(s3.rxMbps)
+        assertEquals("—", UiFormatters.formatSpeedMbps(s3.rxMbps))
+    }
+
+    @Test
+    fun testConfigV2MigrationValidationAndRedaction() {
+        // Legacy custom server migration -> "Мой сервер"
+        val (profs, activeId) = BrasletConfig.migrateLegacyToV2(
+            legacyEu = "custom.example.net:9443",
+            legacyMsk = "",
+            legacyToken = "dummy_android_secret_77",
+            legacyUseTls = true,
+        )
+        assertEquals(2, profs.size)
+        assertEquals(BrasletConfig.BUILTIN_EU_PROFILE_ID, profs[0].id)
+        assertTrue(profs[0].builtin)
+        assertEquals("Мой сервер", profs[1].name)
+        assertEquals(profs[1].id, activeId)
+
+        // Serialize + parse round-trip & corrupt JSON returns null (never silently clobbers)
+        val json = BrasletConfig.serializeProfiles(profs) { "enc:$it" }
+        val parsed = BrasletConfig.parseProfiles(json) { it.removePrefix("enc:") }
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.size)
+        assertEquals("dummy_android_secret_77", parsed[1].token)
+        assertNull(BrasletConfig.parseProfiles("{broken_json") { it })
+
+        // Validation rules
+        val errs = BrasletConfig.validateProfileDraft(
+            name = "",
+            euRaw = "bad:99999",
+            mskRaw = "bad:99999",
+            tokenInput = "short",
+            existingProfiles = profs,
+        )
+        assertTrue(errs.containsKey("name"))
+        assertTrue(errs.containsKey("eu_endpoint"))
+        assertTrue(errs.containsKey("token"))
+
+        val sameErrs = BrasletConfig.validateProfileDraft(
+            name = "Node 2",
+            euRaw = "1.2.3.4:8443",
+            mskRaw = "1.2.3.4:8443",
+            tokenInput = "valid_secret_1234",
+            existingProfiles = profs,
+        )
+        assertTrue(sameErrs.containsKey("msk_endpoint"))
+
+        val keepErrs = BrasletConfig.validateProfileDraft(
+            name = "Мой сервер",
+            euRaw = "[2001:db8::1]:8443",
+            mskRaw = "",
+            tokenInput = "",
+            existingProfiles = profs,
+            editingId = profs[1].id,
+            existingToken = profs[1].token,
+        )
+        assertTrue(keepErrs.isEmpty())
+
+        // Domain normalization
+        val (validDoms, invalidDoms) = BrasletConfig.normalizeCustomDomains("HTTPS://Sub.Example.COM/a, *.foo.org., bad_dom, sub.example.com")
+        assertEquals(listOf("sub.example.com", "foo.org"), validDoms)
+        assertEquals(listOf("bad_dom"), invalidDoms)
+
+        // Secret redaction & RuntimeStats filtering
+        RuntimeStats.clearLogs()
+        RuntimeStats.setSecretRedactionValues(listOf("dummy_android_secret_77"))
+        RuntimeStats.log("[ИНФО] AUTH dummy_android_secret_77")
+        RuntimeStats.log("[ГОТОВО] Подключено")
+        RuntimeStats.log("[ОШИБКА] Отказ: dummy_android_secret_77")
+        val txt = RuntimeStats.getLogsText()
+        assertFalse(txt.contains("dummy_android_secret_77"))
+        assertTrue(txt.contains("[СКРЫТО]"))
+        assertEquals(1, RuntimeStats.getFilteredEntries(LogCategory.ERROR, "").size)
+        assertEquals(1, RuntimeStats.getFilteredEntries(null, "подключено").size)
+        RuntimeStats.clearLogs()
+
+        // Error classification
+        assertEquals("tls", UiFormatters.classifyHelperError("TLS_PIN_MISMATCH").first)
+        assertEquals("auth", UiFormatters.classifyHelperError("UNAUTHORIZED").first)
+        assertEquals("timeout", UiFormatters.classifyHelperError("SocketTimeoutException: timed out").first)
+        assertEquals("unreachable", UiFormatters.classifyHelperError("ConnectException").first)
     }
 
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {

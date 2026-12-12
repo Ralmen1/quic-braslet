@@ -1,4 +1,4 @@
-"""Local user settings management (%LOCALAPPDATA%/QuicBraslet/settings.json)."""
+"""Local user settings management (%LOCALAPPDATA%/QuicBraslet/settings.json) with v2 multi-profile migration."""
 
 from __future__ import annotations
 
@@ -7,9 +7,14 @@ import ctypes
 import ipaddress
 import json
 import os
+import re
 import sys
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any, Sequence
+
+CONFIG_VERSION = 2
 
 # Built-in community EU helper (strictly allowlisted light domains + 64KB/15s QUIC cap)
 PUBLIC_EU_ENDPOINT = "95.182.96.140:8443"
@@ -18,6 +23,24 @@ PUBLIC_QUIC_TOKEN = "public-quic-braslet-2026"
 PUBLIC_EU_SPKI_PINS: tuple[str, ...] = (
     "dcecdc44f7d1ad52b6efa16f44519d73f88e14bb08620e899e2ac3b983d08953",
 )
+
+BUILTIN_EU_PROFILE_ID = "builtin_eu"
+BUILTIN_EU_PROFILE_NAME = "Встроенный EU"
+
+# Palette key -> (Russian display label, Dark theme hex, Light theme hex)
+RING_PALETTES: dict[str, tuple[str, str, str]] = {
+    "emerald": ("Изумруд", "#00DF9A", "#00845E"),
+    "azure": ("Лазурь", "#38BDF8", "#0284C7"),
+    "lilac": ("Сирень", "#A78BFA", "#7C3AED"),
+    "rose": ("Роза", "#FB7185", "#E11D48"),
+    "amber": ("Янтарь", "#FBBF24", "#D97706"),
+}
+
+_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_AUTH_SECRET_RE = re.compile(r"(AUTH\s+)(\S+)", re.IGNORECASE)
+_DPAPI_SECRET_RE = re.compile(r"dpapi:[A-Za-z0-9+/=_-]+")
 
 SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
     "chatgpt": (
@@ -103,10 +126,64 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
 
 
 @dataclass
+class ServerProfile:
+    id: str
+    name: str
+    eu_endpoint: str
+    msk_endpoint: str = ""  # optional secondary helper for Google Anycast PoP matching
+    token: str = ""
+    use_tls: bool = True
+    server_spki_pin: str = ""
+    builtin: bool = False
+
+    def is_valid(self) -> bool:
+        tok = self.token.strip()
+        if parse_endpoint(self.eu_endpoint) is None:
+            return False
+        if self.msk_endpoint.strip():
+            m_ep = parse_endpoint(self.msk_endpoint)
+            if m_ep is None or m_ep == parse_endpoint(self.eu_endpoint):
+                return False
+        return len(tok) >= 8 and not any(c.isspace() for c in tok)
+
+    def effective_spki_pins(self) -> tuple[str, ...]:
+        if self.builtin or is_public_endpoint_and_token(self.eu_endpoint, self.token):
+            return PUBLIC_EU_SPKI_PINS
+        raw = self.server_spki_pin.strip().lower().replace(":", "")
+        if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw):
+            return (raw,)
+        return ()
+
+    def effective_use_tls(self) -> bool:
+        if self.builtin or self.effective_spki_pins():
+            return True
+        return bool(self.use_tls)
+
+
+def make_builtin_eu_profile() -> ServerProfile:
+    return ServerProfile(
+        id=BUILTIN_EU_PROFILE_ID,
+        name=BUILTIN_EU_PROFILE_NAME,
+        eu_endpoint=PUBLIC_EU_ENDPOINT,
+        msk_endpoint="",
+        token=PUBLIC_QUIC_TOKEN,
+        use_tls=True,
+        server_spki_pin="",
+        builtin=True,
+    )
+
+
+def is_public_endpoint_and_token(eu_endpoint: str, token: str) -> bool:
+    ep = parse_endpoint(eu_endpoint)
+    pub = parse_endpoint(PUBLIC_EU_ENDPOINT)
+    return ep is not None and ep == pub and token.strip() == PUBLIC_QUIC_TOKEN
+
+
+@dataclass
 class AppConfig:
-    mode: str = "local"  # "local" works with zero servers; "online" uses built-in public helper or own server
+    mode: str = "local"  # "local" works with zero servers; "online" uses selected server profile
     eu_endpoint: str = PUBLIC_EU_ENDPOINT
-    msk_endpoint: str = ""  # optional secondary helper for local Anycast PoP matching
+    msk_endpoint: str = ""  # optional secondary helper for Google Anycast PoP matching
     token: str = PUBLIC_QUIC_TOKEN
     use_tls: bool = True
     server_spki_pin: str = ""  # optional user-specified SHA-256 SPKI pin for custom server
@@ -117,16 +194,164 @@ class AppConfig:
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
     extra_tcp_domains: list[str] = field(default_factory=list)
-    theme: str = "light"  # "light" (Swiss clean) or "dark"
+    theme: str = "dark"  # "dark" (Swiss Minimal 2.0) or "light"
+    # v2 multi-profile & Swiss Minimal 2.0 UI preferences
+    config_version: int = CONFIG_VERSION
+    profiles: list[ServerProfile] = field(default_factory=list)
+    active_profile_id: str = BUILTIN_EU_PROFILE_ID
+    ring_color: str = "emerald"
+    ring_width: int = 3
+    ring_period_s: int = 50
+    ring_animate: bool = True
+    ring_glow: bool = True
+    show_timer: bool = True
+    show_metrics: bool = True
+    notify_connect: bool = True
+    notify_disconnect: bool = True
+    notify_mode_change: bool = True
+    debug_mode: bool = False
+
+    def __post_init__(self) -> None:
+        self.mode = "online" if self.mode == "online" else "local"
+        self.theme = "light" if str(self.theme).lower() == "light" else "dark"
+        if self.ring_color not in RING_PALETTES:
+            self.ring_color = "emerald"
+        self.ring_width = max(1, min(6, int(self.ring_width)))
+        self.ring_period_s = max(10, min(100, int(self.ring_period_s)))
+        self._ensure_profiles_initialized()
+
+    def _ensure_profiles_initialized(self) -> None:
+        # Normalize profile list and guarantee immutable built-in EU profile at index 0
+        normalized: list[ServerProfile] = [make_builtin_eu_profile()]
+        seen_ids = {BUILTIN_EU_PROFILE_ID}
+        for p in self.profiles:
+            if not isinstance(p, ServerProfile):
+                continue
+            if p.id == BUILTIN_EU_PROFILE_ID or p.builtin:
+                continue
+            pid = p.id.strip() or f"srv_{uuid.uuid4().hex[:8]}"
+            if pid in seen_ids:
+                pid = f"srv_{uuid.uuid4().hex[:8]}"
+            seen_ids.add(pid)
+            normalized.append(
+                ServerProfile(
+                    id=pid,
+                    name=p.name.strip() or "Сервер",
+                    eu_endpoint=p.eu_endpoint.strip(),
+                    msk_endpoint=p.msk_endpoint.strip(),
+                    token=p.token.strip(),
+                    use_tls=bool(p.use_tls),
+                    server_spki_pin=p.server_spki_pin.strip(),
+                    builtin=False,
+                )
+            )
+
+        # Backward compatibility: if constructed directly with custom eu_endpoint/token without profiles list
+        if len(normalized) == 1:
+            is_pub = is_public_endpoint_and_token(self.eu_endpoint, self.token)
+            if not is_pub and (self.eu_endpoint.strip() or self.token.strip() or self.msk_endpoint.strip()):
+                custom_id = "custom_migrated"
+                normalized.append(
+                    ServerProfile(
+                        id=custom_id,
+                        name="Мой сервер",
+                        eu_endpoint=self.eu_endpoint.strip(),
+                        msk_endpoint=self.msk_endpoint.strip(),
+                        token=self.token.strip(),
+                        use_tls=bool(self.use_tls),
+                        server_spki_pin=self.server_spki_pin.strip(),
+                        builtin=False,
+                    )
+                )
+                if self.active_profile_id == BUILTIN_EU_PROFILE_ID:
+                    self.active_profile_id = custom_id
+
+        self.profiles = normalized
+        if not any(p.id == self.active_profile_id for p in self.profiles):
+            self.active_profile_id = BUILTIN_EU_PROFILE_ID
+        self.sync_active_fields()
+
+    def active_profile(self) -> ServerProfile:
+        for p in self.profiles:
+            if p.id == self.active_profile_id:
+                return p
+        return self.profiles[0]
+
+    def get_profile(self, profile_id: str) -> ServerProfile | None:
+        for p in self.profiles:
+            if p.id == profile_id:
+                return p
+        return None
+
+    def sync_active_fields(self) -> None:
+        p = self.active_profile()
+        self.eu_endpoint = p.eu_endpoint
+        self.msk_endpoint = p.msk_endpoint
+        self.token = p.token
+        self.use_tls = p.effective_use_tls()
+        self.server_spki_pin = p.server_spki_pin
+
+    def select_profile(self, profile_id: str) -> bool:
+        if self.get_profile(profile_id) is None:
+            return False
+        self.active_profile_id = profile_id
+        self.sync_active_fields()
+        return True
+
+    def upsert_profile(self, profile: ServerProfile) -> ServerProfile:
+        if profile.id == BUILTIN_EU_PROFILE_ID or profile.builtin:
+            raise ValueError("Встроенный EU-профиль защищён от перезаписи.")
+        pid = profile.id.strip() or f"srv_{uuid.uuid4().hex[:8]}"
+        clean = ServerProfile(
+            id=pid,
+            name=profile.name.strip(),
+            eu_endpoint=profile.eu_endpoint.strip(),
+            msk_endpoint=profile.msk_endpoint.strip(),
+            token=profile.token.strip(),
+            use_tls=bool(profile.use_tls),
+            server_spki_pin=profile.server_spki_pin.strip(),
+            builtin=False,
+        )
+        for i, existing in enumerate(self.profiles):
+            if existing.id == pid:
+                self.profiles[i] = clean
+                self.sync_active_fields()
+                return clean
+        self.profiles.append(clean)
+        self.sync_active_fields()
+        return clean
+
+    def delete_profile(self, profile_id: str, fallback_profile_id: str = BUILTIN_EU_PROFILE_ID) -> bool:
+        if profile_id == BUILTIN_EU_PROFILE_ID:
+            return False
+        before = len(self.profiles)
+        self.profiles = [p for p in self.profiles if p.id != profile_id]
+        if len(self.profiles) == before:
+            return False
+        if self.active_profile_id == profile_id:
+            if self.get_profile(fallback_profile_id) is not None:
+                self.active_profile_id = fallback_profile_id
+            else:
+                self.active_profile_id = BUILTIN_EU_PROFILE_ID
+        self.sync_active_fields()
+        return True
+
+    def all_custom_secrets(self) -> list[str]:
+        out: list[str] = []
+        for p in self.profiles:
+            tok = p.token.strip()
+            if tok and tok != PUBLIC_QUIC_TOKEN:
+                out.append(tok)
+        if self.token.strip() and self.token.strip() != PUBLIC_QUIC_TOKEN:
+            out.append(self.token.strip())
+        return list(dict.fromkeys(out))
 
     def has_online_server(self) -> bool:
         tok = self.token.strip()
         return bool(parse_endpoint(self.eu_endpoint) and len(tok) >= 8 and not any(c.isspace() for c in tok))
 
     def is_using_public_helper(self) -> bool:
-        ep = parse_endpoint(self.eu_endpoint)
-        pub = parse_endpoint(PUBLIC_EU_ENDPOINT)
-        return ep is not None and ep == pub and self.token.strip() == PUBLIC_QUIC_TOKEN
+        return is_public_endpoint_and_token(self.eu_endpoint, self.token)
 
     def effective_spki_pins(self) -> tuple[str, ...]:
         if self.is_using_public_helper():
@@ -135,6 +360,20 @@ class AppConfig:
         if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw):
             return (raw,)
         return ()
+
+    def enabled_service_count(self) -> int:
+        return sum(
+            1
+            for flag in (
+                self.enable_chatgpt,
+                self.enable_claude,
+                self.enable_instagram,
+                self.enable_telegram,
+                self.enable_discord_tcp,
+                self.enable_books_forums,
+            )
+            if flag
+        )
 
     def active_tcp_bridge_domains(self) -> tuple[str, ...]:
         out: list[str] = []
@@ -230,6 +469,95 @@ def parse_endpoint(raw: str, default_port: int = 8443) -> tuple[str, int] | None
     return s, default_port
 
 
+def validate_profile_draft(
+    name: str,
+    eu_raw: str,
+    msk_raw: str,
+    token_input: str,
+    existing_profiles: Sequence[ServerProfile],
+    editing_id: str | None = None,
+    existing_token: str = "",
+    builtin: bool = False,
+) -> dict[str, str]:
+    """Validate server profile editor fields; returns per-field Russian error dict (empty = valid)."""
+    errors: dict[str, str] = {}
+    if builtin:
+        errors["name"] = "Встроенный профиль нельзя редактировать."
+        return errors
+
+    clean_name = name.strip()
+    if not clean_name:
+        errors["name"] = "Укажи название профиля."
+    elif len(clean_name) > 40:
+        errors["name"] = "Название слишком длинное (до 40 символов)."
+    else:
+        low = clean_name.casefold()
+        for p in existing_profiles:
+            if p.id != editing_id and p.name.strip().casefold() == low:
+                errors["name"] = "Профиль с таким именем уже существует."
+                break
+
+    eu_ep = parse_endpoint(eu_raw)
+    if not eu_raw.strip():
+        errors["eu_endpoint"] = "Укажи адрес основного сервера."
+    elif eu_ep is None:
+        errors["eu_endpoint"] = "Неверный формат адреса или порт вне диапазона 1-65535."
+
+    msk_clean = msk_raw.strip()
+    if msk_clean:
+        msk_ep = parse_endpoint(msk_clean)
+        if msk_ep is None:
+            errors["msk_endpoint"] = "Неверный формат доп. адреса или порт вне 1-65535."
+        elif eu_ep is not None and msk_ep == eu_ep:
+            errors["msk_endpoint"] = "Дополнительный сервер не должен совпадать с основным."
+
+    tok = token_input.strip()
+    if not tok and editing_id and existing_token.strip():
+        effective_tok = existing_token.strip()
+    else:
+        effective_tok = tok
+    if len(effective_tok) < 8:
+        errors["token"] = "Токен должен быть не короче 8 символов."
+    elif any(c.isspace() for c in effective_tok):
+        errors["token"] = "Токен не должен содержать пробелы."
+
+    return errors
+
+
+def normalize_custom_domains(raw: str) -> tuple[list[str], list[str]]:
+    """Normalize comma/newline-separated custom domains -> (valid_deduped, invalid_items)."""
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for chunk in re.split(r"[,;\n]+", raw or ""):
+        item = chunk.strip().lower()
+        if not item:
+            continue
+        if "://" in item:
+            item = item.split("://", 1)[1]
+        item = item.split("/", 1)[0].strip().lstrip(".").rstrip(".")
+        if item.startswith("*."):
+            item = item[2:]
+        if not item or len(item) > 253 or not _DOMAIN_RE.match(item):
+            invalid.append(chunk.strip())
+            continue
+        if item not in seen:
+            seen.add(item)
+            valid.append(item)
+    return valid, invalid
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub authentication tokens and DPAPI blobs from any text before logging or display."""
+    out = _AUTH_SECRET_RE.sub(r"\1[СКРЫТО]", text)
+    out = _DPAPI_SECRET_RE.sub("dpapi:[СКРЫТО]", out)
+    for sec in extra_secrets:
+        s = (sec or "").strip()
+        if len(s) >= 6 and s != PUBLIC_QUIC_TOKEN and s in out:
+            out = out.replace(s, "[СКРЫТО]")
+    return out
+
+
 def _dpapi_protect(text: str) -> str | None:
     if sys.platform != "win32" or not text:
         return None
@@ -243,7 +571,9 @@ def _dpapi_protect(text: str) -> str | None:
         out_blob = _Blob()
         crypt32 = ctypes.windll.crypt32
         k32 = ctypes.windll.kernel32
-        if not crypt32.CryptProtectData(ctypes.byref(in_blob), "QuicBraslet", None, None, None, 0x01, ctypes.byref(out_blob)):
+        if not crypt32.CryptProtectData(
+            ctypes.byref(in_blob), "QuicBraslet", None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
             return None
         try:
             enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
@@ -267,7 +597,9 @@ def _dpapi_unprotect(encoded: str) -> str | None:
         out_blob = _Blob()
         crypt32 = ctypes.windll.crypt32
         k32 = ctypes.windll.kernel32
-        if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
             return None
         try:
             return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
@@ -277,62 +609,174 @@ def _dpapi_unprotect(encoded: str) -> str | None:
         return None
 
 
+def _decrypt_token(raw_tok: str) -> str:
+    s = (raw_tok or "").strip()
+    if s.startswith("dpapi:"):
+        return (_dpapi_unprotect(s) or "").strip()
+    return s
+
+
+def _encrypt_token(tok: str) -> str:
+    s = (tok or "").strip()
+    if s and s != PUBLIC_QUIC_TOKEN:
+        enc = _dpapi_protect(s)
+        if enc:
+            return enc
+    return s
+
+
 def settings_path() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
     return base / "QuicBraslet" / "settings.json"
 
 
-def load_config() -> AppConfig:
-    p = settings_path()
-    if not p.exists():
-        return AppConfig()
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        mode = data.get("mode", "local")
-        if mode not in ("local", "online"):
-            mode = "local"
-        extra = data.get("extra_tcp_domains", [])
-        if not isinstance(extra, list):
-            extra = []
+def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
+    """Parse raw JSON dict (v1 or v2) into AppConfig; returns (cfg, did_migrate)."""
+    ver = int(data.get("config_version", 1) or 1)
+    did_migrate = ver < CONFIG_VERSION
+
+    mode = str(data.get("mode", "local"))
+    if mode not in ("local", "online"):
+        mode = "local"
+
+    extra_raw = data.get("extra_tcp_domains", [])
+    if isinstance(extra_raw, list):
+        extra = [str(d).strip().lower() for d in extra_raw if str(d).strip()]
+    else:
+        extra = []
+
+    # Preserve existing user's saved theme (legacy v1 defaulted to "light")
+    default_theme = "light" if ver < 2 else "dark"
+    theme = "light" if str(data.get("theme", default_theme)).lower() == "light" else "dark"
+
+    profiles: list[ServerProfile] = [make_builtin_eu_profile()]
+    active_id = BUILTIN_EU_PROFILE_ID
+
+    raw_profiles = data.get("profiles")
+    if isinstance(raw_profiles, list) and ver >= 2:
+        seen_ids = {BUILTIN_EU_PROFILE_ID}
+        for item in raw_profiles:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id", "")).strip()
+            if pid == BUILTIN_EU_PROFILE_ID or bool(item.get("builtin", False)):
+                continue
+            if not pid or pid in seen_ids:
+                pid = f"srv_{uuid.uuid4().hex[:8]}"
+            seen_ids.add(pid)
+            profiles.append(
+                ServerProfile(
+                    id=pid,
+                    name=str(item.get("name", "Сервер")).strip() or "Сервер",
+                    eu_endpoint=str(item.get("eu_endpoint", "")).strip(),
+                    msk_endpoint=str(item.get("msk_endpoint", "")).strip(),
+                    token=_decrypt_token(str(item.get("token", ""))),
+                    use_tls=bool(item.get("use_tls", True)),
+                    server_spki_pin=str(item.get("server_spki_pin", "")).strip(),
+                    builtin=False,
+                )
+            )
+        cand_id = str(data.get("active_profile_id", BUILTIN_EU_PROFILE_ID)).strip()
+        active_id = cand_id if any(p.id == cand_id for p in profiles) else BUILTIN_EU_PROFILE_ID
+    else:
+        # Migrate legacy v1 single-server settings cleanly into v2 profiles!
         saved_eu = str(data.get("eu_endpoint", "")).strip()
-        raw_tok = str(data.get("token", "")).strip()
-        if raw_tok.startswith("dpapi:"):
-            saved_tok = (_dpapi_unprotect(raw_tok) or "").strip()
+        saved_msk = str(data.get("msk_endpoint", "")).strip()
+        saved_tok = _decrypt_token(str(data.get("token", "")))
+        saved_tls = bool(data.get("use_tls", True))
+        saved_pin = str(data.get("server_spki_pin", "")).strip()
+
+        if (saved_eu or saved_tok or saved_msk) and not is_public_endpoint_and_token(saved_eu, saved_tok):
+            migrated = ServerProfile(
+                id="migrated_v1",
+                name="Мой сервер",
+                eu_endpoint=saved_eu,
+                msk_endpoint=saved_msk,
+                token=saved_tok,
+                use_tls=saved_tls,
+                server_spki_pin=saved_pin,
+                builtin=False,
+            )
+            profiles.append(migrated)
+            active_id = migrated.id
         else:
-            saved_tok = raw_tok
-        # Auto-populate built-in public helper if user never saved a custom server
-        if not saved_eu and not saved_tok:
-            saved_eu = PUBLIC_EU_ENDPOINT
-            saved_tok = PUBLIC_QUIC_TOKEN
-        return AppConfig(
-            mode=mode,
-            eu_endpoint=saved_eu,
-            msk_endpoint=str(data.get("msk_endpoint", "")).strip(),
-            token=saved_tok,
-            use_tls=bool(data.get("use_tls", True)),
-            server_spki_pin=str(data.get("server_spki_pin", "")).strip(),
-            enable_chatgpt=bool(data.get("enable_chatgpt", True)),
-            enable_claude=bool(data.get("enable_claude", True)),
-            enable_instagram=bool(data.get("enable_instagram", True)),
-            enable_telegram=bool(data.get("enable_telegram", True)),
-            enable_discord_tcp=bool(data.get("enable_discord_tcp", True)),
-            enable_books_forums=bool(data.get("enable_books_forums", True)),
-            extra_tcp_domains=[str(d).strip().lower() for d in extra if str(d).strip()],
-            theme="dark" if str(data.get("theme", "light")).lower() == "dark" else "light",
-        )
-    except Exception:
-        return AppConfig()
+            active_id = BUILTIN_EU_PROFILE_ID
+
+    cfg = AppConfig(
+        mode=mode,
+        enable_chatgpt=bool(data.get("enable_chatgpt", True)),
+        enable_claude=bool(data.get("enable_claude", True)),
+        enable_instagram=bool(data.get("enable_instagram", True)),
+        enable_telegram=bool(data.get("enable_telegram", True)),
+        enable_discord_tcp=bool(data.get("enable_discord_tcp", True)),
+        enable_books_forums=bool(data.get("enable_books_forums", True)),
+        extra_tcp_domains=extra,
+        theme=theme,
+        config_version=CONFIG_VERSION,
+        profiles=profiles,
+        active_profile_id=active_id,
+        ring_color=str(data.get("ring_color", "emerald")),
+        ring_width=int(data.get("ring_width", 3)),
+        ring_period_s=int(data.get("ring_period_s", 50)),
+        ring_animate=bool(data.get("ring_animate", True)),
+        ring_glow=bool(data.get("ring_glow", True)),
+        show_timer=bool(data.get("show_timer", True)),
+        show_metrics=bool(data.get("show_metrics", True)),
+        notify_connect=bool(data.get("notify_connect", True)),
+        notify_disconnect=bool(data.get("notify_disconnect", True)),
+        notify_mode_change=bool(data.get("notify_mode_change", True)),
+        debug_mode=bool(data.get("debug_mode", False)),
+    )
+    return cfg, did_migrate
 
 
-def save_config(cfg: AppConfig) -> None:
-    p = settings_path()
+def load_config_detailed(path: Path | None = None) -> tuple[AppConfig, str]:
+    """Load config with idempotent v1->v2 migration. Never overwrites corrupt files with builtin defaults."""
+    p = path or settings_path()
+    if not p.exists():
+        return AppConfig(), ""
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+        if not isinstance(data, dict):
+            raise ValueError("Корневой объект настроек должен быть JSON-словарем.")
+        cfg, did_migrate = _parse_config_dict(data)
+        if did_migrate:
+            try:
+                save_config(cfg, path=p)
+            except Exception:
+                pass
+        return cfg, ""
+    except Exception as exc:
+        # Preserve corrupt file untouched (and keep a .corrupt backup); NEVER silently overwrite with builtin EU!
+        try:
+            bak = p.with_suffix(".json.corrupt")
+            if p.exists() and not bak.exists():
+                bak.write_bytes(p.read_bytes())
+        except Exception:
+            pass
+        return AppConfig(), f"Ошибка чтения настроек ({exc.__class__.__name__}). Файл сохранён без перезаписи."
+
+
+def load_config(path: Path | None = None) -> AppConfig:
+    cfg, _ = load_config_detailed(path=path)
+    return cfg
+
+
+def save_config(cfg: AppConfig, path: Path | None = None) -> None:
+    p = path or settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
+    cfg.sync_active_fields()
     data = asdict(cfg)
-    tok = str(data.get("token", "")).strip()
-    if tok and tok != PUBLIC_QUIC_TOKEN:
-        enc = _dpapi_protect(tok)
-        if enc:
-            data["token"] = enc
+    data["config_version"] = CONFIG_VERSION
+    data["token"] = _encrypt_token(str(data.get("token", "")))
+    enc_profiles: list[dict[str, Any]] = []
+    for item in data.get("profiles", []):
+        if isinstance(item, dict):
+            cp = dict(item)
+            cp["token"] = _encrypt_token(str(cp.get("token", "")))
+            enc_profiles.append(cp)
+    data["profiles"] = enc_profiles
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, p)

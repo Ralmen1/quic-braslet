@@ -12,6 +12,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
@@ -44,11 +45,17 @@ class HelperRelayClient(
     val isClosed: Boolean
         get() = closed
 
-    private val sock: Socket = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
-    private val out: OutputStream = sock.getOutputStream()
-    private val inp: BufferedInputStream = BufferedInputStream(sock.getInputStream())
+    val connectRttMs: Long
+
+    private val sock: Socket
+    private val out: OutputStream
+    private val inp: BufferedInputStream
 
     init {
+        val t0 = System.nanoTime()
+        sock = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
+        out = sock.getOutputStream()
+        inp = BufferedInputStream(sock.getInputStream())
         sock.soTimeout = 8000
         out.write("AUTH $token QUIC_MUX\n".toByteArray(Charsets.UTF_8))
         out.flush()
@@ -57,6 +64,7 @@ class HelperRelayClient(
             sock.close()
             throw IllegalStateException("Helper $name ($host:$port) rejected auth: $resp")
         }
+        connectRttMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
         sock.soTimeout = 0
         Thread(::readLoop, "relay-$name").apply { isDaemon = true }.start()
     }
@@ -285,6 +293,46 @@ class HelperRelayClient(
             return s to ip
         }
 
+        fun testConnectionDetailed(
+            host: String,
+            port: Int,
+            token: String,
+            useTls: Boolean,
+            protectSocket: (Socket) -> Boolean = { true },
+            spkiPins: List<String> = emptyList(),
+            cancelFlag: AtomicBoolean? = null,
+        ): HelperProbeResult {
+            if (cancelFlag?.get() == true) {
+                return HelperProbeResult(false, "cancelled", null, useTls, false, "Проверка отменена")
+            }
+            val t0 = System.nanoTime()
+            var rc: HelperRelayClient? = null
+            return try {
+                rc = HelperRelayClient("TEST", host, port, token, useTls, protectSocket, spkiPins)
+                val rttMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                if (cancelFlag?.get() == true) {
+                    return HelperProbeResult(false, "cancelled", rttMs, useTls, false, "Проверка отменена")
+                }
+                val ip = rc.resolveHost("chatgpt.com", 2500L)
+                if (cancelFlag?.get() == true) {
+                    return HelperProbeResult(false, "cancelled", rttMs, useTls, ip != null, "Проверка отменена")
+                }
+                val proto = if (useTls) "TLS" else "TCP"
+                if (ip != null) {
+                    HelperProbeResult(true, "ok", rttMs, useTls, true, "Ответ за $rttMs мс · $proto · DNS ОК")
+                } else {
+                    HelperProbeResult(true, "ok", rttMs, useTls, false, "Ответ за $rttMs мс · $proto · без ответа DNS")
+                }
+            } catch (e: Exception) {
+                val (cat, friendly) = UiFormatters.classifyHelperError(
+                    "${e.javaClass.simpleName}: ${e.message ?: ""}"
+                )
+                HelperProbeResult(false, cat, null, useTls, false, friendly)
+            } finally {
+                rc?.close()
+            }
+        }
+
         fun testConnection(
             host: String,
             port: Int,
@@ -293,22 +341,8 @@ class HelperRelayClient(
             protectSocket: (Socket) -> Boolean = { true },
             spkiPins: List<String> = emptyList(),
         ): Pair<Boolean, String> {
-            val t0 = System.nanoTime()
-            var rc: HelperRelayClient? = null
-            return try {
-                rc = HelperRelayClient("TEST", host, port, token, useTls, protectSocket, spkiPins)
-                val rttMs = ((System.nanoTime() - t0) / 1_000_000L).toInt()
-                val ip = rc.resolveHost("chatgpt.com", 2500L)
-                if (ip != null) {
-                    true to "Связь ОК ($rttMs мс, IPv4 DNS готов)"
-                } else {
-                    true to "Связь ОК ($rttMs мс, без ответа DNS)"
-                }
-            } catch (e: Exception) {
-                false to "Ошибка: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                rc?.close()
-            }
+            val res = testConnectionDetailed(host, port, token, useTls, protectSocket, spkiPins)
+            return res.ok to res.message
         }
 
         /** Returns null strictly on EOF before any bytes, empty string on blank line, or trimmed ASCII line. */

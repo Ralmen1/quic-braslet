@@ -198,7 +198,9 @@ class LocalSocks5Router(
             euPort = eu.second
             val helperLabel = if (isPublicHelper) "встроенный публичный помощник (QUIC + ИИ)" else "основной помощник"
             RuntimeStats.log("[1/3] Подключаю $helperLabel ($euHost:$euPort)...")
-            relayEu = HelperRelayClient("EU", euHost, euPort, config.token.trim(), effectiveUseTls, protectSocket, spkiPins)
+            val euClient = HelperRelayClient("EU", euHost, euPort, config.token.trim(), effectiveUseTls, protectSocket, spkiPins)
+            relayEu = euClient
+            RuntimeStats.lastLatencyMs.set(euClient.connectRttMs)
             if (isPublicHelper) {
                 RuntimeStats.log("      Публичный помощник готов (QUIC-Браслет + ChatGPT/Claude/Gemini/Grok + локальный TCP).")
             } else {
@@ -1031,6 +1033,11 @@ class LocalSocks5Router(
             while (true) {
                 val n = inp.read(buf)
                 if (n <= 0) break
+                if (isUpstreamToClient) {
+                    RuntimeStats.totalRxBytes.addAndGet(n.toLong())
+                } else {
+                    RuntimeStats.totalTxBytes.addAndGet(n.toLong())
+                }
                 if (stats != null) {
                     if (isUpstreamToClient) {
                         if (stats.firstRxAtMs == 0L) {
@@ -1220,6 +1227,7 @@ class LocalSocks5Router(
                                 fl.directValidated = true
                                 fl.directRxTotal += rp.length
                                 RuntimeStats.directBytes.addAndGet(rp.length.toLong())
+                                RuntimeStats.totalRxBytes.addAndGet(rp.length.toLong())
                                 sendBackToTun(fl.origDstIp, 443, rb, rp.length)
                                 // On 64KB/15s capped public helper (no ping-pong), close relay once direct path is proven!
                                 if (!fl.pingPongEnabled && !fl.relayClosed && fl.directRxTotal >= 4096L) {
@@ -1555,6 +1563,7 @@ class LocalSocks5Router(
                             }
                             newFlow.relayBytesTotal += rx.size
                             RuntimeStats.relayBytes.addAndGet(rx.size.toLong())
+                            RuntimeStats.totalRxBytes.addAndGet(rx.size.toLong())
                             sendBackToTun(dstIp, 443, rx)
                         }
                         if (addSeenLog("quic:$sni")) {
@@ -1594,6 +1603,7 @@ class LocalSocks5Router(
                         try {
                             ds.send(DatagramPacket(payload, payload.size, InetAddress.getByName(fl.targetIp), 443))
                             RuntimeStats.directBytes.addAndGet(payload.size.toLong())
+                            RuntimeStats.totalTxBytes.addAndGet(payload.size.toLong())
                             if (fl.directTxSinceRxAt == 0L) fl.directTxSinceRxAt = now
                             fl.directTxSinceRxCount++
                         } catch (_: Exception) {
@@ -1602,6 +1612,7 @@ class LocalSocks5Router(
                         fl.relay.send(fl.fid, payload)
                         fl.relayBytesTotal += payload.size
                         RuntimeStats.relayBytes.addAndGet(payload.size.toLong())
+                        RuntimeStats.totalTxBytes.addAndGet(payload.size.toLong())
                     }
                     continue
                 }

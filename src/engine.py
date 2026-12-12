@@ -86,6 +86,7 @@ RU_EXCLUDE_SUFFIXES = (
     ".by",
     "yandex.com",
     "yandex.net",
+    "yastatic.net",
     "vk.com",
     "vk.me",
     "vkuservideo.net",
@@ -683,14 +684,29 @@ class BrasletEngine:
     def get_stats(self) -> dict[str, Any]:
         qp = self.quic_proxy
         sb = self.sni_bridge
+        tg = self.tg_bridge
         d_kb = ((qp.totals.direct_tx + qp.totals.direct_rx) / 1024.0) if qp else 0.0
         r_kb = ((qp.totals.relay_tx + qp.totals.relay_rx) / 1024.0) if qp else 0.0
         pct = (100.0 * d_kb / (d_kb + r_kb)) if (d_kb + r_kb) > 0 else 0.0
+        rx_b = (
+            (qp.totals.direct_rx + qp.totals.relay_rx if qp else 0)
+            + (sb.rx_bytes + sb.local_rx_bytes if sb else 0)
+            + (tg.rx_bytes if tg else 0)
+        )
+        tx_b = (
+            (qp.totals.direct_tx + qp.totals.relay_tx if qp else 0)
+            + (sb.tx_bytes + sb.local_tx_bytes if sb else 0)
+            + (tg.tx_bytes if tg else 0)
+        )
+        bridge_b = (sb.total_bytes if sb else 0) + (qp.totals.relay_rx + qp.totals.relay_tx if qp else 0)
+        has_counters = self.mode == "online" or (tg is not None and (tg.rx_bytes + tg.tx_bytes) > 0)
+        latency_ms = self.relay_eu.connect_rtt_ms if (self.mode == "online" and self.relay_eu is not None) else None
         return {
             "mode": self.mode,
             "running": self._running,
             "ready": self._ready,
             "uptime_s": int(time.perf_counter() - self._started_at) if (self._running and self._started_at) else 0,
+            "started_monotonic": self._started_at,
             "direct_kb": d_kb,
             "relay_kb": r_kb,
             "direct_pct": pct,
@@ -700,6 +716,12 @@ class BrasletEngine:
             "quic_resets": qp.total_resets_intercepted if qp else 0,
             "tcp_conns": sb.total_conns if sb else 0,
             "tcp_kb": (sb.total_bytes / 1024.0) if sb else 0.0,
+            "bridge_bytes": bridge_b,
+            "rx_bytes": rx_b if has_counters else None,
+            "tx_bytes": tx_b if has_counters else None,
+            "has_traffic_counters": has_counters,
+            "traffic_scope": "Трафик моста / прокси" if self.mode == "online" else ("Трафик Telegram WS" if has_counters else "Не измеряется в локальном режиме"),
+            "latency_ms": latency_ms,
             "local_tcp_splits": self.total_local_tcp_splits,
             "local_quic_drops": self.total_local_quic_drops,
             "voice_bypassed": self.total_voice_bypassed,

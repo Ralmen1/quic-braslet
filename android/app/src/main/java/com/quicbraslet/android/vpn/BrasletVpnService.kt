@@ -12,6 +12,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.quicbraslet.android.R
 import com.quicbraslet.android.core.BrasletConfig
@@ -19,6 +20,7 @@ import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.RuntimeStats
 import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.ui.MainActivity
+import com.quicbraslet.android.widget.BrasletWidgetProvider
 import hev.htproxy.TProxyService
 import java.io.File
 import java.net.Inet6Address
@@ -50,7 +52,12 @@ class BrasletVpnService : VpnService() {
                     if (sessionGen.get() == myGen) {
                         stopTunnelInternal(silent = false, removeForeground = true)
                         RuntimeStats.state = RuntimeStats.STATE_OFF
+                        RuntimeStats.activeProfileId = null
+                        RuntimeStats.activeProfileName = ""
+                        RuntimeStats.startedAtMs = 0L
+                        RuntimeStats.startedElapsedMs = 0L
                         RuntimeStats.notifyListeners()
+                        BrasletWidgetProvider.updateAllWidgets(this)
                         stopSelf()
                     }
                 }
@@ -78,12 +85,18 @@ class BrasletVpnService : VpnService() {
             if (sessionGen.get() != myGen) return
 
             val cfg = BrasletConfig.load(this)
+            RuntimeStats.setSecretRedactionValues(cfg.allCustomSecrets())
             RuntimeStats.debugMode = cfg.debugMode
             val extDir = getExternalFilesDir(null)
             RuntimeStats.setDebugLogFile(if (extDir != null) File(extDir, "debug.log") else null, truncate = cfg.debugMode)
             RuntimeStats.reset()
+            val prof = cfg.activeProfile()
+            RuntimeStats.activeMode = cfg.mode
+            RuntimeStats.activeProfileId = if (cfg.mode == BrasletConfig.MODE_ONLINE) prof.id else null
+            RuntimeStats.activeProfileName = if (cfg.mode == BrasletConfig.MODE_ONLINE) prof.name else "Локально"
             RuntimeStats.state = RuntimeStats.STATE_CONNECTING
             RuntimeStats.notifyListeners()
+            BrasletWidgetProvider.updateAllWidgets(this)
             val hasUnderlyingIpv6 = detectUnderlyingIpv6()
             if (cfg.debugMode) {
                 logNetworkSnapshot(cfg, hasUnderlyingIpv6)
@@ -177,13 +190,14 @@ class BrasletVpnService : VpnService() {
 
             registerNetworkWatcher()
             RuntimeStats.startedAtMs = System.currentTimeMillis()
+            RuntimeStats.startedElapsedMs = SystemClock.elapsedRealtime()
             RuntimeStats.state = if (cfg.mode == BrasletConfig.MODE_ONLINE) {
                 RuntimeStats.STATE_ONLINE
             } else {
                 RuntimeStats.STATE_LOCAL
             }
             val title = if (cfg.mode == BrasletConfig.MODE_ONLINE) {
-                "Активно: Онлайн (QUIC-Браслет)"
+                "Активно: Онлайн (${prof.name})"
             } else {
                 "Активно: Локальный (без серверов)"
             }
@@ -191,6 +205,7 @@ class BrasletVpnService : VpnService() {
             nm?.notify(NOTIF_ID, buildNotification(title, cfg.mode))
             RuntimeStats.log("[ГОТОВО] $title")
             RuntimeStats.notifyListeners()
+            BrasletWidgetProvider.updateAllWidgets(this)
             startUpdateWatcher()
         } catch (e: Exception) {
             if (tproxyStarted) {
@@ -206,8 +221,12 @@ class BrasletVpnService : VpnService() {
                 RuntimeStats.lastError = msg
                 RuntimeStats.log("[ОШИБКА] $msg")
                 stopTunnelInternal(silent = true, removeForeground = true)
-                RuntimeStats.state = RuntimeStats.STATE_OFF
+                RuntimeStats.state = RuntimeStats.STATE_ERROR
+                RuntimeStats.activeProfileId = null
+                RuntimeStats.startedAtMs = 0L
+                RuntimeStats.startedElapsedMs = 0L
                 RuntimeStats.notifyListeners()
+                BrasletWidgetProvider.updateAllWidgets(this)
                 stopSelf()
             }
         }
@@ -353,7 +372,11 @@ class BrasletVpnService : VpnService() {
         lifecycleExec.execute {
             stopTunnelInternal(silent = false, removeForeground = true)
             RuntimeStats.state = RuntimeStats.STATE_OFF
+            RuntimeStats.activeProfileId = null
+            RuntimeStats.startedAtMs = 0L
+            RuntimeStats.startedElapsedMs = 0L
             RuntimeStats.notifyListeners()
+            BrasletWidgetProvider.updateAllWidgets(this)
             stopSelf()
         }
         super.onRevoke()

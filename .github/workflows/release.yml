@@ -41,8 +41,10 @@ jobs:
       - name: Fetch official WinDivert 2.2.2 (verified SHA-256)
         run: python scripts/fetch_windivert.py
 
-      - name: Run unit and loopback integration tests
-        run: python tests/test_suite.py
+      - name: Run unit, UI and loopback integration tests
+        run: |
+          python tests/test_suite.py
+          python tests/test_ui_swiss.py
 
       - name: Build portable QuicBraslet.exe
         run: python scripts/build_exe.py
