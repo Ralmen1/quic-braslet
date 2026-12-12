@@ -2,131 +2,172 @@
 
 # QuicBraslet
 
-**YouTube 4K, Discord (чат + голос), RuTracker, Claude, ChatGPT и Instagram в обычном Chrome**  
-без VPN на весь трафик, без батников Zapret и без поломки банков, Госуслуг и игр
+**Обход DPI, прозрачный Telegram без прокси, YouTube, Discord и ИИ-сервисы на Windows и Android (без root)**  
+Без VPN на весь трафик, без подбора батников и без поломки банков РФ, Госуслуг и игр
 
-[![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=Скачать&color=22d3ee&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#быстрый-старт)
-[![Android](https://img.shields.io/badge/Android-10%20%E2%80%94%2015%20(без%20root)-3fb950?style=for-the-badge)](#android-приложение-без-root)
-[![Zero MITM](https://img.shields.io/badge/Zero--MITM-Без%20подмены%20SSL-3fb950?style=for-the-badge)](#простыми-словами-как-это-работает)
+[![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-скачать-и-запустить)
+[![Android](https://img.shields.io/badge/Android-10--15%20%28%D0%B1%D0%B5%D0%B7%20root%29-3fb950?style=for-the-badge)](#android-без-root)
+[![Zero MITM](https://img.shields.io/badge/Zero--MITM-%D0%91%D0%B5%D0%B7%20%D0%BF%D0%BE%D0%B4%D0%BC%D0%B5%D0%BD%D1%8B%20SSL-3fb950?style=for-the-badge)](SECURITY.md)
 [![License](https://img.shields.io/badge/License-MIT-30363d?style=for-the-badge)](LICENSE)
 
 <br />
 
-<img src="docs/how_it_works.png" alt="Наглядная разница: VPN vs Zapret vs QuicBraslet" width="900" />
+<p align="center">
+  <img src="docs/preview_online.png" alt="QuicBraslet - главный экран (тёмная тема, Онлайн)" width="270" />
+  &nbsp;
+  <img src="docs/preview_local.png" alt="QuicBraslet - главный экран (светлая тема, Локальный)" width="270" />
+  &nbsp;
+  <img src="docs/preview_stats.png" alt="QuicBraslet - статистика сеанса и график 30 с" width="270" />
+</p>
 
 </div>
 
 ---
 
-## Простыми словами: чем это лучше обычного Zapret?
+## Чем QuicBraslet отличается от Zapret, ByeDPI и VPN
 
-У классического **Zapret** две вечные боли:
-1. Нужно перебирать десяток батников (`ALT1..ALT10`) под своего провайдера, и после очередного апдейта ТСПУ всё снова отваливается.
-2. Он **не открывает сайты с геоблоком** (`Claude`, `ChatGPT`, `Instagram`) и не пробивает полные блокировки по IP.
+- **Локальный режим без серверов (0 нагрузки на VPS):** работает сразу после установки на Windows (WinDivert + PAWS/SNI + Discord Voice) и Android без root (`VpnService` + адаптивный автоподбор 6 стратегий + многоточечный разрез SNI). Не нужно перебирать `.bat` и флаги вручную.
+- **Прозрачный Telegram без настройки прокси внутри клиента:** работает в Telegram Desktop на Windows и в мобильном приложении на Android (Wi-Fi и 4G/5G, включая сети с блокировкой IP Telegram на этапе TCP SYN). Использует цепочку без нагрузки на сервер: прямой IPv6 DC -> Cloudflare IPv6 WSS -> IPv4 WSS с разрезом TLS ClientHello.
+- **Онлайн-режим с RFC 9000 QUIC Connection Migration:** в отличие от обычного VPN, для мигрирующих QUIC-потоков (например, видеопотока YouTube на `googlevideo.com`) через сервер-помощник проходят только стартовые 5-16 КБ рукопожатия, а остальной медиапоток возвращается напрямую на ваш домашний IP.
+- **Геоблоки и ИИ в одном окне (Zero-MITM):** встроенный публичный EU-помощник с SPKI-пиннингом открывает ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, RuTracker и Flibusta сразу без настройки. Подключение собственного Linux VPS в 1 команду добавляет Instagram, произвольные домены и личный IP.
+- **Российские сайты, банки и игры идут напрямую:** `.ru`, `.рф`, `.by`, банки (Сбер, Т-Банк, ВТБ, Альфа и др.), Госуслуги, Яндекс, VK, Ozon, Wildberries, Twitch CDN и онлайн-игры не трогаются.
 
-**QuicBraslet решает обе проблемы сразу:**
+### Сравнение
 
-- **95-98% тяжёлого трафика идёт напрямую на твой IP** — видео YouTube 4K, RuTracker, картинки и медиа Discord НЕ грузят сервер. В Онлайн-режиме сервер-помощник тратит всего **5-13 КБ** на старт соединения, а дальше поток льётся напрямую на скорости твоего провайдера.
-- **Нет гонки с батниками и фейками** — в Онлайн-режиме QUIC-рукопожатие вообще не встречает ТСПУ, поэтому работает одинаково стабильно на Ростелекоме, МТС, Билайне, Мегафоне и Дом.ру.
-- **Открывает и ТСПУ, и геоблоки в одном окне** — `Claude`, `ChatGPT`, `Instagram`, `Flibusta` и обновления `Discord` автоматически идут через встроенный Zero-MITM TCP-мост (без подмены сертификатов и без VPN-адаптера).
-- **Есть Локальный режим вообще без серверов** — нужен только YouTube, RuTracker, Discord и Flibusta без VPS? Переключаешь в **Локальный** в 1 клик (свой код без `winws` и чужих файлов).
-- **Российские сайты и игры не трогает** — банки, Госуслуги, Яндекс, VK, Ozon, Wildberries, онлайн-игры и поиск Google идут напрямую как обычно.
-
-### Сравнение за 5 секунд
-
-| | Обычный Zapret | Обычный VPN | **QuicBraslet** |
+| Возможность | Zapret / ByeDPI | Обычный VPN | **QuicBraslet** |
 |---|---|---|---|
-| **Нужно подбирать батники** | Да (`ALT1..ALT10`) | Нет | **Нет (1 кнопка в окне)** |
-| **YouTube 4K напрямую с твоего IP** | Да | Нет (режет канал VPS) | **Да (95-98% напрямую)** |
-| **Discord чат + обновления + голос** | Зависит от стратегии | Да | **Да (голос локально, 0 КБ на VPS)** |
-| **Claude, ChatGPT, Instagram** | Нет | Да | **Да (Онлайн-режим)** |
-| **Полные блокировки по IP** | Нет | Да | **Да (Онлайн-режим)** |
-| **Банки РФ, Госуслуги, игры** | Работают | Часто ломаются | **Работают (не трогает)** |
+| **Ручной подбор стратегий / батников** | Часто нужен | Нет | **Нет (1 кнопка + автоподбор)** |
 | **Работа без своего сервера** | Да | Нет | **Да (Локальный режим)** |
-| **Нагрузка на VPS (1000 юзеров)** | — | Десятки ТБ | **Копейки (5-13 КБ на старт)** |
+| **Android без root** | ByeDPI (нужны флаги) | Да | **Да (автоподбор 6 стратегий)** |
+| **Telegram без настройки прокси в клиенте** | Нет / сторонние прокси | Да | **Да (Windows + Android, 0 КБ на VPS)** |
+| **YouTube напрямую с домашнего IP** | Да | Нет (режет канал VPS) | **Да (Локальный или QUIC Migration)** |
+| **Discord (чат + голос)** | Зависит от стратегии | Да | **Да (голос локально, 0 КБ на VPS)** |
+| **ChatGPT, Claude, Gemini, Grok, гео-сайты** | Нет | Да | **Да (Онлайн-режим, Zero-MITM)** |
+| **Банки РФ, Госуслуги, маркетплейсы, игры** | Работают | Часто ломаются | **Работают напрямую** |
+
+<div align="center">
+  <br />
+  <img src="docs/how_it_works.png" alt="Схема работы: обычный VPN vs Zapret vs QuicBraslet" width="860" />
+</div>
 
 ---
 
-## Интерфейс: два режима в одном окне
+## Два режима работы
+
+| Режим | Сервер | Что открывает | Примечания |
+|---|---|---|---|
+| **Локальный** | Не нужен (0 КБ на VPS) | YouTube, Discord (чат + голос), RuTracker, Flibusta, X, прозрачный Telegram | Рекомендуется как основной: работает автономно, выдерживает любую нагрузку без ограничений |
+| **Онлайн (Встроенный EU)** | Встроен из коробки (SPKI TLS-пиннинг) | Всё из Локального + QUIC-старт + ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, RuTracker, Flibusta | Публичный сервер с лимитом `64 КБ / 15 с` на QUIC-старт и жёстким списком доменов; при пиковой нагрузке общий IP может ловить капчи |
+| **Онлайн (Свой VPS)** | Ваш Linux VPS (`helper_server.py`) | Всё выше + **Instagram**, Facebook, любые свои домены, свой SPKI-пин и опциональный 2-й узел для Anycast | Не зависит от общей очереди; 95-98% объёма мигрировавшего QUIC-видео YouTube идёт напрямую, а TCP-сайты с геоблоком идут через Zero-MITM TCP-мост |
+
+---
+
+## Интерфейс Swiss Minimal 2.0 (Windows и Android)
+
+Оба клиента (PyQt6 на Windows и нативный Kotlin на Android) используют единый минималистичный интерфейс:
 
 <p align="center">
-  <img src="docs/preview_online.png" alt="QuicBraslet - Онлайн режим" width="290" />
+  <img src="docs/preview_settings.png" alt="Настройки - 6 разделов" width="210" />
   &nbsp;
-  <img src="docs/preview_local.png" alt="QuicBraslet - Локальный режим" width="290" />
+  <img src="docs/preview_ring.png" alt="Настройка кольца и орбиты" width="210" />
   &nbsp;
-  <img src="docs/preview_settings.png" alt="QuicBraslet - Сайты и сервер-помощник" width="290" />
+  <img src="docs/preview_servers.png" alt="Профили серверов v2" width="210" />
+  &nbsp;
+  <img src="docs/preview_console.png" alt="Консоль с поиском и фильтрами" width="210" />
 </p>
 
-| Режим | Когда включать | Что открывает |
-|---|---|---|
-| **Локальный** (зелёный) | Работает **сразу после скачивания**, сервер не нужен | YouTube, RuTracker, Discord (чат + голос), Flibusta, X |
-| **Онлайн** (бирюзовый) | Подключаешь свой дешёвый VPS (`helper_server.py`) | Всё выше (95-98% напрямую) **+ Claude, ChatGPT, Instagram и IP-блоки** |
+- **Светлая и тёмная темы** с переключением в один клик.
+- **Настраиваемое кольцо питания:** 5 цветовых палитр, толщина 1-6 px, период орбиты 10-100 с, свечение, автоматический учёт системного Reduce Motion.
+- **Профили серверов (v2):** встроенный EU-профиль + произвольное число своих VPS, отменяемая проверка связи с реальным RTT и безопасный откат при сбое переключения. Токены шифруются средствами ОС (**Windows DPAPI** / **Android Keystore AES-256-GCM**).
+- **Статистика сеанса:** живой 30-секундный график скорости и проксируемого трафика + счётчик обходов без фиктивных значений.
+- **Консоль и режим DEV:** поиск по логам, 5 фильтров категорий (`Все`, `Инфо`, `Успех`, `Внимание`, `Ошибки`) и автоматическое маскирование токенов/секретов до записи в буфер.
+- **Быстрое управление:** компактное окно системного трея на Windows и виджет на рабочий стол Android (push-обновление без фонового опроса).
+- **Безопасное автообновление:** проверка контрольных сумм по `SHA256SUMS.txt` на Windows и Android (APK подписывается постоянным релизным ключом).
 
----
-
-## Что работает (и что НЕ трогается)
-
-- **Работает в обычном Chrome / Edge / Firefox и десктопном Discord** — никаких отдельных браузеров, прокси в настройках Windows или корневых сертификатов.
-- **Тяжёлые сайты (QUIC-Браслет):** YouTube (1080p/4K), RuTracker, Discord CDN, X (Twitter).
-- **Геоблоки и TCP-сайты (Онлайн):** Claude (`claude.ai`), ChatGPT (`chatgpt.com`), Instagram, Flibusta, ntc.party, обновления Discord (`updates.discord.com`), плюс галочки включения/отключения и **любые свои домены** прямо в окне `Сайты и сервер`.
-- **Не трогается вообще:** `.ru`, `.рф`, `.by`, банки, Госуслуги, Яндекс, VK, Ozon, WB, поиск Google.
+<p align="center">
+  <img src="docs/preview_tray.png" alt="Окно системного трея Windows" width="260" />
+</p>
 
 ---
 
 ## Быстрый старт
 
-### 1. Windows: скачать и запустить (30 секунд)
-1. Скачай **`QuicBraslet-windows-x64.zip`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и распакуй в любую папку.
-2. Запусти **`QuicBraslet.exe`** (подтверди права администратора для драйвера WinDivert).
-3. Нажми **Включить** — **Локальный режим** заработает сразу.
+### Windows: скачать и запустить
+1. Скачайте **`QuicBraslet-windows-x64.zip`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и распакуйте в любую папку.
+2. Запустите **`QuicBraslet.exe`** (подтвердите права администратора для системного драйвера WinDivert).
+3. Выберите режим **`Локальный`** или **`Онлайн`** и нажмите на центральное кольцо.
 
-### Android-приложение (без root)
-1. Скачай **`QuicBraslet-android.apk`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установи на телефон (Android 10–15, root не требуется).
-2. Работает через системный Android `VpnService` + нативный `hev-socks5-tunnel`:
-   - **Локальный режим (без сервера):** разрез TLS ClientHello по SNI + локальный обход Discord Voice. Российские банки (Сбер, Т-Банк, ВТБ, Альфа, Госуслуги, Ozon, WB) автоматически исключены из VPN-туннеля.
-   - **Онлайн режим (с твоим `helper_server.py`):** полноценный **QUIC-Браслет** (95–98% YouTube / RuTracker / Discord CDN напрямую по Wi-Fi или 4G/5G через `VpnService.protect()`) + Zero-MITM TCP-мост для **ChatGPT, Claude, Instagram, Flibusta** и любых своих доменов.
-3. Оба клиента (Windows и Android) используют **один и тот же сервер-помощник** `helper_server.py` и один токен.
+> При обновлении на новую версию приложение само скачивает архив, сверяет SHA-256 по `SHA256SUMS.txt` и перезапускается. Журнал обновлений сохраняется в `%TEMP%\QuicBraslet_updates\last_update.log`.
 
-### 2. Включить Онлайн-режим (свой VPS за 1 минуту)
-На любом дешёвом Linux VPS с Python 3.10+ выполни **одну команду** (сторонние пакеты и SSH не нужны):
+### Android (без root)
+1. Скачайте **`QuicBraslet-android.apk`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установите на смартфон (Android 10-15, root не требуется).
+2. Подтвердите создание локального системного VPN-профиля (`VpnService` + нативный `hev-socks5-tunnel`).
+3. Выберите **`Локальный`** (без сервера) или **`Онлайн`** и нажмите на кольцо. При желании добавьте виджет `QuicBraslet` на рабочий стол.
+4. Российские банки (Сбер, Т-Банк, ВТБ, Альфа-Банк и др.), Госуслуги, Ozon, Wildberries, Яндекс и VK автоматически исключены из VPN-туннеля.
+
+### Свой сервер-помощник за 1 минуту (опционально)
+Для работы Instagram, произвольных доменов и выделенного IP можно поднять свой `helper_server.py` на любом Linux VPS с Python 3.10+ (сторонние pip-пакеты не требуются):
 
 ```bash
-python3 server/helper_server.py --port 8443 --token "ПРИДУМАЙ_СВОЙ_ТОКЕН_ОТ_8_СИМВОЛОВ"
+# 1. Сгенерируйте криптостойкий ASCII-токен (base64url, без кириллицы и пробелов)
+TOKEN=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')
+echo "Ваш токен: $TOKEN"
+
+# 2. Запустите сервер-помощник (самоподписанный TLS-сертификат создастся автоматически)
+python3 server/helper_server.py --listen 0.0.0.0 --port 8443 --token "$TOKEN"
 ```
 
-Затем в окне `QuicBraslet` нажми **Сайты и сервер** -> впиши `IP_сервера:8443` и свой токен -> нажми **Проверить связь**, отметь нужные сайты (`ChatGPT`, `Claude`, `Instagram`, свои домены) и переключи на **Онлайн**.
+Опционально получите SHA-256 SPKI-отпечаток сертификата для жёсткого TLS-пиннинга в клиенте:
+
+```bash
+openssl x509 -in cert.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 | awk '{print $2}'
+```
+
+Затем в приложении откройте **Настройки -> Серверы -> `+`**, введите `IP_сервера:8443`, токен (и при желании SPKI-пин), нажмите **Проверить**, выберите профиль и включите нужные группы сервисов или свои домены в разделе **Сервисы и домены**. Для постоянной работы на VPS используйте готовый юнит [server/quic-braslet-helper.service](server/quic-braslet-helper.service).
 
 ---
 
 <details>
-<summary><b>Технические детали: как устроен движок внутри (RFC 9000, Stork, защита сервера)</b></summary>
+<summary><b>Технические детали: архитектура движка</b></summary>
 
-### Простыми словами: как это работает
-1. **Онлайн-режим (QUIC-Браслет):**
-   - Для управляемых доменов WinDivert отдаёт локальный DNS `127.0.0.3` (и пустой `AAAA`), где на одном порту `443` одновременно работают наш UDP QUIC-движок и TCP SNI-мост.
-   - На старте QUIC-потока клиент расшифровывает только публичный RFC 9001 Initial-заголовок (чтобы прочитать SNI без MITM), прогоняет первые **5-13 КБ** рукопожатия через `helper_server.py`, а затем переводит сокет напрямую на физическую сетевую карту ПК.
-   - Удалённый сервер по стандарту **RFC 9000 (NAT Rebinding)** подтверждает новый адрес и льёт 95-98% трафика напрямую на домашний IP.
-   - Встроены защиты от обрывов (по статье Stork): перехват `Stateless Reset` без разрыва сессии браузера, автооткат на релей через `1.0 сек` тишины, `Post-Header + Ping-Pong` для чанкового видео `googlevideo.com` и удалённый IPv4-only DNS.
-2. **Локальный режим:**
-   - Чистый Python + WinDivert: RFC 7323 PAWS (`TCP Timestamp -600000`) фейк TLS ClientHello + разрез реального ClientHello ровно посередине SNI + синтезированный обход Discord Voice (`UDP 50000-50100`, `19294-19344`).
-3. **Защита сервера-помощника (`helper_server.py`):**
-   - Автоматический TLS-транспорт (самоподписанный сертификат через `openssl`) + constant-time проверка токена.
-   - **SSRF-фильтр:** запрещены все приватные и локальные подсети (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local, multicast).
-   - **Анти-абуз лимиты:** по умолчанию `--max-quic-kb 64 --max-quic-sec 15 --quic-ports 443`. Флаг `--disable-tcp-bridge` оставляет только старт QUIC, `--allow-domains` ограничивает домены TCP-моста.
-   - Готовый systemd-сервис: [server/quic-braslet-helper.service](server/quic-braslet-helper.service).
+1. **Онлайн-режим (RFC 9000 QUIC Connection Migration + Zero-MITM TCP):**
+   - На Windows WinDivert перехватывает DNS для управляемых доменов и направляет поток на локальный порт `443`, где одновременно работают UDP QUIC-движок и TCP SNI-мост. На Android ту же задачу выполняет `VpnService` + `hev-socks5-tunnel` + `VpnService.protect()`.
+   - На старте QUIC-соединения клиент читает только публичный заголовок RFC 9001 Initial (для извлечения SNI без расшифровки трафика), прогоняет стартовые пакеты через `helper_server.py`, после чего переводит сокет напрямую на физический интерфейс.
+   - Встроены защиты от разрывов: обработка `Stateless Reset`, автооткат при 1.0 с тишины прямого пути, `Post-Header` и `Ping-Pong` для чанкового видео `googlevideo.com`, удалённый IPv4-only DNS.
+   - Сайты с геоблоком (ChatGPT, Claude, Gemini, Grok и др.) проходят через Zero-MITM TCP-мост: сервер-помощник никогда не расшифровывает HTTPS и не подменяет сертификаты.
+2. **Локальный режим (Windows и Android):**
+   - **Windows:** чистый Python + WinDivert: RFC 7323 PAWS (`TCP Timestamp -600000`) фейк TLS ClientHello + разрез ClientHello по SNI + обход Discord Voice (`UDP 50000-50100`, `19294-19344`).
+   - **Android:** не требует root; адаптивный движок из 6 стратегий (`TLSREC_OOB`, `DISOOB_MID`, `DISORDER`, `HDR_SPLIT` и др.) с кэшированием победившей стратегии по домену и сбросом кэша при смене сети (Wi-Fi / 4G).
+3. **Прозрачный обход Telegram (Zero-VPS):**
+   - Автоматическое определение трафика Telegram DC (MTProto) на Windows и Android.
+   - Каскадный маршрут: прямой IPv6 DC -> Cloudflare IPv6 WebSocket (WSS) -> IPv4 WSS с разрезом TLS ClientHello. Работает без ручной настройки прокси в самом Telegram.
+4. **Безопасность `helper_server.py`:**
+   - TLS 1.2+ по умолчанию, constant-time проверка токена (`hmac.compare_digest` по байтам).
+   - **SSRF-фильтр:** блокировка loopback, RFC1918, CGNAT, link-local, multicast и зарезервированных подсетей.
+   - **Анти-абуз лимиты:** `--max-quic-kb 64`, `--max-quic-sec 15`, `--quic-ports 443`, `--max-conns 512`, `--max-conns-per-ip 64`, опции `--disable-tcp-bridge` и `--allow-domains`.
+
+Подробная модель угроз и меры защиты описаны в [SECURITY.md](SECURITY.md).
 
 </details>
 
 <details>
-<summary><b>Запуск из исходников, сборка .exe и автотесты</b></summary>
+<summary><b>Запуск из исходников, сборка и автотесты</b></summary>
 
+### Windows (Python 3.11+)
 ```powershell
 git clone https://github.com/Ralmen1/quic-braslet.git
 cd quic-braslet
 pip install -r requirements.txt
 python scripts/fetch_windivert.py
+
+# Автотесты ядра и UI (Swiss Minimal 2.0)
 python tests/test_suite.py
+python tests/test_ui_swiss.py
+
+# Запуск из исходников (от имени администратора для WinDivert)
 python main.py
 ```
 
@@ -135,11 +176,35 @@ python main.py
 python scripts/build_exe.py
 ```
 
+### Android (JDK 17 + Android SDK 35)
+```bash
+python scripts/fetch_android_deps.py
+cd android
+./gradlew testDebugUnitTest
+./gradlew assembleRelease
+```
+
 </details>
 
 ---
 
-## Лицензия
+## Дорожная карта
 
-- Код проекта: [MIT License](LICENSE).
-- Драйвер [WinDivert 2.2.2](https://github.com/basil00/WinDivert) распространяется автором по двойной лицензии GNU LGPLv3 / GPLv2 и загружается отдельно скриптом `scripts/fetch_windivert.py`.
+- Третий режим **`Авто`** с полноценной политикой маршрутизации на уровне движка (после вынесения единого контроллера правил для Windows и Android).
+- Ручной выбор приложений для исключения или туннелирования на Android.
+- Автозапуск и восстановление активного сеанса на Windows по явному согласию пользователя.
+- Диагностика провайдера и экспорт очищенного от секретов отчёта в один клик.
+
+---
+
+## История изменений и безопасность
+
+- Список релизов и исправлений: [CHANGELOG.md](CHANGELOG.md)
+- Модель безопасности и сообщение об уязвимостях: [SECURITY.md](SECURITY.md)
+
+## Лицензии и сторонние компоненты
+
+- Исходный код `QuicBraslet`: [MIT License](LICENSE).
+- [WinDivert 2.2.2](https://github.com/basil00/WinDivert): двойная лицензия GNU LGPLv3 / GPLv2 (загружается отдельно скриптом `scripts/fetch_windivert.py` с проверкой SHA-256).
+- [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel): MIT License (загружается скриптом `scripts/fetch_android_deps.py` с проверкой SHA-256).
+- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/): GNU GPLv3 (используется в графическом интерфейсе Windows-сборки).
