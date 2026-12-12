@@ -361,6 +361,7 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
         orig_save = gui_mod.save_config
         orig_eng = gui_mod.BrasletEngine
         orig_admin = gui_mod.is_windows_admin
+        orig_rm = gui_mod.is_reduced_motion_enabled
 
         # Controlled probe mock supporting cancellation & stale response testing
         probe_calls: list[dict[str, Any]] = []
@@ -392,6 +393,7 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             gui_mod.save_config = lambda c: cfg_mod.save_config(c, path=cfg_file)
             gui_mod.BrasletEngine = _FakeEngine  # type: ignore[assignment]
             gui_mod.is_windows_admin = lambda: True
+            gui_mod.is_reduced_motion_enabled = lambda: False
 
             win = gui_mod.QuicBrasletWindow(probe_fn=_fake_probe)
             win.show()
@@ -442,6 +444,14 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             _process_events_ms(app, 40)
             assert win._ring_timer.isActive()
             assert _ang_diff(paused_a, win.phase_ctrl.angle) < 10.0
+
+            # Reduced motion OS setting must pause ring timer cleanly
+            gui_mod.is_reduced_motion_enabled = lambda: True
+            win._sync_ring_timer()
+            assert not win._ring_timer.isActive()
+            gui_mod.is_reduced_motion_enabled = lambda: False
+            win._sync_ring_timer()
+            assert win._ring_timer.isActive()
 
             # C) Profile CRUD: token masked by default, reveal + auto-remask on leave, unsaved guard, probe cancel + stale ignore
             win.open_servers_direct()
@@ -530,6 +540,7 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             gui_mod.save_config = orig_save
             gui_mod.BrasletEngine = orig_eng
             gui_mod.is_windows_admin = orig_admin
+            gui_mod.is_reduced_motion_enabled = orig_rm
 
     print("[PASS] 6/10 PyQt6 rapid toggles, ring continuity, rollback, probe cancel/stale, token mask & tray sync")
 

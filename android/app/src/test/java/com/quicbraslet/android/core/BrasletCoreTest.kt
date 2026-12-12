@@ -429,7 +429,7 @@ class BrasletCoreTest {
             existingProfiles = profs,
         )
         assertTrue(errs.containsKey("name"))
-        assertTrue(errs.containsKey("eu_endpoint"))
+        assertTrue(errs.containsKey("euEndpoint"))
         assertTrue(errs.containsKey("token"))
 
         val sameErrs = BrasletConfig.validateProfileDraft(
@@ -439,7 +439,7 @@ class BrasletCoreTest {
             tokenInput = "valid_secret_1234",
             existingProfiles = profs,
         )
-        assertTrue(sameErrs.containsKey("msk_endpoint"))
+        assertTrue(sameErrs.containsKey("mskEndpoint"))
 
         val keepErrs = BrasletConfig.validateProfileDraft(
             name = "Мой сервер",
