@@ -18,6 +18,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,6 +44,37 @@ class LocalSocks5Router(
     private val seenLogs = ConcurrentHashMap.newKeySet<String>()
     private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val nextFid = AtomicInteger(1)
+    private val nextCid = AtomicInteger(1)
+    private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
+
+    private fun isDebug(): Boolean = config.debugMode || RuntimeStats.debugMode
+
+    private fun errStr(e: Throwable): String = "${e.javaClass.simpleName}:${e.message ?: ""}"
+
+    private fun hexPreview(buf: ByteArray, len: Int, maxBytes: Int = 7): String {
+        val n = minOf(len, maxBytes, buf.size)
+        if (n <= 0) return "-"
+        val sb = StringBuilder(n * 2)
+        for (i in 0 until n) {
+            sb.append(String.format(Locale.US, "%02x", buf[i].toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
+    private fun fmtSize(bytes: Long): String = when {
+        bytes < 1024L -> "${bytes}B"
+        bytes < 1048576L -> String.format(Locale.US, "%.1fKB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.2fMB", bytes / 1048576.0)
+    }
+
+    private class PipeStats {
+        @Volatile var txBytes: Long = 0L
+        @Volatile var rxBytes: Long = 0L
+        @Volatile var firstRxAtMs: Long = 0L
+        @Volatile var firstRxHex: String = "-"
+        @Volatile var c2uEnd: String = "EOF"
+        @Volatile var u2cEnd: String = "EOF"
+    }
 
     @Volatile private var running = false
     @Volatile private var tcpBridgeDisabled = false
@@ -183,7 +215,8 @@ class LocalSocks5Router(
                     cli.close()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (isDebug()) RuntimeStats.debug("[DEV-SOCKS] ERR client: ${errStr(e)}")
             try { cli.close() } catch (_: Exception) {}
         }
     }
@@ -198,6 +231,12 @@ class LocalSocks5Router(
         dstPort: Int,
         isIpv6: Boolean = false,
     ) {
+        val dbg = isDebug()
+        val cid = if (dbg) nextCid.getAndIncrement() else 0
+        val t0 = if (dbg) System.currentTimeMillis() else 0L
+        val ipVer = if (isIpv6) "v6" else "v4"
+        var label = "$dstHost:$dstPort"
+        var action = "INIT"
         var up: Socket? = null
         try {
             // 1) LOCAL MODE (or server explicitly returned TCP_BRIDGE_DISABLED):
@@ -211,20 +250,29 @@ class LocalSocks5Router(
                 up.tcpNoDelay = true
                 try {
                     up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (dbg) {
+                        val ms = System.currentTimeMillis() - t0
+                        RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer tg=$isTg ${ms}ms): ${errStr(e)}")
+                    }
                     try {
                         out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                         out.flush()
                     } catch (_: Exception) {}
                     return
                 }
+                val connMs = if (dbg) System.currentTimeMillis() - t0 else 0L
                 out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 out.flush()
 
                 // Non-443 ports (including 80, 5222, 8443) and Telegram DC IPs (raw MTProto / Fake-TLS) pass untouched
                 if (dstPort != 443 || isTg) {
+                    action = if (isTg) "TG-DIRECT" else "DIRECT-$dstPort"
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] OPEN $dstHost:$dstPort ($ipVer) act=$action conn=${connMs}ms")
                     cli.soTimeout = 0
-                    pipeBidirectional(cli, up, null)
+                    val ps = if (dbg) PipeStats() else null
+                    pipeBidirectional(cli, up, null, ps, captureRxHex = false)
+                    if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                     return
                 }
 
@@ -232,25 +280,52 @@ class LocalSocks5Router(
                 cli.soTimeout = 8000
                 val firstBuf = readInitialClientChunk(inp)
                 cli.soTimeout = 0
-                if (firstBuf == null) return
+                if (firstBuf == null) {
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] EOF-INIT $dstHost:443 ($ipVer) conn=${connMs}ms")
+                    return
+                }
                 if (firstBuf.isEmpty()) {
-                    pipeBidirectional(cli, up, null)
+                    action = "PASS-TIMEOUT-INIT"
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] INIT-TIMEOUT $dstHost:443 ($ipVer) -> pass")
+                    val ps = if (dbg) PipeStats() else null
+                    pipeBidirectional(cli, up, null, ps, captureRxHex = true)
+                    if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                     return
                 }
 
                 val tls = TlsSniParser.parseTlsRecord(firstBuf)
                 val upOut = up.getOutputStream()
+                val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true)
+                    label = tls.sni
+                    action = "SPLIT+OOB"
+                    if (dbg) {
+                        RuntimeStats.debug(
+                            "[DEV-TCP#$cid] TLS sni=${tls.sni} dst=$dstHost ($ipVer) conn=${connMs}ms ch=${firstBuf.size}B split=${tls.sniMidOffset} act=$action"
+                        )
+                    }
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true, cid = cid)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
                     }
                 } else {
+                    if (tls != null) {
+                        label = tls.sni
+                        action = "PASS-EXCL"
+                    } else {
+                        action = "PASS-RAW443"
+                        if (dbg) {
+                            RuntimeStats.debug(
+                                "[DEV-TCP#$cid] RAW443 dst=$dstHost ($ipVer) conn=${connMs}ms len=${firstBuf.size}B hex=${hexPreview(firstBuf, firstBuf.size, 8)}"
+                            )
+                        }
+                    }
                     upOut.write(firstBuf)
                     upOut.flush()
                 }
-                pipeBidirectional(cli, up, null)
+                pipeBidirectional(cli, up, null, ps, captureRxHex = true)
+                if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                 return
             }
 
@@ -258,6 +333,7 @@ class LocalSocks5Router(
             if (dstPort == 443 || dstPort == 80) {
                 val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
                 if (isTgIp) {
+                    action = "BRIDGE-TG"
                     val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
                         euHost, euPort, config.token.trim(), config.useTls, dstHost, dstPort, protectSocket
                     )
@@ -269,7 +345,9 @@ class LocalSocks5Router(
                     if (seenLogs.add("tcp:$dstHost")) {
                         RuntimeStats.log("[TCP-МОСТ] $dstHost:$dstPort -> Telegram DC ($resolvedIp)")
                     }
-                    pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                    val ps = if (dbg) PipeStats() else null
+                    pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = false)
+                    if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                     return
                 }
 
@@ -277,12 +355,20 @@ class LocalSocks5Router(
                 out.flush()
                 cli.soTimeout = 6000
                 val firstBuf = readInitialClientChunk(inp)
-                if (firstBuf == null || firstBuf.isEmpty()) return
+                if (firstBuf == null || firstBuf.isEmpty()) {
+                    if (dbg) {
+                        RuntimeStats.debug(
+                            "[DEV-TCP#$cid] ONLINE-INIT-${if (firstBuf == null) "EOF" else "TIMEOUT"} $dstHost:$dstPort ($ipVer)"
+                        )
+                    }
+                    return
+                }
                 cli.soTimeout = 0
 
                 val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
                 val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
                 val sni = tls?.sni ?: httpHost ?: ""
+                if (sni.isNotEmpty()) label = sni
 
                 val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && (
                     if (isPublicHelper) DomainRouter.domainMatches(sni, activePublicAiDomains)
@@ -290,6 +376,7 @@ class LocalSocks5Router(
                 )
                 if (shouldUseBridge) {
                     try {
+                        action = "BRIDGE"
                         val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
                             euHost, euPort, config.token.trim(), config.useTls, sni, dstPort, protectSocket
                         )
@@ -298,14 +385,18 @@ class LocalSocks5Router(
                         if (seenLogs.add("tcp:$sni")) {
                             RuntimeStats.log("[TCP-МОСТ] $sni:$dstPort -> Zero-MITM EU IPv4 ($resolvedIp)")
                         }
+                        if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] BRIDGE-OK $sni:$dstPort ($ipVer) -> $resolvedIp ch=${firstBuf.size}B")
                         val upOut = up.getOutputStream()
                         upOut.write(firstBuf)
                         upOut.flush()
                         RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
-                        pipeBidirectional(cli, up) { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }
+                        val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
+                        pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = (dstPort == 443))
+                        if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                         return
                     } catch (e: Exception) {
                         val msg = e.message ?: ""
+                        if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR bridge $sni:$dstPort: ${errStr(e)}")
                         if (msg.contains("TCP_BRIDGE_DISABLED")) {
                             tcpBridgeDisabled = true
                             RuntimeStats.log("[ИНФО] Сервер без TCP-моста -> перехожу на локальный TCP-обход.")
@@ -319,36 +410,96 @@ class LocalSocks5Router(
                 up = Socket()
                 protectSocket(up)
                 up.tcpNoDelay = true
-                up.connect(InetSocketAddress(dstHost, dstPort), 5000)
+                try {
+                    up.connect(InetSocketAddress(dstHost, dstPort), 5000)
+                } catch (e: Exception) {
+                    if (dbg) {
+                        val ms = System.currentTimeMillis() - t0
+                        RuntimeStats.debug("[DEV-TCP#$cid] ERR connect-online $label ($dstHost:$dstPort $ipVer ${ms}ms): ${errStr(e)}")
+                    }
+                    return
+                }
+                val connMs = if (dbg) System.currentTimeMillis() - t0 else 0L
                 val upOut = up.getOutputStream()
+                val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true)
+                    action = "SPLIT+OOB"
+                    if (dbg) {
+                        RuntimeStats.debug(
+                            "[DEV-TCP#$cid] TLS sni=${tls.sni} dst=$dstHost ($ipVer) conn=${connMs}ms ch=${firstBuf.size}B split=${tls.sniMidOffset} act=$action"
+                        )
+                    }
+                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true, cid = cid)
                     RuntimeStats.localTcpSplits.incrementAndGet()
                     if (seenLogs.add("loc:${tls.sni}")) {
                         RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
                     }
                 } else {
+                    action = if (sni.isNotEmpty()) "PASS-EXCL" else "PASS-RAW$dstPort"
+                    if (dbg && sni.isEmpty()) {
+                        RuntimeStats.debug(
+                            "[DEV-TCP#$cid] RAW$dstPort dst=$dstHost ($ipVer) conn=${connMs}ms len=${firstBuf.size}B hex=${hexPreview(firstBuf, firstBuf.size, 8)}"
+                        )
+                    }
                     upOut.write(firstBuf)
                     upOut.flush()
                 }
-                pipeBidirectional(cli, up, null)
+                pipeBidirectional(cli, up, null, ps, captureRxHex = (dstPort == 443))
+                if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                 return
             }
 
             // Non-HTTP/HTTPS TCP port -> direct protected socket
+            action = "DIRECT-$dstPort"
             up = Socket()
             protectSocket(up)
             up.tcpNoDelay = true
-            up.connect(InetSocketAddress(dstHost, dstPort), 6000)
+            try {
+                up.connect(InetSocketAddress(dstHost, dstPort), 6000)
+            } catch (e: Exception) {
+                if (dbg) {
+                    val ms = System.currentTimeMillis() - t0
+                    RuntimeStats.debug("[DEV-TCP#$cid] ERR connect $dstHost:$dstPort ($ipVer ${ms}ms): ${errStr(e)}")
+                }
+                try {
+                    out.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                } catch (_: Exception) {}
+                return
+            }
             out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             out.flush()
             cli.soTimeout = 0
-            pipeBidirectional(cli, up, null)
-        } catch (_: Exception) {
+            if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] OPEN $dstHost:$dstPort ($ipVer) act=$action")
+            val ps = if (dbg) PipeStats() else null
+            pipeBidirectional(cli, up, null, ps, captureRxHex = false)
+            if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+        } catch (e: Exception) {
+            if (dbg) {
+                val ms = System.currentTimeMillis() - t0
+                RuntimeStats.debug("[DEV-TCP#$cid] ERR $label ($dstHost:$dstPort $ipVer) act=$action ${ms}ms: ${errStr(e)}")
+            }
         } finally {
             try { cli.close() } catch (_: Exception) {}
             try { up?.close() } catch (_: Exception) {}
         }
+    }
+
+    private fun logTcpEnd(
+        cid: Int,
+        label: String,
+        dstHost: String,
+        dstPort: Int,
+        ipVer: String,
+        action: String,
+        t0: Long,
+        ps: PipeStats,
+    ) {
+        val dur = System.currentTimeMillis() - t0
+        val ttfb = if (ps.firstRxAtMs > 0L) "${ps.firstRxAtMs - t0}ms" else "-"
+        RuntimeStats.debug(
+            "[DEV-TCP#$cid] END $label ($dstHost:$dstPort $ipVer) act=$action tx=${fmtSize(ps.txBytes)} rx=${fmtSize(ps.rxBytes)} ttfb=$ttfb dur=${dur}ms rx0=${ps.firstRxHex} c2u=${ps.c2uEnd} u2c=${ps.u2cEnd}"
+        )
     }
 
     private fun sendTlsRecordSplit(
@@ -357,6 +508,7 @@ class LocalSocks5Router(
         firstBuf: ByteArray,
         sniMidOffset: Int,
         useOob: Boolean,
+        cid: Int = 0,
     ) {
         val splitPair = TlsSniParser.splitTlsRecordAt(firstBuf, sniMidOffset)
         if (splitPair != null) {
@@ -365,7 +517,11 @@ class LocalSocks5Router(
             upOut.flush()
             if (useOob) {
                 // Non-root TCP OOB byte (RFC 793 URG): ignored by Cloudflare/Google/Nginx, breaks DPI SNI
-                try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+                try {
+                    up.sendUrgentData(0x61)
+                } catch (e: Exception) {
+                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                }
             }
             Thread.sleep(5)
             upOut.write(rec2)
@@ -375,7 +531,11 @@ class LocalSocks5Router(
             upOut.write(firstBuf, 0, mid)
             upOut.flush()
             if (useOob) {
-                try { up.sendUrgentData(0x61) } catch (_: Exception) {}
+                try {
+                    up.sendUrgentData(0x61)
+                } catch (e: Exception) {
+                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                }
             }
             Thread.sleep(5)
             upOut.write(firstBuf, mid, firstBuf.size - mid)
@@ -439,32 +599,61 @@ class LocalSocks5Router(
         return null
     }
 
-    private fun pipeBidirectional(a: Socket, b: Socket, counter: ((Int) -> Unit)?) {
+    private fun pipeBidirectional(
+        a: Socket,
+        b: Socket,
+        counter: ((Int) -> Unit)?,
+        stats: PipeStats? = null,
+        captureRxHex: Boolean = false,
+    ) {
         val t = Thread {
-            pipeOneWay(b, a, counter)
+            val reason = pipeOneWay(b, a, counter, isUpstreamToClient = true, stats = stats, captureRxHex = captureRxHex)
+            if (stats != null) stats.u2cEnd = reason
         }
         t.isDaemon = true
         t.start()
-        pipeOneWay(a, b, counter)
+        val c2uReason = pipeOneWay(a, b, counter, isUpstreamToClient = false, stats = stats, captureRxHex = false)
+        if (stats != null) stats.c2uEnd = c2uReason
         try { t.join() } catch (_: Exception) {}
     }
 
-    private fun pipeOneWay(src: Socket, dst: Socket, counter: ((Int) -> Unit)?) {
+    private fun pipeOneWay(
+        src: Socket,
+        dst: Socket,
+        counter: ((Int) -> Unit)?,
+        isUpstreamToClient: Boolean = false,
+        stats: PipeStats? = null,
+        captureRxHex: Boolean = false,
+    ): String {
         val buf = ByteArray(32768)
+        var reason = "EOF"
         try {
             val inp = src.getInputStream()
             val out = dst.getOutputStream()
             while (true) {
                 val n = inp.read(buf)
                 if (n <= 0) break
+                if (stats != null) {
+                    if (isUpstreamToClient) {
+                        if (stats.firstRxAtMs == 0L) {
+                            stats.firstRxAtMs = System.currentTimeMillis()
+                            if (captureRxHex) stats.firstRxHex = hexPreview(buf, n, 7)
+                        }
+                        stats.rxBytes += n
+                    } else {
+                        stats.txBytes += n
+                    }
+                }
                 out.write(buf, 0, n)
                 out.flush()
                 counter?.invoke(n)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reason = "ERR:${errStr(e)}"
         } finally {
             try { dst.shutdownOutput() } catch (_: Exception) {}
         }
+        return reason
     }
 
     // --- SOCKS5 UDP ASSOCIATE (DNS + Discord Voice + Full QUIC-Braslet + Stork!) ---
@@ -739,13 +928,23 @@ class LocalSocks5Router(
                                 (config.mode == BrasletConfig.MODE_ONLINE && DomainRouter.domainMatches(q.qname, activePublicAiDomains))
                         )
                         if (suppressAaaa || suppressHttps) {
+                            if (isDebug()) {
+                                RuntimeStats.debug("[DEV-DNS] SUPPRESS ${q.qname} t=${q.qtype} (dst=$dstIp)")
+                            }
                             val empty = DnsParser.buildEmptyNoError(payload, q.qEnd, q.hasEdns)
                             sendBackToTun(dstIp, 53, empty)
                             continue
                         }
+                        if (isDebug()) {
+                            RuntimeStats.debug("[DEV-DNS] FWD ${q.qname} t=${q.qtype} -> $dstIp")
+                        }
                     }
-                    val sess = getOrOpenDirect(dstIp, 53)
-                    sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 53))
+                    try {
+                        val sess = getOrOpenDirect(dstIp, 53)
+                        sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 53))
+                    } catch (e: Exception) {
+                        if (isDebug()) RuntimeStats.debug("[DEV-DNS] ERR send $dstIp:53: ${errStr(e)}")
+                    }
                     continue
                 }
 
@@ -770,14 +969,18 @@ class LocalSocks5Router(
                 // 3) UDP 443 (QUIC / HTTP/3)
                 if (dstPort == 443) {
                     val fKey = "$dstIp:443"
+                    val udpVer = if (isUdpIpv6) "v6" else "v4"
                     // Detect Meta mvfst custom QUIC (version 0xFACEB0xx) or legacy QUIC drafts (0xFF0000xx) -> drop so Instagram switches to TCP 443!
                     val isMetaOrDraftQuic = payload.size >= 5 && (payload[0].toInt() and 0x80) != 0 && (
                         ((payload[1].toInt() and 0xFF) == 0xFA && (payload[2].toInt() and 0xFF) == 0xCE && (payload[3].toInt() and 0xFF) == 0xB0) ||
                             ((payload[1].toInt() and 0xFF) == 0xFF && (payload[2].toInt() and 0xFF) == 0x00 && (payload[3].toInt() and 0xFF) == 0x00)
                     )
                     if (isMetaOrDraftQuic) {
-                        localDropKeys[fKey] = System.currentTimeMillis()
+                        val firstDrop = localDropKeys.put(fKey, System.currentTimeMillis()) == null
                         RuntimeStats.localQuicDrops.incrementAndGet()
+                        if (isDebug() && firstDrop) {
+                            RuntimeStats.debug("[DEV-QUIC] DROP(meta/draft) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
+                        }
                         continue
                     }
 
@@ -804,6 +1007,9 @@ class LocalSocks5Router(
                                 if (sni == null) {
                                     if (pend.first.size <= 4) continue
                                     quicPending.remove(fKey)
+                                    if (isDebug()) {
+                                        RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(no-sni-after-4) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
+                                    }
                                     val sess = getOrOpenDirect(dstIp, 443)
                                     val addr = InetAddress.getByName(dstIp)
                                     for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
@@ -813,17 +1019,31 @@ class LocalSocks5Router(
                                 if (DomainRouter.isLocalTcpBypass(sni)) {
                                     localDropKeys[fKey] = System.currentTimeMillis()
                                     RuntimeStats.localQuicDrops.incrementAndGet()
+                                    if (isDebug()) {
+                                        RuntimeStats.debug("[DEV-QUIC] DROP(local) sni=$sni $dstIp:443 ($udpVer)")
+                                    }
                                     continue
                                 }
                                 // Russian / excluded site -> keep native fast QUIC (both IPv4 & IPv6)
+                                if (isDebug()) {
+                                    RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(ru-excl) sni=$sni $dstIp:443 ($udpVer)")
+                                }
                                 val sess = getOrOpenDirect(dstIp, 443)
                                 val addr = InetAddress.getByName(dstIp)
                                 for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
                                 continue
+                            } else if (isDebug() && seenDebugUdp.add("q-nocrypto:$fKey")) {
+                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(long-no-crypto) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                             }
+                        } else if (isDebug() && seenDebugUdp.add("q-short:$fKey")) {
+                            RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(short-hdr) $dstIp:443 ($udpVer) hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
                         }
-                        val sess = getOrOpenDirect(dstIp, 443)
-                        sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
+                        try {
+                            val sess = getOrOpenDirect(dstIp, 443)
+                            sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
+                        } catch (e: Exception) {
+                            if (isDebug()) RuntimeStats.debug("[DEV-QUIC] ERR send $dstIp:443 ($udpVer): ${errStr(e)}")
+                        }
                         continue
                     }
 
@@ -832,12 +1052,18 @@ class LocalSocks5Router(
                     var fl = quicFlows[fKey]
                     if (fl == null) {
                         if (!isLong) {
+                            if (isDebug() && seenDebugUdp.add("oq-short:$fKey")) {
+                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-short) $dstIp:443 hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
+                            }
                             val sess = getOrOpenDirect(dstIp, 443)
                             sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
                             continue
                         }
                         val chunks = QuicInitialParser.extractCryptoFrames(payload)
                         if (chunks.isEmpty()) {
+                            if (isDebug() && seenDebugUdp.add("oq-nocrypto:$fKey")) {
+                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-no-crypto) $dstIp:443 hdr=${hexPreview(payload, payload.size, 5)} len=${payload.size}")
+                            }
                             val sess = getOrOpenDirect(dstIp, 443)
                             sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 443))
                             continue
@@ -857,6 +1083,9 @@ class LocalSocks5Router(
                         if (DomainRouter.isRuExcluded(sni) || sni in DomainRouter.GOOGLE_SEARCH_SKIP ||
                             !DomainRouter.isManagedDomain(sni, activeTcpDomains)
                         ) {
+                            if (isDebug()) {
+                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-unmanaged) sni=$sni $dstIp:443")
+                            }
                             val sess = getOrOpenDirect(dstIp, 443)
                             val addr = InetAddress.getByName(dstIp)
                             for (bp in pend.first) sess.sock.send(DatagramPacket(bp, bp.size, addr, 443))
@@ -872,6 +1101,9 @@ class LocalSocks5Router(
                         // - Keep unicast googlevideo.com / rutracker / discord CDN / x.com on QUIC-Braslet (95-98% direct)!
                         if (isCappedHelper && (forceRelay || isGoogleAnycastWithoutMsk || !DomainRouter.isBrasletDomain(sni))) {
                             RuntimeStats.localQuicDrops.incrementAndGet()
+                            if (isDebug()) {
+                                RuntimeStats.debug("[DEV-QUIC] DROP(online-tcp) sni=$sni $dstIp:443")
+                            }
                             continue
                         }
 
@@ -957,10 +1189,20 @@ class LocalSocks5Router(
                 }
 
                 // 4) Any other UDP port -> direct protected socket
-                val sess = getOrOpenDirect(dstIp, dstPort)
-                sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), dstPort))
+                if (isDebug() && seenDebugUdp.add("udp:$dstIp:$dstPort")) {
+                    RuntimeStats.debug("[DEV-UDP] $dstIp:$dstPort (${if (isUdpIpv6) "v6" else "v4"}) len=${payload.size}")
+                }
+                try {
+                    val sess = getOrOpenDirect(dstIp, dstPort)
+                    sess.sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), dstPort))
+                } catch (e: Exception) {
+                    if (isDebug()) RuntimeStats.debug("[DEV-UDP] ERR send $dstIp:$dstPort: ${errStr(e)}")
+                }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (isDebug() && running && assocAlive.get()) {
+                RuntimeStats.debug("[DEV-UDP] ERR assoc loop: ${errStr(e)}")
+            }
         } finally {
             assocAlive.set(false)
             try { udpRelay.close() } catch (_: Exception) {}

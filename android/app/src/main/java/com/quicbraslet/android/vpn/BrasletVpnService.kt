@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -51,9 +53,13 @@ class BrasletVpnService : VpnService() {
         try {
             stopTunnelInternal(silent = true)
             val cfg = BrasletConfig.load(this)
+            RuntimeStats.debugMode = cfg.debugMode
             RuntimeStats.reset()
             RuntimeStats.state = RuntimeStats.STATE_CONNECTING
             RuntimeStats.notifyListeners()
+            if (cfg.debugMode) {
+                logNetworkSnapshot(cfg)
+            }
 
             startForeground(NOTIF_ID, buildNotification("Подключение...", cfg.mode))
 
@@ -94,6 +100,7 @@ class BrasletVpnService : VpnService() {
             tunInterface = pfd
 
             val ipv6Line = if (hasIpv6) "\n                  ipv6: 'fc00::1'" else ""
+            val tproxyLogLevel = if (cfg.debugMode) "info" else "warn"
             val confFile = File(cacheDir, "tproxy.yml")
             confFile.writeText(
                 """
@@ -109,7 +116,7 @@ class BrasletVpnService : VpnService() {
                   connect-timeout: 8000
                   tcp-read-write-timeout: 300000
                   udp-read-write-timeout: 60000
-                  log-level: warn
+                  log-level: $tproxyLogLevel
                 """.trimIndent() + "\n"
             )
 
@@ -144,6 +151,35 @@ class BrasletVpnService : VpnService() {
             stopSelf()
         } finally {
             starting = false
+        }
+    }
+
+    private fun logNetworkSnapshot(cfg: BrasletConfig) {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val net = cm?.activeNetwork
+            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+            val lp = if (net != null) cm.getLinkProperties(net) else null
+            val transports = buildList {
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("WIFI")
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("CELLULAR")
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("ETH")
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) add("VPN")
+            }.joinToString("+").ifEmpty { "NONE" }
+            val addrs = lp?.linkAddresses?.joinToString(",") { it.toString() } ?: "none"
+            val dns = lp?.dnsServers?.joinToString(",") { it.hostAddress ?: "?" } ?: "none"
+            val pDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && lp != null) {
+                "active=${lp.isPrivateDnsActive}(${lp.privateDnsServerName ?: "auto"})"
+            } else {
+                "n/a"
+            }
+            val mtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && lp != null) lp.mtu else -1
+            RuntimeStats.debug(
+                "[DEV-NET] mode=${cfg.mode} pub=${cfg.isUsingPublicHelper()} net=$transports iface=${lp?.interfaceName} mtu=$mtu pDns=$pDns"
+            )
+            RuntimeStats.debug("[DEV-NET] addrs=$addrs | dns=$dns")
+        } catch (e: Exception) {
+            RuntimeStats.debug("[DEV-NET] snapshot err: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 

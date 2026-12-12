@@ -15,6 +15,7 @@ data class BrasletConfig(
     val enableDiscordTcp: Boolean = true,
     val enableBooksForums: Boolean = true,
     val extraDomains: List<String> = emptyList(),
+    val debugMode: Boolean = false,
 ) {
     fun hasOnlineServer(): Boolean {
         return DomainRouter.parseEndpoint(euEndpoint) != null && token.trim().length >= 8
@@ -105,6 +106,7 @@ data class BrasletConfig(
                 enableDiscordTcp = p.getBoolean("enable_discord_tcp", true),
                 enableBooksForums = p.getBoolean("enable_books_forums", true),
                 extraDomains = extra,
+                debugMode = p.getBoolean("debug_mode", false),
             )
         }
 
@@ -123,6 +125,7 @@ data class BrasletConfig(
                 .putBoolean("enable_discord_tcp", cfg.enableDiscordTcp)
                 .putBoolean("enable_books_forums", cfg.enableBooksForums)
                 .putString("extra_domains", cfg.extraDomains.joinToString(", "))
+                .putBoolean("debug_mode", cfg.debugMode)
                 .apply()
         }
     }

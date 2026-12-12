@@ -16,6 +16,7 @@ object RuntimeStats {
     @Volatile var state: String = STATE_OFF
     @Volatile var startedAtMs: Long = 0L
     @Volatile var lastError: String? = null
+    @Volatile var debugMode: Boolean = false
 
     val directBytes = AtomicLong(0L)
     val relayBytes = AtomicLong(0L)
@@ -28,9 +29,11 @@ object RuntimeStats {
     val localQuicDrops = AtomicInteger(0)
     val voiceBypassed = AtomicInteger(0)
 
-    private val logs = ArrayDeque<String>(250)
+    private const val MAX_LOG_LINES = 1200
+    private val logs = ArrayDeque<String>(MAX_LOG_LINES + 50)
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val debugTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     fun reset() {
         directBytes.set(0)
@@ -46,13 +49,36 @@ object RuntimeStats {
         lastError = null
     }
 
-    fun log(msg: String) {
-        val line = "[${timeFmt.format(Date())}] $msg"
-        synchronized(logs) {
-            if (logs.size >= 200) logs.removeFirst()
-            logs.addLast(line)
+    private fun writeLogcat(line: String) {
+        try {
+            android.util.Log.d("QuicBraslet", line)
+        } catch (_: Throwable) {
+            // Safe no-op under JVM unit tests where android.util.Log is not mocked
         }
+    }
+
+    fun log(msg: String) {
+        val line = synchronized(logs) {
+            val ts = if (debugMode) debugTimeFmt.format(Date()) else timeFmt.format(Date())
+            val l = "[$ts] $msg"
+            if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
+            logs.addLast(l)
+            l
+        }
+        writeLogcat(line)
         notifyListeners()
+    }
+
+    fun debug(msg: String) {
+        if (!debugMode) return
+        val line = synchronized(logs) {
+            val ts = debugTimeFmt.format(Date())
+            val l = "[$ts] $msg"
+            if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
+            logs.addLast(l)
+            l
+        }
+        writeLogcat(line)
     }
 
     fun getLogsText(): String = synchronized(logs) { logs.joinToString("\n") }

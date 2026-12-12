@@ -171,6 +171,21 @@ class BrasletCoreTest {
         assertNull(UpdateManager.parseReleaseJson(ghJson, "1.3.0"))
     }
 
+    @Test
+    fun testDebugModeLogging() {
+        val defaultCfg = BrasletConfig()
+        assertFalse(defaultCfg.debugMode)
+        RuntimeStats.clearLogs()
+        RuntimeStats.debugMode = false
+        RuntimeStats.debug("hidden-line")
+        assertFalse(RuntimeStats.getLogsText().contains("hidden-line"))
+        RuntimeStats.debugMode = true
+        RuntimeStats.debug("visible-dev-line")
+        assertTrue(RuntimeStats.getLogsText().contains("visible-dev-line"))
+        RuntimeStats.debugMode = false
+        RuntimeStats.clearLogs()
+    }
+
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
         val hb = host.toByteArray(Charsets.US_ASCII)
         val sniExt = ByteArrayOutputStream().apply {

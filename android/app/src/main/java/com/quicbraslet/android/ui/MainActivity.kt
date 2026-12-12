@@ -2,6 +2,8 @@ package com.quicbraslet.android.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -67,8 +69,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mHint3: TextView
 
     private lateinit var btnLogToggle: Button
+    private lateinit var logContainer: LinearLayout
     private lateinit var logScroll: ScrollView
     private lateinit var lblLogs: TextView
+    private lateinit var devBadge: TextView
     private lateinit var updateBanner: LinearLayout
     private lateinit var lblUpdateBanner: TextView
 
@@ -119,6 +123,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cfg = BrasletConfig.load(this)
+        RuntimeStats.debugMode = cfg.debugMode
         currentVersion = UpdateManager.getCurrentVersion(this)
         setContentView(buildRootView())
         RuntimeStats.addListener(statsListener)
@@ -219,6 +224,20 @@ class MainActivity : AppCompatActivity() {
             ).apply { marginStart = dp(10) }
             setOnClickListener { checkUpdatesAsync(manual = true, forceDialog = true) }
         }
+        devBadge = TextView(this).apply {
+            text = "DEV"
+            setTextColor(Color.parseColor("#F2CC60"))
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            background = roundedBg("#271E0B", "#D29922", 8)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { openSettingsDialog() }
+        }
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
@@ -232,6 +251,7 @@ class MainActivity : AppCompatActivity() {
         }
         hdrRow.addView(title)
         hdrRow.addView(badge)
+        hdrRow.addView(devBadge)
         hdrRow.addView(spacer)
         hdrRow.addView(btnCheckUpd)
         root.addView(hdrRow)
@@ -426,8 +446,12 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
             setOnClickListener {
                 logVisible = !logVisible
-                logScroll.visibility = if (logVisible) View.VISIBLE else View.GONE
+                logContainer.visibility = if (logVisible) View.VISIBLE else View.GONE
                 text = if (logVisible) "Скрыть журнал" else "Журнал"
+                if (logVisible) {
+                    lblLogs.text = RuntimeStats.getLogsText()
+                    logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         }
         val btnSettings = Button(this).apply {
@@ -443,20 +467,60 @@ class MainActivity : AppCompatActivity() {
         foot.addView(btnSettings)
         root.addView(foot)
 
-        // Collapsible log box
+        // Collapsible log box + copy/clear toolbar
+        logContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         lblLogs = TextView(this).apply {
             setTextColor(Color.parseColor("#C9D1D9"))
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.MONOSPACE
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         logScroll = ScrollView(this).apply {
             background = roundedBg("#0A0D12", "#262C36", 10)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(190))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240))
             addView(lblLogs)
         }
-        root.addView(logScroll)
+        val logTools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        val btnCopyLog = Button(this).apply {
+            text = "Копировать лог"
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#79C0FF"))
+            background = roundedBg("#161B22", "#30363D", 8)
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(4) }
+            setOnClickListener {
+                val txt = RuntimeStats.getLogsText()
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("QuicBraslet Log", txt))
+                Toast.makeText(this@MainActivity, "Лог скопирован (${txt.lines().size} строк)", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnClearLog = Button(this).apply {
+            text = "Очистить"
+            isAllCaps = false
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#8B949E"))
+            background = roundedBg("#161B22", "#30363D", 8)
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginStart = dp(4) }
+            setOnClickListener {
+                RuntimeStats.clearLogs()
+                lblLogs.text = ""
+            }
+        }
+        logTools.addView(btnCopyLog)
+        logTools.addView(btnClearLog)
+        logContainer.addView(logScroll)
+        logContainer.addView(logTools)
+        root.addView(logContainer)
 
         return scroll
     }
@@ -513,6 +577,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshUi() {
+        devBadge.visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
         val isOnlineMode = cfg.mode == BrasletConfig.MODE_ONLINE
         if (isOnlineMode) {
             btnOnline.background = roundedBg("#0F2937", "#22D3EE", 10)
@@ -892,6 +957,10 @@ class MainActivity : AppCompatActivity() {
         val inExtra = input(cfg.extraDomains.joinToString(", "), "gemini.google.com, spotify.com")
         box.addView(inExtra)
 
+        box.addView(label("Диагностика:"))
+        val chkDebug = check("Режим разработки (лог всех запросов и ошибок)", cfg.debugMode)
+        box.addView(chkDebug)
+
         AlertDialog.Builder(this)
             .setTitle("Сайты и сервер-помощник")
             .setView(scroll)
@@ -913,10 +982,12 @@ class MainActivity : AppCompatActivity() {
                     enableDiscordTcp = chkDisc.isChecked,
                     enableBooksForums = chkBooks.isChecked,
                     extraDomains = extra,
+                    debugMode = chkDebug.isChecked,
                 )
+                RuntimeStats.debugMode = cfg.debugMode
                 BrasletConfig.save(this, cfg)
                 refreshUi()
-                if (RuntimeStats.state == RuntimeStats.STATE_ONLINE) {
+                if (RuntimeStats.state == RuntimeStats.STATE_ONLINE || RuntimeStats.state == RuntimeStats.STATE_LOCAL) {
                     stopVpnService()
                     handler.postDelayed({ startWithConsentCheck() }, 350L)
                 }
