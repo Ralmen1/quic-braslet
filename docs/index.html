@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuicBraslet - RFC 9000 QUIC Connection Migration для Windows и Android</title>
+<meta name="description" content="Открытая клиентская реализация QUIC Connection Migration (RFC 9000 / QUICstep / Stork) для Windows и Android без root. 9-10 КБ рукопожатия через помощник, до 99% трафика напрямую на ваш IP.">
+<meta property="og:title" content="QuicBraslet - 99% трафика напрямую, через сервер только 9 КБ старта">
+<meta property="og:description" content="Открытый клиент RFC 9000 QUIC Connection Migration (Windows + Android без root), автономный локальный режим и прозрачный Telegram без прокси.">
+<meta property="og:image" content="https://ralmen1.github.io/quic-braslet/how_it_works.png">
+<meta property="og:type" content="website">
+<style>
+  :root {
+    --bg: #0B0E14;
+    --bg-alt: #0E131B;
+    --surface: #121721;
+    --surface-2: #171E2B;
+    --border: #222B3B;
+    --border-strong: #324057;
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+    --accent: #00DF9A;
+    --accent-fg: #031B13;
+    --accent-soft: rgba(0, 223, 154, 0.12);
+    --blue: #38BDF8;
+    --blue-soft: rgba(56, 189, 248, 0.12);
+    --warn: #FBBF24;
+    --err: #F87171;
+    --err-soft: rgba(248, 113, 113, 0.12);
+    --shadow: 0 20px 50px rgba(0, 0, 0, 0.42);
+  }
+  [data-theme="light"] {
+    --bg: #F8FAFC;
+    --bg-alt: #F1F5F9;
+    --surface: #FFFFFF;
+    --surface-2: #F1F5F9;
+    --border: #E2E8F0;
+    --border-strong: #CBD5E1;
+    --text: #0F172A;
+    --muted: #475569;
+    --accent: #00845E;
+    --accent-fg: #FFFFFF;
+    --accent-soft: rgba(0, 132, 94, 0.10);
+    --blue: #0284C7;
+    --blue-soft: rgba(2, 132, 199, 0.10);
+    --warn: #D97706;
+    --err: #DC2626;
+    --err-soft: rgba(220, 38, 38, 0.09);
+    --shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+  .mono { font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace; }
+  .container { max-width: 1140px; margin: 0 auto; padding: 0 22px; }
+
+  /* Nav */
+  .nav {
+    position: sticky; top: 0; z-index: 40;
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    height: 62px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; letter-spacing: -0.02em; }
+  .brand-dot {
+    width: 11px; height: 11px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 14px var(--accent);
+  }
+  .nav-links { display: flex; gap: 20px; font-size: 13.5px; color: var(--muted); font-weight: 500; }
+  .nav-links a:hover { color: var(--text); }
+  .nav-right { display: flex; align-items: center; gap: 8px; }
+  .icon-btn {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    height: 34px; padding: 0 11px; border-radius: 9px; font: 600 12.5px/1 inherit;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    transition: border-color .15s, background .15s;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .gh-pill { color: var(--text); }
+  .star-badge {
+    background: var(--accent-soft); color: var(--accent); padding: 2px 6px;
+    border-radius: 6px; font-size: 11.5px; font-weight: 700;
+  }
+  @media (max-width: 860px) { .nav-links { display: none; } }
+
+  /* Hero */
+  .hero { padding: 54px 0 44px; }
+  .hero-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 36px; align-items: center; }
+  @media (max-width: 940px) { .hero-grid { grid-template-columns: 1fr; } }
+
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 11px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface);
+    font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 18px;
+  }
+  .eyebrow .ver { color: var(--accent); font-weight: 700; }
+  h1 {
+    margin: 0 0 16px; font-size: clamp(30px, 4.1vw, 46px);
+    line-height: 1.12; letter-spacing: -0.03em; font-weight: 800;
+  }
+  .hl { color: var(--accent); }
+  .lead { margin: 0 0 26px; color: var(--muted); font-size: 16px; line-height: 1.6; max-width: 560px; }
+
+  .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 12px 18px; border-radius: 11px; font-weight: 700; font-size: 14px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    cursor: pointer; transition: transform .12s, border-color .15s, filter .15s;
+  }
+  .btn:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+  .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.secondary { background: var(--surface-2); }
+  .cta-note { font-size: 12.5px; color: var(--muted); }
+  .cta-note a { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
+
+  /* Interactive Simulator Card */
+  .sim-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 18px; padding: 18px; box-shadow: var(--shadow);
+  }
+  .sim-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  .sim-title { font-size: 13px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .seg {
+    display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 10px; padding: 3px; gap: 3px;
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 6px 11px; border-radius: 7px; font: 600 12px/1 inherit; cursor: pointer;
+  }
+  .seg button.active { background: var(--text); color: var(--bg); }
+  .sim-svg { width: 100%; height: 220px; display: block; border-radius: 12px; background: var(--bg); border: 1px solid var(--border); }
+  .sim-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .sim-stat {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px;
+  }
+  .sim-stat .k { font-size: 11px; color: var(--muted); }
+  .sim-stat .v { font-size: 16px; font-weight: 800; margin-top: 2px; }
+  .v.ok { color: var(--accent); } .v.blue { color: var(--blue); } .v.err { color: var(--err); }
+
+  /* Sections */
+  section { padding: 56px 0; border-top: 1px solid var(--border); }
+  .sec-eyebrow { color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 8px; }
+  h2 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 32px); letter-spacing: -0.025em; font-weight: 800; }
+  .sec-sub { margin: 0 0 28px; color: var(--muted); max-width: 720px; font-size: 15px; }
+
+  .cards-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .cards-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  @media (max-width: 900px) { .cards-3, .cards-4 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 15px; padding: 20px;
+  }
+  .step-num {
+    display: inline-block; font-size: 12px; font-weight: 800;
+    color: var(--accent); background: var(--accent-soft);
+    padding: 3px 9px; border-radius: 7px; margin-bottom: 12px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 16.5px; font-weight: 700; letter-spacing: -0.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: 13.8px; }
+
+  /* Benchmark bars & table */
+  .bench-grid { display: grid; grid-template-columns: 1.35fr 0.65fr; gap: 18px; align-items: start; }
+  @media (max-width: 940px) { .bench-grid { grid-template-columns: 1fr; } }
+  .table-box {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 15px; overflow: auto;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th {
+    text-align: left; padding: 12px 14px; font-size: 12px; color: var(--muted);
+    background: var(--surface-2); border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  td { padding: 11px 14px; border-bottom: 1px solid var(--border); }
+  tr:last-child td { border-bottom: 0; }
+  .bar-track { width: 110px; height: 7px; background: var(--bg); border-radius: 99px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+  .pill.ok { background: var(--accent-soft); color: var(--accent); }
+  .pill.blue { background: var(--blue-soft); color: var(--blue); }
+
+  .code-box {
+    background: var(--bg-alt); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; margin-top: 14px; position: relative;
+  }
+  .code-box pre { margin: 0; overflow-x: auto; font: 12.5px/1.55 Consolas, monospace; color: var(--text); }
+  .copy-btn {
+    position: absolute; top: 8px; right: 8px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    padding: 4px 9px; border-radius: 7px; font: 600 11.5px/1 inherit; cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+  /* Comparison highlight */
+  td.best, th.best { background: var(--accent-soft); }
+
+  /* Gallery */
+  .gallery { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  @media (max-width: 960px) { .gallery { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .gallery { grid-template-columns: 1fr; } }
+  .shot {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 10px; cursor: zoom-in; transition: transform .15s, border-color .15s;
+  }
+  .shot:hover { transform: translateY(-2px); border-color: var(--border-strong); }
+  .shot img { width: 100%; border-radius: 9px; display: block; }
+  .shot .cap { margin-top: 8px; font-size: 12.5px; color: var(--muted); text-align: center; font-weight: 600; }
+
+  .diagram-wrap {
+    margin-top: 22px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px; padding: 14px; text-align: center;
+  }
+  .diagram-wrap img { max-width: 100%; border-radius: 10px; display: block; margin: 0 auto; }
+
+  /* Lightbox */
+  .lightbox {
+    position: fixed; inset: 0; z-index: 100; background: rgba(6, 9, 14, 0.88);
+    display: none; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,0.6); }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--border); padding: 32px 0 44px;
+    color: var(--muted); font-size: 13px;
+  }
+  .foot-grid { display: flex; flex-wrap: wrap; gap: 18px; justify-content: space-between; align-items: center; }
+  .foot-links { display: flex; flex-wrap: wrap; gap: 18px; }
+  .foot-links a:hover { color: var(--text); }
+</style>
+</head>
+<body>
+
+<nav class="nav">
+  <div class="container nav-inner">
+    <a href="#" class="brand">
+      <span class="brand-dot"></span>
+      <span>QuicBraslet</span>
+    </a>
+    <div class="nav-links">
+      <a href="#how" data-i18n="nav_how">Как работает</a>
+      <a href="#bench" data-i18n="nav_bench">Замеры</a>
+      <a href="#compare" data-i18n="nav_compare">Сравнение</a>
+      <a href="#ui" data-i18n="nav_ui">Интерфейс</a>
+      <a href="#vps" data-i18n="nav_vps">Свой VPS</a>
+    </div>
+    <div class="nav-right">
+      <button class="icon-btn" id="btn-lang" onclick="toggleLang()">EN</button>
+      <button class="icon-btn" id="btn-theme" onclick="toggleTheme()" title="Theme">Тема</button>
+      <a class="icon-btn gh-pill" href="https://github.com/Ralmen1/quic-braslet" target="_blank" rel="noopener">
+        <span>GitHub</span>
+        <span class="star-badge mono" id="gh-stars">MIT</span>
+      </a>
+    </div>
+  </div>
+</nav>
+
+<main>
+  <section class="hero" style="border-top:0;">
+    <div class="container hero-grid">
+      <div>
+        <div class="eyebrow">
+          <span>Open-Source · MIT · RFC 9000 / QUICstep / Stork</span>
+          <span class="ver mono" id="rel-ver">v1.5.5</span>
+        </div>
+        <h1 data-i18n-html="hero_h1"><span class="hl">99% трафика напрямую.</span> Через сервер уходят только 9 КБ рукопожатия.</h1>
+        <p class="lead" data-i18n="hero_lead">
+          Открытая клиентская реализация QUIC Connection Migration для Windows и Android без root. Написано с нуля на Python и Kotlin (не форк Zapret). Полная скорость провайдера, родной пинг в играх, рабочие банки РФ, автономный Локальный режим и прозрачный Telegram без настройки прокси.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" id="dl-win" href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener" data-i18n="btn_win">Скачать для Windows (.zip)</a>
+          <a class="btn secondary" id="dl-apk" href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener" data-i18n="btn_apk">Скачать Android APK (без root)</a>
+          <a class="btn" href="https://github.com/Ralmen1/quic-braslet" target="_blank" rel="noopener" data-i18n="btn_gh">Исходный код</a>
+        </div>
+        <div class="cta-note" data-i18n-html="cta_note">
+          Сборки публикуются открыто через GitHub Actions с проверкой <a href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener">SHA256SUMS.txt</a>. Zero-MITM: без корневых сертификатов и подмены HTTPS.
+        </div>
+      </div>
+
+      <div class="sim-card">
+        <div class="sim-head">
+          <span class="sim-title" data-i18n="sim_title">Интерактивная схема потока</span>
+          <div class="seg">
+            <button id="sim-qb" class="active" onclick="setSimMode('qb')">QuicBraslet (RFC 9000)</button>
+            <button id="sim-vpn" onclick="setSimMode('vpn')" data-i18n="sim_vpn_btn">Обычный VPN</button>
+          </div>
+        </div>
+        <svg id="sim-svg" class="sim-svg" viewBox="0 0 520 220" aria-label="Protocol flow comparison"></svg>
+        <div class="sim-stats">
+          <div class="sim-stat">
+            <div class="k" data-i18n="sim_k1">Через сервер</div>
+            <div class="v blue mono" id="sim-v1">9.1 КБ</div>
+          </div>
+          <div class="sim-stat">
+            <div class="k" data-i18n="sim_k2">Напрямую на ваш IP</div>
+            <div class="v ok mono" id="sim-v2">99.03%</div>
+          </div>
+          <div class="sim-stat">
+            <div class="k" data-i18n="sim_k3">Пинг РФ / игр</div>
+            <div class="v ok mono" id="sim-v3">29 мс</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="container">
+      <div class="sec-eyebrow" data-i18n="how_eye">RFC 9000 / QUICstep (PoPETs 2026) / Stork (arXiv:2610.06179)</div>
+      <h2 data-i18n="how_h2">Новая техника рукопожатия вместо полного VPN</h2>
+      <p class="sec-sub" data-i18n="how_sub">
+        Обычный VPN гонит через промежуточный сервер 100% вашего интернета. QuicBraslet разделяет короткое рукопожатие и сам поток данных с помощью стандартного механизма миграции соединений в протоколе QUIC.
+      </p>
+      <div class="cards-3">
+        <div class="card">
+          <span class="step-num mono">01 · IGNITION</span>
+          <h3 data-i18n="s1_t">Старт через помощник (5-16 КБ)</h3>
+          <p data-i18n="s1_p">Клиент читает только открытый заголовок RFC 9001 Initial (Zero-MITM, без расшифровки трафика) и проводит короткое рукопожатие через лёгкий сервер-помощник.</p>
+        </div>
+        <div class="card">
+          <span class="step-num mono">02 · MIGRATION</span>
+          <h3 data-i18n="s2_t">Миграция на ваш IP (RFC 9000)</h3>
+          <p data-i18n="s2_p">Сразу после старта клиент переводит UDP-сокет на физический сетевой интерфейс. Удалённый сервер по стандарту NAT Rebinding принимает новый адрес без разрыва сессии.</p>
+        </div>
+        <div class="card">
+          <span class="step-num mono">03 · DIRECT + HYBRID</span>
+          <h3 data-i18n="s3_t">Прямой поток + локальный режим</h3>
+          <p data-i18n="s3_p">Основной объём данных идёт напрямую на скорости провайдера с автооткатом за 1.0 с. Для геоблоков встроен Zero-MITM TCP-мост, для Telegram - каскад IPv6/WSS с 0 байт на сервере.</p>
+        </div>
+      </div>
+
+      <div class="diagram-wrap">
+        <img src="how_it_works.png" alt="Сравнение VPN, Zapret и QuicBraslet">
+      </div>
+    </div>
+  </section>
+
+  <section id="bench">
+    <div class="container">
+      <div class="sec-eyebrow" data-i18n="b_eye">Воспроизводимые замеры на живом Google Chrome (HTTP/3)</div>
+      <h2 data-i18n="b_h2">Реальные цифры на проводе: до 103x меньше нагрузки на сервер</h2>
+      <p class="sec-sub" data-i18n="b_sub">
+        Замеры сняты в обычном Google Chrome (HTTP/3, RFC 9000) через QuicBoosterProxy и встроенный EU-помощник 12.12.2026. Расход помощника константен (9-10 КБ на соединение), поэтому чем больше файл или видео, тем выше доля прямого трафика.
+      </p>
+
+      <div class="bench-grid">
+        <div class="table-box">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_sc">Сценарий (Chrome HTTP/3)</th>
+                <th data-i18n="th_h">Помощник</th>
+                <th data-i18n="th_d">Напрямую</th>
+                <th data-i18n="th_sh">Доля напрямую</th>
+                <th data-i18n="th_sv">vs VPN</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="mono">Babylon.js</span> (6.09 МБ)</td>
+                <td class="mono">9.1 КБ</td>
+                <td class="mono">931.9 КБ</td>
+                <td class="mono"><span class="bar-track"><span class="bar-fill" style="width:99%"></span></span>99.03%</td>
+                <td><span class="pill ok mono">103.4x</span></td>
+              </tr>
+              <tr>
+                <td><span class="mono">Plotly.js</span> (4.52 МБ)</td>
+                <td class="mono">10.3 КБ</td>
+                <td class="mono">981.7 КБ</td>
+                <td class="mono"><span class="bar-track"><span class="bar-fill" style="width:99%"></span></span>98.96%</td>
+                <td><span class="pill ok mono">96.6x</span></td>
+              </tr>
+              <tr>
+                <td><span class="mono">Monaco Editor</span> (3.68 МБ)</td>
+                <td class="mono">9.1 КБ</td>
+                <td class="mono">745.9 КБ</td>
+                <td class="mono"><span class="bar-track"><span class="bar-fill" style="width:98.8%"></span></span>98.79%</td>
+                <td><span class="pill ok mono">82.9x</span></td>
+              </tr>
+              <tr>
+                <td><span class="mono">PDF.js worker</span> (1.32 МБ)</td>
+                <td class="mono">9.2 КБ</td>
+                <td class="mono">331.6 КБ</td>
+                <td class="mono"><span class="bar-track"><span class="bar-fill" style="width:97.3%"></span></span>97.31%</td>
+                <td><span class="pill ok mono">37.2x</span></td>
+              </tr>
+              <tr>
+                <td><span class="mono">cloudflare-quic.com</span> (128 КБ)</td>
+                <td class="mono">10.2 КБ</td>
+                <td class="mono">19.1 КБ</td>
+                <td class="mono"><span class="bar-track"><span class="bar-fill" style="width:65%"></span></span>65.06%</td>
+                <td><span class="pill blue mono">2.9x</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3 data-i18n="lat_t">Задержки в том же прогоне</h3>
+          <p style="margin-bottom:12px;" data-i18n="lat_p">Российские сервисы и игры идут напрямую без крюка через EU (226 мс), а Zero-MITM TCP-мост открывает ИИ-сервисы за ~210-260 мс.</p>
+          <div class="mono" style="font-size:12.5px; line-height:1.85;">
+            <div><span class="pill ok">DIRECT</span> ya.ru &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 29 мс</div>
+            <div><span class="pill ok">DIRECT</span> ozon.ru &nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 36 мс</div>
+            <div><span class="pill ok">DIRECT</span> vk.com &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 39 мс</div>
+            <div style="margin-top:8px;"><span class="pill blue">TCP-EU</span> chatgpt.com &nbsp; 207 мс</div>
+            <div><span class="pill blue">TCP-EU</span> claude.ai &nbsp;&nbsp;&nbsp; 240 мс</div>
+            <div><span class="pill blue">TCP-EU</span> gemini &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; 215 мс</div>
+          </div>
+          <div class="code-box">
+            <button class="copy-btn" onclick="copyText('python scripts/benchmark_migration.py', this)" data-i18n="copy">Копировать</button>
+            <pre>python scripts/benchmark_migration.py</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="compare">
+    <div class="container">
+      <div class="sec-eyebrow" data-i18n="cmp_eye">Честное сравнение архитектур</div>
+      <h2 data-i18n="cmp_h2">VPN vs классический DPI-обход vs QuicBraslet</h2>
+      <div class="table-box">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="c_crit">Критерий</th>
+              <th data-i18n="c_vpn">Обычный VPN</th>
+              <th data-i18n="c_dpi">Zapret / ByeDPI</th>
+              <th class="best">QuicBraslet</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-i18n="r1_0">Доля трафика через сервер</td>
+              <td data-i18n="r1_1">100% всего трафика</td>
+              <td>0%</td>
+              <td class="best"><strong data-i18n="r1_3">5-16 КБ старта (QUIC) или 0% (Локальный)</strong></td>
+            </tr>
+            <tr>
+              <td data-i18n="r2_0">Скорость тяжёлого видео</td>
+              <td data-i18n="r2_1">Режется каналом VPN</td>
+              <td data-i18n="r2_2">Полная скорость провайдера</td>
+              <td class="best"><strong data-i18n="r2_3">Полная скорость провайдера напрямую</strong></td>
+            </tr>
+            <tr>
+              <td data-i18n="r3_0">Пинг в играх и банки РФ</td>
+              <td data-i18n="r3_1">Пинг выше, банки часто ломаются</td>
+              <td data-i18n="r3_2">Работают напрямую</td>
+              <td class="best"><strong data-i18n="r3_3">Работают напрямую (автоисключение)</strong></td>
+            </tr>
+            <tr>
+              <td data-i18n="r4_0">Android без root</td>
+              <td data-i18n="r4_1">Да</td>
+              <td data-i18n="r4_2">Нужен ручной подбор флагов</td>
+              <td class="best"><strong data-i18n="r4_3">1 клик + автоподбор 6 стратегий</strong></td>
+            </tr>
+            <tr>
+              <td data-i18n="r5_0">Telegram без настройки прокси</td>
+              <td data-i18n="r5_1">Да</td>
+              <td data-i18n="r5_2">Нужен отдельный прокси</td>
+              <td class="best"><strong data-i18n="r5_3">Прозрачно на ПК и Android (0 КБ на VPS)</strong></td>
+            </tr>
+            <tr>
+              <td data-i18n="r6_0">ChatGPT, Claude, Gemini, Grok</td>
+              <td data-i18n="r6_1">Да</td>
+              <td data-i18n="r6_2">Нет (геоблок по IP)</td>
+              <td class="best"><strong data-i18n="r6_3">Да (Zero-MITM TCP-мост в Онлайн-режиме)</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="ui">
+    <div class="container">
+      <div class="sec-eyebrow">Swiss Minimal 2.0</div>
+      <h2 data-i18n="ui_h2">Единый интерфейс на Windows и Android</h2>
+      <p class="sec-sub" data-i18n="ui_sub">
+        Светлая и тёмная темы, настраиваемое кольцо (5 палитр, толщина, скорость орбиты), реальный 30-секундный график скорости, мультипрофиль серверов v2, консоль с поиском и маскированием секретов, окно трея Windows и виджет на рабочий стол Android.
+      </p>
+      <div class="gallery">
+        <div class="shot" onclick="openShot(this)"><img src="preview_online.png" alt="Dark Online"><div class="cap" data-i18n="g1">Главный экран (Тёмная · Онлайн)</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_local.png" alt="Light Local"><div class="cap" data-i18n="g2">Главный экран (Светлая · Локальный)</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_stats.png" alt="Session Stats"><div class="cap" data-i18n="g3">Статистика и график за 30 с</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_console.png" alt="Console"><div class="cap" data-i18n="g4">Консоль с поиском и фильтрами</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_settings.png" alt="Settings"><div class="cap" data-i18n="g5">Настройки (6 разделов)</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_ring.png" alt="Ring Customization"><div class="cap" data-i18n="g6">Настройка кольца и орбиты</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_servers.png" alt="Servers v2"><div class="cap" data-i18n="g7">Профили серверов (SPKI-пиннинг)</div></div>
+        <div class="shot" onclick="openShot(this)"><img src="preview_tray.png" alt="Tray Popup"><div class="cap" data-i18n="g8">Окно системного трея Windows</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="vps">
+    <div class="container">
+      <div class="sec-eyebrow" data-i18n="v_eye">Автономность и безопасность</div>
+      <h2 data-i18n="v_h2">Работает из коробки или на своём VPS за 1 минуту</h2>
+      <p class="sec-sub" data-i18n="v_sub">
+        Локальный режим не требует сервера вообще. В Онлайн-режиме уже встроен публичный EU-помощник, а для Instagram, любых своих доменов и выделенного IP достаточно одной команды на любом Linux VPS (Python 3.10+, без сторонних пакетов).
+      </p>
+
+      <div class="code-box" style="margin-bottom:22px;">
+        <button class="copy-btn" onclick="copyText(document.getElementById('vps-cmd').innerText, this)" data-i18n="copy">Копировать</button>
+        <pre id="vps-cmd">TOKEN=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')
+echo "Token: $TOKEN"
+python3 server/helper_server.py --listen 0.0.0.0 --port 8443 --token "$TOKEN"</pre>
+      </div>
+
+      <div class="cards-4">
+        <div class="card">
+          <h3>Zero-MITM + SPKI Pin</h3>
+          <p data-i18n="sec1">Без подмены TLS-сертификатов. Встроенный EU-помощник защищён жёстким SPKI-пиннингом; пин поддерживается и для своего VPS.</p>
+        </div>
+        <div class="card">
+          <h3>DPAPI &amp; Keystore</h3>
+          <p data-i18n="sec2">Токены шифруются средствами ОС (Windows DPAPI и Android Keystore AES-256-GCM) и автоматически маскируются в логах.</p>
+        </div>
+        <div class="card">
+          <h3>SHA256SUMS.txt</h3>
+          <p data-i18n="sec3">Сборки идут в GitHub Actions; автообновление на Windows и Android проверяет SHA-256 контрольные суммы перед установкой.</p>
+        </div>
+        <div class="card">
+          <h3>SSRF &amp; Caps</h3>
+          <p data-i18n="sec4">Сервер-помощник блокирует приватные подсети, проверяет токен в constant-time и ограничивает QUIC-старт (64 КБ / 15 с).</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container foot-grid">
+    <div>
+      <strong>QuicBraslet</strong> · <span data-i18n="foot_lic">Код проекта: MIT License. Сторонние компоненты: WinDivert (LGPLv3/GPLv2), hev-socks5-tunnel (MIT), PyQt6 (GPLv3).</span>
+    </div>
+    <div class="foot-links">
+      <a href="https://github.com/Ralmen1/quic-braslet" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener">Releases</a>
+      <a href="https://github.com/Ralmen1/quic-braslet/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+      <a href="https://github.com/Ralmen1/quic-braslet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+      <a href="https://github.com/Ralmen1/quic-braslet/blob/main/README.en.md" target="_blank" rel="noopener">README (EN)</a>
+    </div>
+  </div>
+</footer>
+
+<div id="lightbox" class="lightbox" onclick="this.classList.remove('open')">
+  <img id="lb-img" src="" alt="Preview">
+</div>
+
+<script>
+const I18N = {
+  ru: {
+    nav_how: "Как работает", nav_bench: "Замеры", nav_compare: "Сравнение", nav_ui: "Интерфейс", nav_vps: "Свой VPS",
+    hero_h1: '<span class="hl">99% трафика напрямую.</span> Через сервер уходят только 9 КБ рукопожатия.',
+    hero_lead: "Открытая клиентская реализация QUIC Connection Migration для Windows и Android без root. Написано с нуля на Python и Kotlin (не форк Zapret). Полная скорость провайдера, родной пинг в играх, рабочие банки РФ, автономный Локальный режим и прозрачный Telegram без настройки прокси.",
+    btn_win: "Скачать для Windows (.zip)", btn_apk: "Скачать Android APK (без root)", btn_gh: "Исходный код",
+    cta_note: 'Сборки публикуются открыто через GitHub Actions с проверкой <a href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener">SHA256SUMS.txt</a>. Zero-MITM: без корневых сертификатов и подмены HTTPS.',
+    sim_title: "Интерактивная схема потока", sim_vpn_btn: "Обычный VPN",
+    sim_k1: "Через сервер", sim_k2: "Напрямую на ваш IP", sim_k3: "Пинг РФ / игр",
+    how_eye: "RFC 9000 / QUICstep (PoPETs 2026) / Stork (arXiv:2610.06179)",
+    how_h2: "Новая техника рукопожатия вместо полного VPN",
+    how_sub: "Обычный VPN гонит через промежуточный сервер 100% вашего интернета. QuicBraslet разделяет короткое рукопожатие и сам поток данных с помощью стандартного механизма миграции соединений в протоколе QUIC.",
+    s1_t: "Старт через помощник (5-16 КБ)", s1_p: "Клиент читает только открытый заголовок RFC 9001 Initial (Zero-MITM, без расшифровки трафика) и проводит короткое рукопожатие через лёгкий сервер-помощник.",
+    s2_t: "Миграция на ваш IP (RFC 9000)", s2_p: "Сразу после старта клиент переводит UDP-сокет на физический сетевой интерфейс. Удалённый сервер по стандарту NAT Rebinding принимает новый адрес без разрыва сессии.",
+    s3_t: "Прямой поток + локальный режим", s3_p: "Основной объём данных идёт напрямую на скорости провайдера с автооткатом за 1.0 с. Для геоблоков встроен Zero-MITM TCP-мост, для Telegram - каскад IPv6/WSS с 0 байт на сервере.",
+    b_eye: "Воспроизводимые замеры на живом Google Chrome (HTTP/3)",
+    b_h2: "Реальные цифры на проводе: до 103x меньше нагрузки на сервер",
+    b_sub: "Замеры сняты в обычном Google Chrome (HTTP/3, RFC 9000) через QuicBoosterProxy и встроенный EU-помощник 12.12.2026. Расход помощника константен (9-10 КБ на соединение), поэтому чем больше файл или видео, тем выше доля прямого трафика.",
+    th_sc: "Сценарий (Chrome HTTP/3)", th_h: "Помощник", th_d: "Напрямую", th_sh: "Доля напрямую", th_sv: "vs VPN",
+    lat_t: "Задержки в том же прогоне", lat_p: "Российские сервисы и игры идут напрямую без крюка через EU (226 мс), а Zero-MITM TCP-мост открывает ИИ-сервисы за ~210-260 мс.",
+    copy: "Копировать",
+    cmp_eye: "Честное сравнение архитектур", cmp_h2: "VPN vs классический DPI-обход vs QuicBraslet",
+    c_crit: "Критерий", c_vpn: "Обычный VPN", c_dpi: "Zapret / ByeDPI",
+    r1_0: "Доля трафика через сервер", r1_1: "100% всего трафика", r1_3: "5-16 КБ старта (QUIC) или 0% (Локальный)",
+    r2_0: "Скорость тяжёлого видео", r2_1: "Режется каналом VPN", r2_2: "Полная скорость провайдера", r2_3: "Полная скорость провайдера напрямую",
+    r3_0: "Пинг в играх и банки РФ", r3_1: "Пинг выше, банки часто ломаются", r3_2: "Работают напрямую", r3_3: "Работают напрямую (автоисключение)",
+    r4_0: "Android без root", r4_1: "Да", r4_2: "Нужен ручной подбор флагов", r4_3: "1 клик + автоподбор 6 стратегий",
+    r5_0: "Telegram без настройки прокси", r5_1: "Да", r5_2: "Нужен отдельный прокси", r5_3: "Прозрачно на ПК и Android (0 КБ на VPS)",
+    r6_0: "ChatGPT, Claude, Gemini, Grok", r6_1: "Да", r6_2: "Нет (геоблок по IP)", r6_3: "Да (Zero-MITM TCP-мост в Онлайн-режиме)",
+    ui_h2: "Единый интерфейс на Windows и Android",
+    ui_sub: "Светлая и тёмная темы, настраиваемое кольцо (5 палитр, толщина, скорость орбиты), реальный 30-секундный график скорости, мультипрофиль серверов v2, консоль с поиском и маскированием секретов, окно трея Windows и виджет на рабочий стол Android.",
+    g1: "Главный экран (Тёмная · Онлайн)", g2: "Главный экран (Светлая · Локальный)", g3: "Статистика и график за 30 с", g4: "Консоль с поиском и фильтрами",
+    g5: "Настройки (6 разделов)", g6: "Настройка кольца и орбиты", g7: "Профили серверов (SPKI-пиннинг)", g8: "Окно системного трея Windows",
+    v_eye: "Автономность и безопасность", v_h2: "Работает из коробки или на своём VPS за 1 минуту",
+    v_sub: "Локальный режим не требует сервера вообще. В Онлайн-режиме уже встроен публичный EU-помощник, а для Instagram, любых своих доменов и выделенного IP достаточно одной команды на любом Linux VPS (Python 3.10+, без сторонних пакетов).",
+    sec1: "Без подмены TLS-сертификатов. Встроенный EU-помощник защищён жёстким SPKI-пиннингом; пин поддерживается и для своего VPS.",
+    sec2: "Токены шифруются средствами ОС (Windows DPAPI и Android Keystore AES-256-GCM) и автоматически маскируются в логах.",
+    sec3: "Сборки идут в GitHub Actions; автообновление на Windows и Android проверяет SHA-256 контрольные суммы перед установкой.",
+    sec4: "Сервер-помощник блокирует приватные подсети, проверяет токен в constant-time и ограничивает QUIC-старт (64 КБ / 15 с).",
+    foot_lic: "Код проекта: MIT License. Сторонние компоненты: WinDivert (LGPLv3/GPLv2), hev-socks5-tunnel (MIT), PyQt6 (GPLv3)."
+  },
+  en: {
+    nav_how: "How it works", nav_bench: "Benchmarks", nav_compare: "Compare", nav_ui: "Interface", nav_vps: "Self-Host",
+    hero_h1: '<span class="hl">99% traffic direct.</span> Only 9 KB handshake traverses the helper.',
+    hero_lead: "Open-source client implementation of RFC 9000 QUIC Connection Migration for Windows and non-root Android. Written from scratch in Python and Kotlin (not a Zapret fork). Native ISP video speed, zero gaming latency penalty, working local banking apps, zero-server local mode, and proxy-free Telegram.",
+    btn_win: "Download Windows (.zip)", btn_apk: "Download Android APK (no root)", btn_gh: "Source Code",
+    cta_note: 'Built transparently via GitHub Actions with <a href="https://github.com/Ralmen1/quic-braslet/releases/latest" target="_blank" rel="noopener">SHA256SUMS.txt</a> verification. Zero-MITM: no root CAs or HTTPS interception.',
+    sim_title: "Interactive Packet Flow", sim_vpn_btn: "Traditional VPN",
+    sim_k1: "Via server", sim_k2: "Direct on native IP", sim_k3: "Local / gaming ping",
+    how_eye: "RFC 9000 / QUICstep (PoPETs 2026) / Stork (arXiv:2610.06179)",
+    how_h2: "Handshake migration instead of full VPN tunneling",
+    how_sub: "A traditional VPN forces 100% of your internet traffic through a remote exit node. QuicBraslet separates the initial handshake from bulk transfer using native QUIC connection migration.",
+    s1_t: "Helper ignition (5-16 KB)", s1_p: "The client parses only the public RFC 9001 Initial header (Zero-MITM, zero decryption) and relays only the short opening handshake through a lightweight helper.",
+    s2_t: "Migration back to native IP (RFC 9000)", s2_p: "Immediately after startup, the UDP socket moves directly to your physical network interface. Per RFC 9000 NAT Rebinding, the remote server keeps streaming without dropping the session.",
+    s3_t: "Direct bulk transfer + hybrid stack", s3_p: "Bulk data flows directly at full ISP speed with automatic 1.0 s fallback. Includes a Zero-MITM TCP bridge for geo-blocks and zero-VPS IPv6/WSS fallback for Telegram.",
+    b_eye: "Reproducible Measurements in Stock Google Chrome (HTTP/3)",
+    b_h2: "Measured on the wire: over 100x less server bandwidth than VPN",
+    b_sub: "Captured in live Google Chrome (HTTP/3, RFC 9000) through QuicBoosterProxy and the EU helper on 2026-12-12. Helper overhead stays constant (~9-10 KB per connection), so direct share approaches 99.9% on larger streams.",
+    th_sc: "Scenario (Chrome HTTP/3)", th_h: "Helper", th_d: "Direct", th_sh: "Direct share", th_sv: "vs VPN",
+    lat_t: "Latencies in the same run", lat_p: "Local services and games stay direct with zero EU detour (226 ms), while the Zero-MITM TCP bridge connects geo-blocked AI services in ~210-260 ms.",
+    copy: "Copy",
+    cmp_eye: "Architectural Comparison", cmp_h2: "Traditional VPN vs Local DPI Tools vs QuicBraslet",
+    c_crit: "Property", c_vpn: "Traditional VPN", c_dpi: "Zapret / ByeDPI",
+    r1_0: "Traffic via server", r1_1: "100% of all traffic", r1_3: "5-16 KB handshake (QUIC) or 0% (Local)",
+    r2_0: "Heavy video throughput", r2_1: "Capped by VPN node", r2_2: "Full ISP speed", r2_3: "Full ISP speed directly",
+    r3_0: "Gaming ping & local banks", r3_1: "Higher ping, banks break", r3_2: "Direct", r3_3: "Direct (automatic exclusions)",
+    r4_0: "Non-root Android", r4_1: "Yes", r4_2: "Manual CLI flag tuning", r4_3: "One-click + 6-strategy auto-picker",
+    r5_0: "Proxy-free Telegram", r5_1: "Yes", r5_2: "Needs separate proxy", r5_3: "Transparent on Windows & Android (0 KB VPS)",
+    r6_0: "ChatGPT, Claude, Gemini, Grok", r6_1: "Yes", r6_2: "No (IP geo-block)", r6_3: "Yes (Zero-MITM TCP bridge in Online mode)",
+    ui_h2: "Unified Minimal UI on Windows & Android",
+    ui_sub: "Light & Dark themes, customizable power ring (5 palettes, stroke, orbit speed), live 30-second traffic chart, multi-profile v2 servers, searchable secret-redacted console, Windows tray popup, and Android home widget.",
+    g1: "Home (Dark · Online)", g2: "Home (Light · Local)", g3: "Session stats & 30s chart", g4: "Searchable event console",
+    g5: "Settings (6 sections)", g6: "Power ring customization", g7: "Server profiles (SPKI pinning)", g8: "Windows system tray popup",
+    v_eye: "Self-Hosting & Security", v_h2: "Works out of the box or on your own VPS in 1 minute",
+    v_sub: "Local mode needs zero servers. Online mode ships with a built-in SPKI-pinned community EU helper, or deploy your own zero-dependency helper on any Linux VPS (Python 3.10+) in one command.",
+    sec1: "Zero TLS interception or root CAs. Built-in EU helper enforces SPKI TLS pinning; custom pins supported for self-hosted VPS.",
+    sec2: "Tokens are encrypted via OS vaults (Windows DPAPI and Android Keystore AES-256-GCM) and automatically redacted from logs.",
+    sec3: "Built openly in GitHub Actions; built-in updater verifies SHA256SUMS.txt on both Windows and Android before installing.",
+    sec4: "Helper blocks RFC1918/loopback SSRF subnets, checks tokens in constant time, and caps QUIC ignition (64 KB / 15 s).",
+    foot_lic: "Project code: MIT License. Third-party components: WinDivert (LGPLv3/GPLv2), hev-socks5-tunnel (MIT), PyQt6 (GPLv3)."
+  }
+};
+
+let lang = (navigator.language || "").toLowerCase().startsWith("ru") ? "ru" : "en";
+let simMode = "qb";
+let simTick = 0;
+
+function applyLang() {
+  const dict = I18N[lang];
+  document.documentElement.lang = lang;
+  document.getElementById("btn-lang").textContent = lang === "ru" ? "EN" : "RU";
+  document.getElementById("btn-theme").textContent = document.documentElement.getAttribute("data-theme") === "dark"
+    ? (lang === "ru" ? "Светлая" : "Light")
+    : (lang === "ru" ? "Тёмная" : "Dark");
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    if (dict[k]) el.textContent = dict[k];
+  });
+  document.querySelectorAll("[data-i18n-html]").forEach(el => {
+    const k = el.getAttribute("data-i18n-html");
+    if (dict[k]) el.innerHTML = dict[k];
+  });
+  updateSimStats();
+  drawSim();
+}
+
+function toggleLang() {
+  lang = lang === "ru" ? "en" : "ru";
+  applyLang();
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", cur);
+  applyLang();
+}
+
+function setSimMode(m) {
+  simMode = m;
+  document.getElementById("sim-qb").classList.toggle("active", m === "qb");
+  document.getElementById("sim-vpn").classList.toggle("active", m === "vpn");
+  updateSimStats();
+  drawSim();
+}
+
+function updateSimStats() {
+  const v1 = document.getElementById("sim-v1");
+  const v2 = document.getElementById("sim-v2");
+  const v3 = document.getElementById("sim-v3");
+  if (simMode === "qb") {
+    v1.textContent = lang === "ru" ? "9.1 КБ" : "9.1 KB";
+    v1.className = "v blue mono";
+    v2.textContent = "99.03%";
+    v2.className = "v ok mono";
+    v3.textContent = lang === "ru" ? "29 мс" : "29 ms";
+    v3.className = "v ok mono";
+  } else {
+    v1.textContent = lang === "ru" ? "941 КБ (100%)" : "941 KB (100%)";
+    v1.className = "v err mono";
+    v2.textContent = "0%";
+    v2.className = "v err mono";
+    v3.textContent = lang === "ru" ? "226 мс" : "226 ms";
+    v3.className = "v err mono";
+  }
+}
+
+function drawSim() {
+  const svg = document.getElementById("sim-svg");
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  const boxFill = dark ? "#121721" : "#FFFFFF";
+  const stroke = dark ? "#2A3548" : "#CBD5E1";
+  const textCol = dark ? "#F1F5F9" : "#0F172A";
+  const muted = dark ? "#94A3B8" : "#475569";
+  const accent = dark ? "#00DF9A" : "#00845E";
+  const blue = dark ? "#38BDF8" : "#0284C7";
+  const err = dark ? "#F87171" : "#DC2626";
+
+  const lblDev = lang === "ru" ? "Ваш ПК / Android" : "Windows / Android";
+  const lblHelp = simMode === "qb"
+    ? (lang === "ru" ? "Помощник (9 КБ)" : "Helper (9 KB)")
+    : (lang === "ru" ? "VPN-сервер (100%)" : "VPN Server (100%)");
+  const lblDst = "YouTube / CDN";
+  const t = (simTick % 100) / 100;
+
+  let lines = "";
+  let dots = "";
+  if (simMode === "qb") {
+    lines = `
+      <path d="M 118 96 Q 190 36 260 56" fill="none" stroke="${blue}" stroke-width="2" stroke-dasharray="5 5" opacity="0.85"/>
+      <path d="M 332 56 Q 380 42 404 96" fill="none" stroke="${blue}" stroke-width="2" stroke-dasharray="5 5" opacity="0.85"/>
+      <line x1="122" y1="146" x2="396" y2="146" stroke="${accent}" stroke-width="4" stroke-linecap="round"/>
+      <text x="260" y="28" fill="${blue}" font-size="11" text-anchor="middle" font-family="Consolas,monospace">${lang === "ru" ? "1) Только старт 5-16 КБ (RFC 9001 Initial)" : "1) Handshake only: 5-16 KB (RFC 9001 Initial)"}</text>
+      <text x="260" y="172" fill="${accent}" font-size="12" font-weight="700" text-anchor="middle" font-family="Consolas,monospace">${lang === "ru" ? "2) 99% потока НАПРЯМУЮ на ваш IP (RFC 9000 Migration)" : "2) 99% bulk stream DIRECT on native IP (RFC 9000)"}</text>
+    `;
+    for (let k = 0; k < 4; k++) {
+      const p = ((t + k * 0.25) % 1);
+      const x = 392 - p * 266;
+      dots += `<circle cx="${x.toFixed(1)}" cy="146" r="4.5" fill="${accent}"/>`;
+    }
+    const hx = 120 + (t < 0.5 ? t * 2 * 140 : 140 + (t - 0.5) * 2 * 140);
+    const hy = t < 0.5 ? 92 - Math.sin(t * 2 * Math.PI * 0.5) * 38 : 56 + (t - 0.5) * 2 * 38;
+    dots += `<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="3.5" fill="${blue}"/>`;
+  } else {
+    lines = `
+      <path d="M 118 112 Q 190 48 260 62" fill="none" stroke="${err}" stroke-width="4"/>
+      <path d="M 332 62 Q 380 50 404 112" fill="none" stroke="${err}" stroke-width="4"/>
+      <line x1="122" y1="154" x2="396" y2="154" stroke="${stroke}" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <text x="260" y="28" fill="${err}" font-size="11.5" font-weight="700" text-anchor="middle" font-family="Consolas,monospace">${lang === "ru" ? "100% видео, файлов и игр гонятся через VPN-сервер" : "100% of video, files & games forced through VPN"}</text>
+      <text x="260" y="176" fill="${muted}" font-size="11" text-anchor="middle" font-family="Consolas,monospace">${lang === "ru" ? "Прямой путь не используется (выше пинг, нагрузка на сервер)" : "Direct path unused (higher ping, server bottleneck)"}</text>
+    `;
+    for (let k = 0; k < 4; k++) {
+      const p = ((t + k * 0.25) % 1);
+      const x = 400 - p * 280;
+      const y = 62 + Math.abs(x - 260) * 0.34;
+      dots += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.5" fill="${err}"/>`;
+    }
+  }
+
+  svg.innerHTML = lines + dots + `
+    <rect x="16" y="96" width="106" height="68" rx="12" fill="${boxFill}" stroke="${stroke}" stroke-width="1.5"/>
+    <text x="69" y="126" fill="${textCol}" font-size="11.5" font-weight="700" text-anchor="middle">${lblDev}</text>
+    <text x="69" y="144" fill="${muted}" font-size="10" text-anchor="middle" font-family="Consolas,monospace">Chrome / App</text>
+
+    <rect x="200" y="40" width="132" height="44" rx="10" fill="${boxFill}" stroke="${simMode === "qb" ? blue : err}" stroke-width="1.6"/>
+    <text x="266" y="66" fill="${textCol}" font-size="11" font-weight="700" text-anchor="middle">${lblHelp}</text>
+
+    <rect x="398" y="96" width="106" height="68" rx="12" fill="${boxFill}" stroke="${stroke}" stroke-width="1.5"/>
+    <text x="451" y="126" fill="${textCol}" font-size="11.5" font-weight="700" text-anchor="middle">${lblDst}</text>
+    <text x="451" y="144" fill="${muted}" font-size="10" text-anchor="middle" font-family="Consolas,monospace">HTTP/3 QUIC</text>
+  `;
+}
+
+function openShot(el) {
+  const img = el.querySelector("img");
+  document.getElementById("lb-img").src = img.src;
+  document.getElementById("lightbox").classList.add("open");
+}
+
+function copyText(txt, btn) {
+  navigator.clipboard.writeText(txt).then(() => {
+    const old = btn.textContent;
+    btn.textContent = lang === "ru" ? "Скопировано" : "Copied";
+    setTimeout(() => { btn.textContent = old; }, 1400);
+  });
+}
+
+async function fetchLiveRelease() {
+  try {
+    const [rRepo, rRel] = await Promise.all([
+      fetch("https://api.github.com/repos/Ralmen1/quic-braslet"),
+      fetch("https://api.github.com/repos/Ralmen1/quic-braslet/releases/latest")
+    ]);
+    if (rRepo.ok) {
+      const repo = await rRepo.json();
+      if (typeof repo.stargazers_count === "number") {
+        document.getElementById("gh-stars").textContent = repo.stargazers_count + " ★";
+      }
+    }
+    if (rRel.ok) {
+      const rel = await rRel.json();
+      if (rel.tag_name) document.getElementById("rel-ver").textContent = rel.tag_name;
+      for (const a of (rel.assets || [])) {
+        if (a.name.endsWith(".zip")) document.getElementById("dl-win").href = a.browser_download_url;
+        if (a.name.endsWith(".apk")) document.getElementById("dl-apk").href = a.browser_download_url;
+      }
+    }
+  } catch (e) {}
+}
+
+applyLang();
+fetchLiveRelease();
+if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  setInterval(() => { simTick = (simTick + 1) % 10000; drawSim(); }, 55);
+}
+</script>
+</body>
+</html>
