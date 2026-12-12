@@ -35,9 +35,13 @@ class BrasletCoreTest {
         assertTrue(DomainRouter.isTelegramDcIp("91.108.56.130"))
         assertTrue(DomainRouter.isTelegramDcIp("91.108.8.10"))
         assertTrue(DomainRouter.isTelegramDcIp("95.161.76.100"))
+        assertFalse(DomainRouter.isTelegramDcIp("149.154.164.13")) // telegra.ph HTTPS-only host
         assertFalse(DomainRouter.isTelegramDcIp("149.154.159.1"))
         assertFalse(DomainRouter.isTelegramDcIp("1.1.1.1"))
         assertFalse(DomainRouter.isTelegramDcIp("not-an-ip"))
+        assertTrue(DomainRouter.domainMatches("deepl.com", defaultCfg.activePublicAiDomains()))
+        assertTrue(DomainRouter.domainMatches("rutor.info", defaultCfg.activePublicAiDomains()))
+        assertTrue(DomainRouter.domainMatches("telegra.ph", defaultCfg.activePublicAiDomains()))
 
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:67c:4e8:f002:0:0:0:a"))
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:067c:04e8:f004::a"))

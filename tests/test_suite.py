@@ -356,7 +356,17 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
     assert "claude.ai" in act and "gemini.google.com" in act
     e_on = eng.BrasletEngine(cfg_on)
     assert e_on._build_dns_reply_if_boosted(qa_yt) is not None
-    print("[PASS] 9/10 Dual-mode BrasletEngine DNS/stats, service toggles & GUI helpers")
+    # Public hybrid Online mode: YouTube stays on local PAWS+SNI (DNS A passes through), AI + geo/IP go to 127.0.0.3
+    cfg_pub = AppConfig(mode="online")
+    e_pub = eng.BrasletEngine(cfg_pub)
+    assert e_pub.public_hybrid
+    assert e_pub._build_dns_reply_if_boosted(qa_yt) is None
+    assert e_pub._build_dns_reply_if_boosted(qaaaa_yt) is not None
+    qa_deepl = b"\x12\x36\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05deepl\x03com\x00" + struct.pack("!HH", 1, 1)
+    assert e_pub._build_dns_reply_if_boosted(qa_deepl) is not None
+    cuts = TokenSniBridge._compute_sni_cut_offsets("rr3---sn-hxb54vo-304s.googlevideo.com", 10, 200)
+    assert len(cuts) == 2 and cuts[0] < cuts[1]
+    print("[PASS] 9/10 Dual-mode BrasletEngine DNS/stats, hybrid Online & GUI helpers")
 
 
 def test_windows_auto_updater() -> None:
@@ -393,8 +403,9 @@ def test_windows_auto_updater() -> None:
             payload_dir, tmp / "app", tmp / "app" / "QuicBraslet.exe", 99999, tmp / "stage", tmp / "apply.bat"
         )
         bat_txt = bat.read_text(encoding="utf-8")
-        assert "robocopy" in bat_txt and "QuicBraslet.exe" in bat_txt
-    print("[PASS] 10/10 Windows auto-updater semver, release JSON, safe ZIP extract & update script")
+        assert "robocopy" in bat_txt and "/IS /IT" in bat_txt and "QuicBraslet.exe" in bat_txt
+        assert "powershell" in bat_txt and "tasklist" not in bat_txt
+    print("[PASS] 10/10 Windows auto-updater semver, release JSON, safe ZIP extract & headless script")
 
 
 def test_windows_telegram_ws_bridge_and_reflection() -> None:
@@ -405,6 +416,7 @@ def test_windows_telegram_ws_bridge_and_reflection() -> None:
     assert tg.is_telegram_dc_ipv4("149.154.167.50")
     assert tg.is_telegram_dc_ipv4("91.108.56.192")
     assert tg.is_telegram_dc_ipv4("95.161.76.100")
+    assert not tg.is_telegram_dc_ipv4("149.154.164.13")  # telegra.ph standalone HTTPS host
     assert not tg.is_telegram_dc_ipv4("8.8.8.8")
     assert tg.infer_dc_from_ipv4("149.154.175.59") == 1
     assert tg.infer_dc_from_ipv4("149.154.167.50") == 2

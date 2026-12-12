@@ -34,6 +34,7 @@ data class BrasletConfig(
         if (enableTelegram) out.addAll(SERVICE_TELEGRAM)
         if (enableDiscordTcp) out.addAll(SERVICE_DISCORD_TCP)
         if (enableBooksForums) out.addAll(SERVICE_BOOKS_FORUMS)
+        out.addAll(SERVICE_GEO_UNBLOCK)
         for (raw in extraDomains) {
             val clean = raw.trim().lowercase().trimStart('.')
             if (clean.isNotEmpty()) out.add(clean)
@@ -41,12 +42,13 @@ data class BrasletConfig(
         return out
     }
 
-    /** Domains allowed through the built-in public helper's strict AI-only TCP_BRIDGE allowlist. */
+    /** Domains allowed through the built-in public helper's AI + geo/IP-blocked allowlist. */
     fun activePublicAiDomains(): Set<String> {
         val out = LinkedHashSet<String>()
         if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
         if (enableClaude) out.addAll(SERVICE_CLAUDE)
         if (enableChatGpt || enableClaude) out.addAll(SERVICE_AI_EXTRA)
+        out.addAll(SERVICE_GEO_UNBLOCK)
         return out
     }
 
@@ -68,7 +70,15 @@ data class BrasletConfig(
         val SERVICE_AI_EXTRA = listOf(
             "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
             "alkalimakersuite-pa.clients6.google.com", "proactivebackend-pa.googleapis.com",
-            "grok.com", "x.ai"
+            "grok.com", "x.ai", "perplexity.ai", "copilot.microsoft.com",
+            "character.ai", "poe.com", "cursor.com"
+        )
+        val SERVICE_GEO_UNBLOCK = listOf(
+            "deepl.com", "grammarly.com", "miro.com", "intel.com",
+            "open.spotify.com", "spotify.com", "netflix.com", "canva.com",
+            "notion.so", "proton.me", "protonmail.com",
+            "rutor.info", "nyaa.si", "flibusta.is", "ntc.party",
+            "telegra.ph", "web.whatsapp.com", "whatsapp.net"
         )
         val SERVICE_INSTAGRAM = listOf(
             "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "fbsbx.com"
@@ -230,8 +240,9 @@ object DomainRouter {
 
     fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
 
-    /** Match official Telegram Messenger IPv4 datacenter CIDRs (149.154.160.0/20, 91.108.4-23, 91.108.56.0/22, 95.161.64.0/20). */
+    /** Match official Telegram Messenger IPv4 datacenter CIDRs (excluding standalone HTTPS-only telegra.ph 149.154.164.13). */
     fun isTelegramDcIp(ip: String): Boolean {
+        if (ip == "149.154.164.13") return false
         val parts = ip.split(".")
         if (parts.size != 4) return false
         val a = parts[0].toIntOrNull() ?: return false

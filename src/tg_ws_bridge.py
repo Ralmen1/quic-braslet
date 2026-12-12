@@ -36,6 +36,13 @@ DC_IPV6_MAP: dict[int, str] = {
     5: "2001:b28:f23f:f005::a",
 }
 
+# Official Telegram HTTPS web frontend IPv6 (t.me, telegram.org, web.telegram.org, core.telegram.org)
+TG_WEB_IPV6 = "2001:67c:4e8:f004::9"
+TG_WEB_IPV4_HOSTS = ("149.154.167.99",)
+TG_WEB_SNI_SUFFIXES = ("telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe")
+# telegra.ph is a standalone HTTPS-only IPv4 host without IPv6 or MTProto; leave it for normal bypass/bridge
+TG_EXCLUDE_IPV4_HOSTS = ("149.154.164.13",)
+
 _DEFAULT_ENCODED_CF_DOMAINS = (
     "virkgj.com",
     "vmmzovy.com",
@@ -70,6 +77,8 @@ DEFAULT_CF_DOMAINS: tuple[str, ...] = tuple(decode_cf_domain(d) for d in _DEFAUL
 
 
 def is_telegram_dc_ipv4(ip: str) -> bool:
+    if ip in TG_EXCLUDE_IPV4_HOSTS:
+        return False
     parts = ip.split(".")
     if len(parts) != 4:
         return False
@@ -351,7 +360,7 @@ class TelegramWsServer:
             # 1) HTTPS web request to t.me / web.telegram.org (TLS ClientHello 0x16 0x03 ..)
             if len(first) >= 48 and first[0] == 0x16 and first[1] == 0x03 and first[2] <= 4 and first[5] == 0x01:
                 sni = parse_sni_from_client_hello(first[5:]) or ""
-                up = self._open_ipv6_for_host_or_dc(sni, infer_dc_from_ipv4(orig_dst_ip))
+                up = self._open_ipv6_for_host_or_dc(sni, infer_dc_from_ipv4(orig_dst_ip), orig_dst_ip=orig_dst_ip)
                 if up is None:
                     return
                 up.sendall(first)
@@ -435,10 +444,35 @@ class TelegramWsServer:
                     pass
             return None
 
-    def _open_ipv6_for_host_or_dc(self, sni: str, dc_id: int) -> socket.socket | None:
-        if sni:
+    def _open_ipv6_addr(self, ip6: str, timeout: float = 2.0) -> socket.socket | None:
+        s: socket.socket | None = None
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.settimeout(timeout)
+            s.connect((ip6, 443, 0, 0))
+            s.settimeout(None)
+            return s
+        except OSError:
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            return None
+
+    def _open_ipv6_for_host_or_dc(self, sni: str, dc_id: int, orig_dst_ip: str = "") -> socket.socket | None:
+        sni_l = sni.lower().rstrip(".")
+        # Prefer known Telegram HTTPS web frontend IPv6 first (WinDivert may suppress AAAA for telegram.org/t.me)
+        if orig_dst_ip in TG_WEB_IPV4_HOSTS or any(
+            sni_l == suf or sni_l.endswith("." + suf) for suf in TG_WEB_SNI_SUFFIXES
+        ):
+            s = self._open_ipv6_addr(TG_WEB_IPV6, timeout=2.0)
+            if s is not None:
+                return s
+        if sni_l:
             try:
-                infos = socket.getaddrinfo(sni, 443, socket.AF_INET6, socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(sni_l, 443, socket.AF_INET6, socket.SOCK_STREAM)
                 for fam, stype, proto, _, sa in infos[:2]:
                     s = socket.socket(fam, stype, proto)
                     try:
@@ -451,6 +485,9 @@ class TelegramWsServer:
                         s.close()
             except OSError:
                 pass
+        # Never fall back to MTProto DC_IPV6_MAP for HTTPS web SNI: MTProto server replies non-TLS -> SEC_E_INVALID_TOKEN
+        if sni_l:
+            return None
         return self._open_ipv6_dc(dc_id)
 
     def _open_cf_ws(self, dc_id: int) -> tuple[socket.socket, str] | None:

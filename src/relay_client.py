@@ -319,6 +319,8 @@ class TokenSniBridge:
         self.tcp_bridge_disabled = tcp_bridge_disabled
         self._bridge_domains = tuple(d.lower().lstrip(".") for d in bridge_domains) if bridge_domains is not None else None
         self._socks_list: list[socket.socket] = []
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
         self._running = False
         self.total_conns = 0
         self.total_bytes = 0
@@ -349,6 +351,18 @@ class TokenSniBridge:
             except Exception:
                 pass
         self._socks_list.clear()
+        with self._active_lock:
+            active = list(self._active_sockets)
+            self._active_sockets.clear()
+        for s in active:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                s.close()
+            except Exception:
+                pass
 
     def _accept_loop(self, srv: socket.socket, port: int) -> None:
         while self._running:
@@ -385,26 +399,74 @@ class TokenSniBridge:
         return None
 
     @staticmethod
+    def _compute_sni_cut_offsets(sni: str, sni_rel_idx: int, max_offset: int) -> list[int]:
+        """Compute 1 or 2 cut offsets inside SNI so both leading label and SLD are broken."""
+        cuts: list[int] = []
+        n = len(sni)
+        if n <= 2:
+            cuts.append(sni_rel_idx + 1)
+        else:
+            parts = sni.split(".")
+            if len(parts) >= 3:
+                # Break leading subdomain label (e.g., youtubei / rr3 / instagram) AND SLD (googlevideo / fbcdn)
+                first_cut = sni_rel_idx + min(2, max(1, len(parts[0]) - 1))
+                sld_start = len(sni) - len(parts[-1]) - 1 - len(parts[-2])
+                sld_cut = sni_rel_idx + sld_start + max(1, len(parts[-2]) // 2)
+                cuts.append(first_cut)
+                if sld_cut > first_cut + 1:
+                    cuts.append(sld_cut)
+            else:
+                cuts.append(sni_rel_idx + max(1, n // 2))
+        return sorted({max(1, min(max_offset - 1, c)) for c in cuts})
+
+    @staticmethod
     def _send_local_tls_split(up: socket.socket, initial: bytes, sni: str) -> None:
         idx = initial.find(sni.encode("ascii", "ignore"))
         if len(initial) >= 12 and initial[0] == 0x16 and idx >= 5:
             decl = struct.unpack("!H", initial[3:5])[0]
-            if 5 + decl <= len(initial):
-                sp = max(1, min(decl - 1, idx + max(1, len(sni) // 2) - 5))
-                r1 = initial[:3] + struct.pack("!H", sp) + initial[5 : 5 + sp]
-                r2 = initial[:3] + struct.pack("!H", decl - sp) + initial[5 + sp : 5 + decl] + initial[5 + decl :]
-                up.sendall(r1)
-                try:
-                    up.send(b"a", socket.MSG_OOB)
-                except OSError:
-                    pass
-                time.sleep(0.005)
-                up.sendall(r2)
+            if 5 + decl <= len(initial) and decl >= 4:
+                cuts = TokenSniBridge._compute_sni_cut_offsets(sni, idx - 5, decl)
+                hdr = initial[:3]
+                body = initial[5 : 5 + decl]
+                tail = initial[5 + decl :]
+                prev = 0
+                recs: list[bytes] = []
+                for c in cuts:
+                    if c > prev:
+                        seg = body[prev:c]
+                        recs.append(hdr + struct.pack("!H", len(seg)) + seg)
+                        prev = c
+                last_seg = body[prev:]
+                recs.append(hdr + struct.pack("!H", len(last_seg)) + last_seg + tail)
+                for i, rec in enumerate(recs):
+                    up.sendall(rec)
+                    if i == 0:
+                        try:
+                            up.send(b"a", socket.MSG_OOB)
+                        except OSError:
+                            pass
+                        time.sleep(0.005)
+                    elif i + 1 < len(recs):
+                        time.sleep(0.003)
                 return
         up.sendall(initial)
 
+    def _track_socket(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._active_lock:
+            if self._running:
+                self._active_sockets.add(sock)
+
+    def _untrack_socket(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._active_lock:
+            self._active_sockets.discard(sock)
+
     def _handle_client(self, cli: socket.socket, port: int) -> None:
         up: socket.socket | None = None
+        self._track_socket(cli)
         try:
             cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if port == 443:
@@ -454,6 +516,7 @@ class TokenSniBridge:
                 if not direct_ip:
                     return
                 up = socket.create_connection((direct_ip, port), timeout=6.0)
+                self._track_socket(up)
                 up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.total_conns += 1
                 if target_host not in self._seen_hosts:
@@ -468,6 +531,7 @@ class TokenSniBridge:
                 self.total_bytes += len(initial)
             else:
                 assert up is not None
+                self._track_socket(up)
                 self.total_conns += 1
                 if target_host not in self._seen_hosts:
                     self._seen_hosts.add(target_host)
@@ -486,6 +550,8 @@ class TokenSniBridge:
         except Exception:
             pass
         finally:
+            self._untrack_socket(cli)
+            self._untrack_socket(up)
             try:
                 cli.close()
             except Exception:

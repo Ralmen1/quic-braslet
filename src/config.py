@@ -35,6 +35,31 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "proactivebackend-pa.googleapis.com",
         "grok.com",
         "x.ai",
+        "perplexity.ai",
+        "copilot.microsoft.com",
+        "character.ai",
+        "poe.com",
+        "cursor.com",
+    ),
+    "geo_unblock": (
+        "deepl.com",
+        "grammarly.com",
+        "miro.com",
+        "intel.com",
+        "open.spotify.com",
+        "spotify.com",
+        "netflix.com",
+        "canva.com",
+        "notion.so",
+        "proton.me",
+        "protonmail.com",
+        "rutor.info",
+        "nyaa.si",
+        "flibusta.is",
+        "ntc.party",
+        "telegra.ph",
+        "web.whatsapp.com",
+        "whatsapp.net",
     ),
     "instagram": (
         "instagram.com",
@@ -101,6 +126,7 @@ class AppConfig:
             out.extend(SERVICE_DOMAIN_GROUPS["discord_tcp"])
         if self.enable_books_forums:
             out.extend(SERVICE_DOMAIN_GROUPS["books_forums"])
+        out.extend(SERVICE_DOMAIN_GROUPS["geo_unblock"])
         for d in self.extra_tcp_domains:
             clean = d.strip().lower().lstrip(".")
             if clean:
@@ -109,6 +135,7 @@ class AppConfig:
         return tuple(dict.fromkeys(out))
 
     def active_public_ai_domains(self) -> tuple[str, ...]:
+        """Domains served by the built-in community EU bridge (AI + geo/IP-blocked services)."""
         out: list[str] = []
         if self.enable_chatgpt:
             out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
@@ -116,6 +143,7 @@ class AppConfig:
             out.extend(SERVICE_DOMAIN_GROUPS["claude"])
         if self.enable_chatgpt or self.enable_claude:
             out.extend(SERVICE_DOMAIN_GROUPS["ai_extra"])
+        out.extend(SERVICE_DOMAIN_GROUPS["geo_unblock"])
         return tuple(dict.fromkeys(out))
 
 

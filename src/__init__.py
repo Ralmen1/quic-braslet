@@ -2,4 +2,4 @@
 
 APP_NAME = "QuicBraslet"
 APP_TITLE = "QUIC-Браслет"
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"

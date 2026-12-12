@@ -538,7 +538,8 @@ def build_dns_empty_noerror(query_payload: bytes, q_end: int, has_edns: bool = F
 TG_DIVERT_CLAUSE = (
     b"(ip and tcp and ("
     b"tcp.SrcPort == 34433 or ("
-    b"(tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 5222) and ("
+    b"(tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 5222) and "
+    b"ip.DstAddr != 149.154.164.13 and ("
     b"(ip.DstAddr >= 149.154.160.0 and ip.DstAddr <= 149.154.175.255) or "
     b"(ip.DstAddr >= 91.108.4.0 and ip.DstAddr <= 91.108.23.255) or "
     b"(ip.DstAddr >= 91.108.56.0 and ip.DstAddr <= 91.108.59.255) or "
@@ -549,11 +550,13 @@ TG_DIVERT_CLAUSE = (
 DIVERT_FILTER_ONLINE = (
     b"outbound and !loopback and ("
     b"udp.DstPort == 53 or "
+    b"(ip and udp.DstPort == 443) or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
     b"(ipv6 and (udp.DstPort == 443 or tcp.DstPort == 443) and ipv6.DstAddr == 2607:6bc0::10) or "
     + TG_DIVERT_CLAUSE
     + b" or "
-    b"(ip and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
+    b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
+    b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
     b")"
 )
 
@@ -609,6 +612,8 @@ class BrasletEngine:
         self.mode = config.mode
         self.extra_domains = tuple(config.extra_tcp_domains)
         self.active_tcp_domains = config.active_tcp_bridge_domains()
+        self.public_hybrid = self.mode == "online" and config.is_using_public_helper()
+        self.public_eu_domains = config.active_public_ai_domains()
         self._log_cb = log_cb
         self.dll = load_windivert()
         self.handle: int | None = None
@@ -703,6 +708,16 @@ class BrasletEngine:
         return t
 
     def _start_online_components(self) -> None:
+        # Always enable local PAWS + SNI multi-split in Online mode too so all non-bridge sites
+        # (YouTube, Instagram, Discord, BBC, SoundCloud, etc.) run at full direct home speed.
+        subprocess.run(
+            ["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"],
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        get_fake_tls_record("www.google.com")
+        get_fake_tls_record("ya.ru")
+
         eu = parse_endpoint(self.config.eu_endpoint)
         if not eu or len(self.config.token.strip()) < 8:
             raise RuntimeError(
@@ -890,7 +905,7 @@ class BrasletEngine:
                     self._handle_discord_voice_udp(src_ip, src_port, dst_ip, dst_port, payload, addr)
                     self._pass_outbound(raw_buf, n, addr)
                     continue
-                if self.mode == "local" and dst_port == 443:
+                if dst_port == 443:
                     if self._handle_local_quic_udp(src_ip, src_port, dst_ip, dst_port, payload):
                         continue
                     self._pass_outbound(raw_buf, n, addr)
@@ -902,11 +917,20 @@ class BrasletEngine:
                 if self.mode == "online":
                     if self._handle_stale_tcp_reset(pkt_bytes, addr):
                         continue
+                    if self._handle_local_tcp_bypass(pkt_bytes, addr):
+                        continue
                 else:
                     if self._handle_local_tcp_bypass(pkt_bytes, addr):
                         continue
 
             self._pass_outbound(raw_buf, n, addr)
+
+    def _is_online_loopback_domain(self, host: str) -> bool:
+        if self.mode != "online" or is_ru_excluded(host):
+            return False
+        if self.public_hybrid:
+            return bool(self.public_eu_domains) and domain_matches(host, self.public_eu_domains)
+        return is_managed_domain(host, self.extra_domains, active_domains=self.active_tcp_domains)
 
     def _build_dns_reply_if_boosted(self, payload: bytes) -> bytes | None:
         qinfo = parse_dns_question(payload)
@@ -917,7 +941,21 @@ class BrasletEngine:
             return None
 
         if self.mode == "local":
-            if is_managed_domain(qname, active_domains=self.active_tcp_domains) and qtype in (28, 65):
+            if is_local_tcp_bypass(qname) and qtype in (28, 65):
+                self.total_dns_aaaa_drop += 1
+                return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
+            return None
+
+        if self.public_hybrid:
+            if self._is_online_loopback_domain(qname):
+                if qtype == 1:
+                    self.total_dns_a += 1
+                    return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
+                if qtype in (28, 65):
+                    self.total_dns_aaaa_drop += 1
+                    return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
+                return None
+            if is_local_tcp_bypass(qname) and qtype in (28, 65):
                 self.total_dns_aaaa_drop += 1
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
@@ -927,13 +965,6 @@ class BrasletEngine:
                 self.total_dns_a += 1
                 return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
             if qtype == 65:
-                # On public 64KB EU-only helper without MSK relay, keep Google Anycast on TCP 443 (local TLS-split+OOB)
-                if self.config.is_using_public_helper() and self.relay_msk is None and (
-                    qname.endswith(("youtube.com", "youtu.be", "ytimg.com", "ggpht.com", "googleapis.com", "googleusercontent.com"))
-                    and "googlevideo.com" not in qname
-                ):
-                    self.total_dns_aaaa_drop += 1
-                    return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
                 self.total_dns_h3 += 1
                 return build_dns_https_h3_response(payload, q_end, has_edns=(arcount > 0))
             if qtype == 28:
@@ -949,6 +980,10 @@ class BrasletEngine:
                 self.total_dns_aaaa_drop += 1
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
+
+        if is_local_tcp_bypass(qname) and qtype in (28, 65):
+            self.total_dns_aaaa_drop += 1
+            return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
 
         return None
 
@@ -997,7 +1032,10 @@ class BrasletEngine:
             self._local_quic_pending[key] = (reasm, now)
             return False
         self._local_quic_pending.pop(key, None)
-        if is_managed_domain(sni, active_domains=self.active_tcp_domains):
+        should_drop = is_local_tcp_bypass(sni) and (
+            self.mode == "local" or not self._is_online_loopback_domain(sni)
+        )
+        if should_drop:
             self._local_quic_drop_flows[key] = now
             self.total_local_quic_drops += 1
             return True
@@ -1074,7 +1112,7 @@ class BrasletEngine:
         if parsed is None:
             return False
         _ihl, _thl, _sip, _sp, dst_ip, _dp, _payload, sni, _sni_mid = parsed
-        if not is_managed_domain(sni, self.extra_domains):
+        if not self._is_online_loopback_domain(sni):
             return False
         rst = build_tcp_rst_ack_packet(pkt_bytes)
         if rst is not None:
@@ -1086,11 +1124,10 @@ class BrasletEngine:
     def _maintenance_loop(self) -> None:
         while self._running:
             time.sleep(1.0)
-            if self.mode == "local":
-                now = time.perf_counter()
-                for k, (_, ts) in list(self._local_quic_pending.items()):
-                    if now - ts > 5.0:
-                        self._local_quic_pending.pop(k, None)
-                for k, ts in list(self._local_quic_drop_flows.items()):
-                    if now - ts > 30.0:
-                        self._local_quic_drop_flows.pop(k, None)
+            now = time.perf_counter()
+            for k, (_, ts) in list(self._local_quic_pending.items()):
+                if now - ts > 5.0:
+                    self._local_quic_pending.pop(k, None)
+            for k, ts in list(self._local_quic_drop_flows.items()):
+                if now - ts > 30.0:
+                    self._local_quic_drop_flows.pop(k, None)

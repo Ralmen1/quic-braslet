@@ -498,6 +498,28 @@ class LocalSocks5Router(
                         ps = ps,
                     )
                     if (res == null) {
+                        if (!tcpBridgeDisabled && !shouldUseBridge && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicAiDomains))) {
+                            try {
+                                val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                                    euHost, euPort, config.token.trim(), config.useTls, tls.sni, dstPort, protectSocket
+                                )
+                                up = bridgeSock
+                                action = "BRIDGE-FALLBACK"
+                                RuntimeStats.tcpBridgeConns.incrementAndGet()
+                                if (seenLogs.add("tcp-fb:${tls.sni}")) {
+                                    RuntimeStats.log("[АВТО-МОСТ] ${tls.sni} -> EU-сервер ($resolvedIp)")
+                                }
+                                val upOut = up.getOutputStream()
+                                upOut.write(firstBuf)
+                                upOut.flush()
+                                RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
+                                pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = true)
+                                if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+                                return
+                            } catch (e: Exception) {
+                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR fallback-bridge ${tls.sni}: ${errStr(e)}")
+                            }
+                        }
                         action = "ALL-STRAT-FAIL"
                         if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                         return
@@ -622,7 +644,7 @@ class LocalSocks5Router(
                 protectSocket(ns)
                 ns.tcpNoDelay = true
                 try {
-                    ns.connect(InetSocketAddress(dstHost, dstPort), 3500)
+                    ns.connect(InetSocketAddress(dstHost, dstPort), 2500)
                 } catch (e: Exception) {
                     try { ns.close() } catch (_: Exception) {}
                     if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($dstHost $ipVer) strat=$strat: ${errStr(e)}")
@@ -641,7 +663,7 @@ class LocalSocks5Router(
                 val isDisorder = strat == BypassStrategy.DISORDER_MID ||
                     strat == BypassStrategy.DISOOB_MID ||
                     strat == BypassStrategy.TLSREC_DISOOB
-                sock.soTimeout = if (isDisorder) 1700 else 1300
+                sock.soTimeout = if (isDisorder) 1250 else 1000
                 val r = sock.getInputStream().read(respBuf)
                 val isFatalAlert = r >= 7 &&
                     (respBuf[0].toInt() and 0xFF) == 0x15 &&

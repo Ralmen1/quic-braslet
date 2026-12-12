@@ -183,18 +183,22 @@ def write_windows_update_script(
     stage_root: Path,
     script_path: Path,
 ) -> Path:
+    # Avoid tasklist | find and timeout: under CREATE_NO_WINDOW / DETACHED_PROCESS
+    # find.exe can spawn a visible console window waiting on stdin and hang forever.
+    # PowerShell Wait-Process loop + ping fallback runs completely headless.
+    ps_wait = (
+        f"for($i=0;$i -lt 30;$i++){{"
+        f"if(-not (Get-Process -Id {int(current_pid)} -ErrorAction SilentlyContinue)){{break}};"
+        f"Start-Sleep -Milliseconds 500"
+        f"}};Start-Sleep -Milliseconds 400"
+    )
     bat = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
         "setlocal\r\n"
-        f"set PID={current_pid}\r\n"
-        "for /L %%i in (1,1,30) do (\r\n"
-        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
-        "  if errorlevel 1 goto copy_files\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        ")\r\n"
-        ":copy_files\r\n"
-        f"robocopy \"{payload_dir}\" \"{app_dir}\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
+        f"powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"{ps_wait}\" >nul 2>&1\r\n"
+        "if errorlevel 1 ping -n 3 127.0.0.1 >nul\r\n"
+        f"robocopy \"{payload_dir}\" \"{app_dir}\" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n"
         f"start \"\" \"{exe_path}\"\r\n"
         f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
@@ -216,10 +220,18 @@ def stage_and_launch_windows_updater(zip_path: Path, app_dir: Path | None = None
 
     flags = 0
     if sys.platform == "win32":
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW: on Windows that causes
+        # child console utilities to pop up a visible console window and stall on stdin.
         flags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
-    subprocess.Popen(["cmd.exe", "/c", str(script_path)], creationflags=flags, close_fds=True)
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(script_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
     return script_path
