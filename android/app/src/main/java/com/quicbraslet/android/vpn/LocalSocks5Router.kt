@@ -1,5 +1,8 @@
 package com.quicbraslet.android.vpn
 
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DiscordVoiceHelper
 import com.quicbraslet.android.core.DnsParser
@@ -46,6 +49,40 @@ class LocalSocks5Router(
     private val nextFid = AtomicInteger(1)
     private val nextCid = AtomicInteger(1)
     private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
+    private val strategyCache = ConcurrentHashMap<String, BypassStrategy>()
+    @Volatile private var lastFallbackWinner: BypassStrategy? = null
+
+    private enum class BypassStrategy {
+        TLSREC_OOB,     // 2-record TLS split at mid-SNI + TCP OOB (fast Wi-Fi & Cloudflare 4G)
+        DISOOB_MID,     // Non-root TCP Disorder (TTL=1 on part1) + OOB + TTL=64 on part2
+        DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) + TTL=64 on part2 (no OOB)
+        TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + [2..mid] + [mid..end]
+        TLSREC_NO_OOB,  // Clean 2-record TLS split at mid-SNI without OOB
+    }
+
+    private fun strategyKey(sni: String): String {
+        val h = sni.lowercase().trimEnd('.')
+        for (shared in listOf(".googlevideo.com", ".cdninstagram.com", ".fbcdn.net", ".ytimg.com", ".ggpht.com", ".twimg.com")) {
+            if (h.endsWith(shared)) return "*$shared"
+        }
+        return h
+    }
+
+    private fun setSocketTtl(sock: Socket, isIpv6: Boolean, ttl: Int, cid: Int): Boolean {
+        return try {
+            ParcelFileDescriptor.fromSocket(sock).use { pfd ->
+                if (isIpv6) {
+                    Os.setsockoptInt(pfd.fileDescriptor, OsConstants.IPPROTO_IPV6, OsConstants.IPV6_UNICAST_HOPS, ttl)
+                } else {
+                    Os.setsockoptInt(pfd.fileDescriptor, OsConstants.IPPROTO_IP, OsConstants.IP_TTL, ttl)
+                }
+            }
+            true
+        } catch (e: Exception) {
+            if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN setTtl($ttl v6=$isIpv6): ${errStr(e)}")
+            false
+        }
+    }
 
     private fun isDebug(): Boolean = config.debugMode || RuntimeStats.debugMode
 
@@ -298,16 +335,29 @@ class LocalSocks5Router(
                 val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
                     label = tls.sni
-                    action = "SPLIT+OOB"
-                    if (dbg) {
-                        RuntimeStats.debug(
-                            "[DEV-TCP#$cid] TLS sni=${tls.sni} dst=$dstHost ($ipVer) conn=${connMs}ms ch=${firstBuf.size}B split=${tls.sniMidOffset} act=$action"
-                        )
+                    val res = handshakeWithAutoAdapt(
+                        initialUp = up,
+                        cliOut = out,
+                        dstHost = dstHost,
+                        dstPort = dstPort,
+                        isIpv6 = isIpv6,
+                        firstBuf = firstBuf,
+                        sni = tls.sni,
+                        sniMidOffset = tls.sniMidOffset,
+                        cid = cid,
+                        ps = ps,
+                    )
+                    if (res == null) {
+                        action = "ALL-STRAT-FAIL"
+                        up = null
+                        if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+                        return
                     }
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true, cid = cid)
+                    up = res.first
+                    action = res.second.name
                     RuntimeStats.localTcpSplits.incrementAndGet()
-                    if (seenLogs.add("loc:${tls.sni}")) {
-                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
+                    if (seenLogs.add("loc:${tls.sni}:${res.second.name}")) {
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> ${res.second.name} (0 серверов)")
                     }
                 } else {
                     if (tls != null) {
@@ -324,7 +374,7 @@ class LocalSocks5Router(
                     upOut.write(firstBuf)
                     upOut.flush()
                 }
-                pipeBidirectional(cli, up, null, ps, captureRxHex = true)
+                pipeBidirectional(cli, up!!, null, ps, captureRxHex = true)
                 if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                 return
             }
@@ -407,44 +457,56 @@ class LocalSocks5Router(
                     }
                 }
 
-                up = Socket()
-                protectSocket(up)
-                up.tcpNoDelay = true
-                try {
-                    up.connect(InetSocketAddress(dstHost, dstPort), 5000)
-                } catch (e: Exception) {
-                    if (dbg) {
-                        val ms = System.currentTimeMillis() - t0
-                        RuntimeStats.debug("[DEV-TCP#$cid] ERR connect-online $label ($dstHost:$dstPort $ipVer ${ms}ms): ${errStr(e)}")
-                    }
-                    return
-                }
-                val connMs = if (dbg) System.currentTimeMillis() - t0 else 0L
-                val upOut = up.getOutputStream()
                 val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                 if (tls != null && DomainRouter.isLocalTcpBypass(tls.sni)) {
-                    action = "SPLIT+OOB"
-                    if (dbg) {
-                        RuntimeStats.debug(
-                            "[DEV-TCP#$cid] TLS sni=${tls.sni} dst=$dstHost ($ipVer) conn=${connMs}ms ch=${firstBuf.size}B split=${tls.sniMidOffset} act=$action"
-                        )
+                    val res = handshakeWithAutoAdapt(
+                        initialUp = null,
+                        cliOut = out,
+                        dstHost = dstHost,
+                        dstPort = dstPort,
+                        isIpv6 = isIpv6,
+                        firstBuf = firstBuf,
+                        sni = tls.sni,
+                        sniMidOffset = tls.sniMidOffset,
+                        cid = cid,
+                        ps = ps,
+                    )
+                    if (res == null) {
+                        action = "ALL-STRAT-FAIL"
+                        if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+                        return
                     }
-                    sendTlsRecordSplit(up, upOut, firstBuf, tls.sniMidOffset, useOob = true, cid = cid)
+                    up = res.first
+                    action = res.second.name
                     RuntimeStats.localTcpSplits.incrementAndGet()
-                    if (seenLogs.add("loc:${tls.sni}")) {
-                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> TLS-разрез + OOB (0 серверов)")
+                    if (seenLogs.add("loc:${tls.sni}:${res.second.name}")) {
+                        RuntimeStats.log("[ЛОКАЛ-TCP] ${tls.sni} -> ${res.second.name} (0 серверов)")
                     }
                 } else {
+                    up = Socket()
+                    protectSocket(up)
+                    up.tcpNoDelay = true
+                    try {
+                        up.connect(InetSocketAddress(dstHost, dstPort), 5000)
+                    } catch (e: Exception) {
+                        if (dbg) {
+                            val ms = System.currentTimeMillis() - t0
+                            RuntimeStats.debug("[DEV-TCP#$cid] ERR connect-online $label ($dstHost:$dstPort $ipVer ${ms}ms): ${errStr(e)}")
+                        }
+                        return
+                    }
+                    val connMs = if (dbg) System.currentTimeMillis() - t0 else 0L
                     action = if (sni.isNotEmpty()) "PASS-EXCL" else "PASS-RAW$dstPort"
                     if (dbg && sni.isEmpty()) {
                         RuntimeStats.debug(
                             "[DEV-TCP#$cid] RAW$dstPort dst=$dstHost ($ipVer) conn=${connMs}ms len=${firstBuf.size}B hex=${hexPreview(firstBuf, firstBuf.size, 8)}"
                         )
                     }
+                    val upOut = up.getOutputStream()
                     upOut.write(firstBuf)
                     upOut.flush()
                 }
-                pipeBidirectional(cli, up, null, ps, captureRxHex = (dstPort == 443))
+                pipeBidirectional(cli, up!!, null, ps, captureRxHex = (dstPort == 443))
                 if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                 return
             }
@@ -500,6 +562,149 @@ class LocalSocks5Router(
         RuntimeStats.debug(
             "[DEV-TCP#$cid] END $label ($dstHost:$dstPort $ipVer) act=$action tx=${fmtSize(ps.txBytes)} rx=${fmtSize(ps.rxBytes)} ttfb=$ttfb dur=${dur}ms rx0=${ps.firstRxHex} c2u=${ps.c2uEnd} u2c=${ps.u2cEnd}"
         )
+    }
+
+    private fun handshakeWithAutoAdapt(
+        initialUp: Socket?,
+        cliOut: OutputStream,
+        dstHost: String,
+        dstPort: Int,
+        isIpv6: Boolean,
+        firstBuf: ByteArray,
+        sni: String,
+        sniMidOffset: Int,
+        cid: Int,
+        ps: PipeStats?,
+    ): Pair<Socket, BypassStrategy>? {
+        val dbg = isDebug()
+        val ipVer = if (isIpv6) "v6" else "v4"
+        val key = strategyKey(sni)
+        val candidates = ArrayList<BypassStrategy>(6)
+        strategyCache[key]?.let { candidates.add(it) }
+        lastFallbackWinner?.let { if (it !in candidates) candidates.add(it) }
+        for (st in BypassStrategy.values()) {
+            if (st !in candidates) candidates.add(st)
+        }
+
+        val respBuf = ByteArray(16384)
+        var currentUp = initialUp
+        for ((idx, strat) in candidates.withIndex()) {
+            val sock: Socket = if (idx == 0 && currentUp != null) {
+                currentUp.also { currentUp = null }
+            } else {
+                val ns = Socket()
+                protectSocket(ns)
+                ns.tcpNoDelay = true
+                try {
+                    ns.connect(InetSocketAddress(dstHost, dstPort), 3500)
+                } catch (e: Exception) {
+                    try { ns.close() } catch (_: Exception) {}
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($dstHost $ipVer) strat=$strat: ${errStr(e)}")
+                    return null
+                }
+                ns
+            }
+
+            try {
+                if (dbg) {
+                    RuntimeStats.debug(
+                        "[DEV-TCP#$cid] TRY $sni ($dstHost $ipVer) strat=$strat ch=${firstBuf.size}B split=$sniMidOffset"
+                    )
+                }
+                sendWithStrategy(sock, sock.getOutputStream(), firstBuf, sniMidOffset, isIpv6, strat, cid)
+                val waitMs = if (strat == BypassStrategy.DISORDER_MID || strat == BypassStrategy.DISOOB_MID) 2200 else 1600
+                sock.soTimeout = waitMs
+                val r = sock.getInputStream().read(respBuf)
+                val isFatalAlert = r >= 7 &&
+                    (respBuf[0].toInt() and 0xFF) == 0x15 &&
+                    (respBuf[5].toInt() and 0xFF) == 0x02
+                if (r > 0 && !isFatalAlert) {
+                    sock.soTimeout = 0
+                    val prev = strategyCache.put(key, strat)
+                    if (strat != BypassStrategy.TLSREC_OOB) {
+                        lastFallbackWinner = strat
+                    }
+                    if (dbg && prev != strat) {
+                        RuntimeStats.debug("[DEV-TCP#$cid] WIN $sni ($ipVer) strat=$strat rx0=${hexPreview(respBuf, r, 7)} (${r}B)")
+                    }
+                    if (ps != null) {
+                        ps.firstRxAtMs = System.currentTimeMillis()
+                        ps.firstRxHex = hexPreview(respBuf, r, 7)
+                        ps.rxBytes += r
+                    }
+                    cliOut.write(respBuf, 0, r)
+                    cliOut.flush()
+                    return sock to strat
+                }
+                val failReason = when {
+                    r <= 0 -> "EOF($r)"
+                    else -> "TLS-ALERT(${hexPreview(respBuf, r, 7)})"
+                }
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=$failReason -> next")
+                try { sock.close() } catch (_: Exception) {}
+            } catch (e: Exception) {
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($dstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
+                try { sock.close() } catch (_: Exception) {}
+            }
+        }
+        try { currentUp?.close() } catch (_: Exception) {}
+        return null
+    }
+
+    private fun sendWithStrategy(
+        up: Socket,
+        upOut: OutputStream,
+        firstBuf: ByteArray,
+        sniMidOffset: Int,
+        isIpv6: Boolean,
+        strat: BypassStrategy,
+        cid: Int,
+    ) {
+        val mid = sniMidOffset.coerceIn(1, firstBuf.size - 1)
+        when (strat) {
+            BypassStrategy.TLSREC_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, sniMidOffset, useOob = true, cid = cid)
+            BypassStrategy.TLSREC_NO_OOB -> sendTlsRecordSplit(up, upOut, firstBuf, sniMidOffset, useOob = false, cid = cid)
+            BypassStrategy.TCPSPLIT_HDR2 -> {
+                // Split inside 5-byte TLS record header (2B + up to mid-SNI + rest): defeats stateless mobile TSPU!
+                val c1 = minOf(2, mid)
+                upOut.write(firstBuf, 0, c1)
+                upOut.flush()
+                Thread.sleep(15)
+                if (mid > c1) {
+                    upOut.write(firstBuf, c1, mid - c1)
+                    upOut.flush()
+                    Thread.sleep(10)
+                }
+                upOut.write(firstBuf, mid, firstBuf.size - mid)
+                upOut.flush()
+            }
+            BypassStrategy.DISORDER_MID -> {
+                // Non-root TCP Disorder: send part1 with TTL=1 (drops at hop 1 before TSPU), then part2 with TTL=64.
+                // Server buffers part2 out-of-order; kernel retransmits part1 (~200ms) with TTL=64 -> TSPU misses ClientHello!
+                setSocketTtl(up, isIpv6, 1, cid)
+                upOut.write(firstBuf, 0, mid)
+                upOut.flush()
+                Thread.sleep(30)
+                setSocketTtl(up, isIpv6, 64, cid)
+                upOut.write(firstBuf, mid, firstBuf.size - mid)
+                upOut.flush()
+            }
+            BypassStrategy.DISOOB_MID -> {
+                setSocketTtl(up, isIpv6, 1, cid)
+                upOut.write(firstBuf, 0, mid)
+                upOut.flush()
+                Thread.sleep(30)
+                setSocketTtl(up, isIpv6, 64, cid)
+                try {
+                    up.sendUrgentData(0x61)
+                } catch (e: Exception) {
+                    if (isDebug()) RuntimeStats.debug("[DEV-TCP#$cid] WARN sendUrgentData: ${errStr(e)}")
+                }
+                Thread.sleep(5)
+                upOut.write(firstBuf, mid, firstBuf.size - mid)
+                upOut.flush()
+            }
+        }
     }
 
     private fun sendTlsRecordSplit(

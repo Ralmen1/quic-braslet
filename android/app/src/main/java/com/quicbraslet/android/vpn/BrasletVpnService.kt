@@ -19,6 +19,7 @@ import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.ui.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
+import java.net.Inet6Address
 
 class BrasletVpnService : VpnService() {
 
@@ -54,11 +55,14 @@ class BrasletVpnService : VpnService() {
             stopTunnelInternal(silent = true)
             val cfg = BrasletConfig.load(this)
             RuntimeStats.debugMode = cfg.debugMode
+            val extDir = getExternalFilesDir(null)
+            RuntimeStats.setDebugLogFile(if (extDir != null) File(extDir, "debug.log") else null, truncate = cfg.debugMode)
             RuntimeStats.reset()
             RuntimeStats.state = RuntimeStats.STATE_CONNECTING
             RuntimeStats.notifyListeners()
+            val hasUnderlyingIpv6 = detectUnderlyingIpv6()
             if (cfg.debugMode) {
-                logNetworkSnapshot(cfg)
+                logNetworkSnapshot(cfg, hasUnderlyingIpv6)
             }
 
             startForeground(NOTIF_ID, buildNotification("Подключение...", cfg.mode))
@@ -81,13 +85,16 @@ class BrasletVpnService : VpnService() {
                 .addDnsServer("8.8.8.8")
                 .addDnsServer("1.1.1.1")
 
-            // Capture IPv6 routes too so dual-stack mobile carriers (4G/5G) cannot bypass VpnService via IPv6
+            // Capture IPv6 routes ONLY when underlying active network actually has global IPv6!
+            // On IPv4-only mobile carriers, advertising fc00::1 + ::/0 tricks apps into broken IPv6 attempts.
             var hasIpv6 = false
-            try {
-                builder.addAddress("fc00::1", 128)
-                builder.addRoute("::", 0)
-                hasIpv6 = true
-            } catch (_: Exception) {}
+            if (hasUnderlyingIpv6) {
+                try {
+                    builder.addAddress("fc00::1", 128)
+                    builder.addRoute("::", 0)
+                    hasIpv6 = true
+                } catch (_: Exception) {}
+            }
 
             // Never loop our own sockets or interfere with Russian banking / government apps
             try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
@@ -154,7 +161,21 @@ class BrasletVpnService : VpnService() {
         }
     }
 
-    private fun logNetworkSnapshot(cfg: BrasletConfig) {
+    private fun detectUnderlyingIpv6(): Boolean {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+            val net = cm.activeNetwork ?: return false
+            val lp = cm.getLinkProperties(net) ?: return false
+            lp.linkAddresses.any { la ->
+                val a = la.address
+                a is Inet6Address && !a.isLinkLocalAddress && !a.isLoopbackAddress && !a.isMulticastAddress
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun logNetworkSnapshot(cfg: BrasletConfig, hasUnderlyingIpv6: Boolean) {
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
             val net = cm?.activeNetwork
@@ -175,7 +196,7 @@ class BrasletVpnService : VpnService() {
             }
             val mtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && lp != null) lp.mtu else -1
             RuntimeStats.debug(
-                "[DEV-NET] mode=${cfg.mode} pub=${cfg.isUsingPublicHelper()} net=$transports iface=${lp?.interfaceName} mtu=$mtu pDns=$pDns"
+                "[DEV-NET] mode=${cfg.mode} pub=${cfg.isUsingPublicHelper()} net=$transports iface=${lp?.interfaceName} mtu=$mtu v6=$hasUnderlyingIpv6 pDns=$pDns"
             )
             RuntimeStats.debug("[DEV-NET] addrs=$addrs | dns=$dns")
         } catch (e: Exception) {

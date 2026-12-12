@@ -119,6 +119,28 @@ object QuicInitialParser {
             when (ftype) {
                 0x00 -> continue // PADDING
                 0x01 -> continue // PING
+                0x02, 0x03 -> { // ACK / ACK_ECN
+                    val la = decodeVarInt(pt, pos, n) ?: break
+                    val ad = decodeVarInt(pt, la.second, n) ?: break
+                    val rc = decodeVarInt(pt, ad.second, n) ?: break
+                    val fr = decodeVarInt(pt, rc.second, n) ?: break
+                    pos = fr.second
+                    var ranges = rc.first.toInt()
+                    var ok = true
+                    while (ranges > 0) {
+                        val gap = decodeVarInt(pt, pos, n) ?: run { ok = false; break }
+                        val len = decodeVarInt(pt, gap.second, n) ?: run { ok = false; break }
+                        pos = len.second
+                        ranges--
+                    }
+                    if (!ok) break
+                    if (ftype == 0x03) {
+                        val e1 = decodeVarInt(pt, pos, n) ?: break
+                        val e2 = decodeVarInt(pt, e1.second, n) ?: break
+                        val e3 = decodeVarInt(pt, e2.second, n) ?: break
+                        pos = e3.second
+                    }
+                }
                 0x06 -> { // CRYPTO
                     val offVar = decodeVarInt(pt, pos, n) ?: break
                     val lenVar = decodeVarInt(pt, offVar.second, n) ?: break

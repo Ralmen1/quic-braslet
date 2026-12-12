@@ -1,5 +1,7 @@
 package com.quicbraslet.android.core
 
+import java.io.File
+import java.io.FileWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -17,6 +19,7 @@ object RuntimeStats {
     @Volatile var startedAtMs: Long = 0L
     @Volatile var lastError: String? = null
     @Volatile var debugMode: Boolean = false
+    @Volatile private var debugLogFile: File? = null
 
     val directBytes = AtomicLong(0L)
     val relayBytes = AtomicLong(0L)
@@ -30,10 +33,23 @@ object RuntimeStats {
     val voiceBypassed = AtomicInteger(0)
 
     private const val MAX_LOG_LINES = 1200
+    private const val MAX_FILE_BYTES = 512 * 1024L
     private val logs = ArrayDeque<String>(MAX_LOG_LINES + 50)
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val debugTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    fun setDebugLogFile(file: File?, truncate: Boolean = false) {
+        synchronized(logs) {
+            debugLogFile = file
+            if (file != null && truncate) {
+                try {
+                    file.parentFile?.mkdirs()
+                    file.writeText("")
+                } catch (_: Throwable) {}
+            }
+        }
+    }
 
     fun reset() {
         directBytes.set(0)
@@ -49,11 +65,28 @@ object RuntimeStats {
         lastError = null
     }
 
-    private fun writeLogcat(line: String) {
+    private fun writeExternal(line: String) {
         try {
-            android.util.Log.d("QuicBraslet", line)
+            // Log.w passes through OEM log filters (e.g. Vivo/OriginOS persist.sys.log.ctrl=no)
+            if (debugMode) {
+                android.util.Log.w("QuicBraslet", line)
+            } else {
+                android.util.Log.i("QuicBraslet", line)
+            }
         } catch (_: Throwable) {
             // Safe no-op under JVM unit tests where android.util.Log is not mocked
+        }
+        val f = debugLogFile ?: return
+        if (!debugMode) return
+        try {
+            if (f.exists() && f.length() > MAX_FILE_BYTES) {
+                f.writeText("")
+            }
+            FileWriter(f, true).use { fw ->
+                fw.write(line)
+                fw.write("\n")
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -63,22 +96,21 @@ object RuntimeStats {
             val l = "[$ts] $msg"
             if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
             logs.addLast(l)
+            writeExternal(l)
             l
         }
-        writeLogcat(line)
         notifyListeners()
     }
 
     fun debug(msg: String) {
         if (!debugMode) return
-        val line = synchronized(logs) {
+        synchronized(logs) {
             val ts = debugTimeFmt.format(Date())
             val l = "[$ts] $msg"
             if (logs.size >= MAX_LOG_LINES) logs.removeFirst()
             logs.addLast(l)
-            l
+            writeExternal(l)
         }
-        writeLogcat(line)
     }
 
     fun getLogsText(): String = synchronized(logs) { logs.joinToString("\n") }

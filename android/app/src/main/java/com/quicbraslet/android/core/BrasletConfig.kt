@@ -71,7 +71,7 @@ data class BrasletConfig(
             "grok.com", "x.ai"
         )
         val SERVICE_INSTAGRAM = listOf(
-            "instagram.com", "cdninstagram.com", "fbcdn.net"
+            "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "fbsbx.com"
         )
         val SERVICE_TELEGRAM = listOf(
             "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me"
