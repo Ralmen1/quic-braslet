@@ -47,6 +47,8 @@ def main() -> int:
         "--specpath", str(BUILD_DIR),
         "--paths", str(ROOT),
         "--hidden-import", "cryptography.hazmat.primitives.ciphers.aead",
+        "--hidden-import", "cryptography.hazmat.primitives.ciphers.algorithms",
+        "--hidden-import", "cryptography.hazmat.primitives.ciphers.modes",
         "--hidden-import", "cryptography.hazmat.primitives.asymmetric.x25519",
     ]
     for mod in EXCLUDE_MODULES:

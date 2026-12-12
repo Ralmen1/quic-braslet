@@ -26,6 +26,7 @@ from .quic_proxy import (
     extract_sni_from_reasm,
 )
 from .relay_client import TokenRelayClient, TokenSniBridge, parse_sni_from_client_hello, safe_log
+from .tg_ws_bridge import TG_PROXY_PORT, TelegramWsServer, is_telegram_dc_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 LOCAL_LOOPBACK_IP = "127.0.0.3"
@@ -534,11 +535,24 @@ def build_dns_empty_noerror(query_payload: bytes, q_end: int, has_edns: bool = F
     return hdr + question + edns
 
 
+TG_DIVERT_CLAUSE = (
+    b"(ip and tcp and ("
+    b"tcp.SrcPort == 34433 or ("
+    b"(tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 5222) and ("
+    b"(ip.DstAddr >= 149.154.160.0 and ip.DstAddr <= 149.154.175.255) or "
+    b"(ip.DstAddr >= 91.108.4.0 and ip.DstAddr <= 91.108.23.255) or "
+    b"(ip.DstAddr >= 91.108.56.0 and ip.DstAddr <= 91.108.59.255) or "
+    b"(ip.DstAddr >= 95.161.64.0 and ip.DstAddr <= 95.161.79.255)"
+    b"))))"
+)
+
 DIVERT_FILTER_ONLINE = (
     b"outbound and !loopback and ("
     b"udp.DstPort == 53 or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
     b"(ipv6 and (udp.DstPort == 443 or tcp.DstPort == 443) and ipv6.DstAddr == 2607:6bc0::10) or "
+    + TG_DIVERT_CLAUSE
+    + b" or "
     b"(ip and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
     b")"
 )
@@ -548,10 +562,43 @@ DIVERT_FILTER_LOCAL = (
     b"udp.DstPort == 53 or "
     b"(ip and udp.DstPort == 443) or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
+    + TG_DIVERT_CLAUSE
+    + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
     b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
     b")"
 )
+
+
+def _ensure_tg_firewall_rule(port: int = TG_PROXY_PORT) -> None:
+    """Allow WinDivert-reflected inbound TCP strictly from official Telegram DC CIDRs to local bridge port."""
+    if sys.platform != "win32":
+        return
+    rule_name = "QuicBraslet-Telegram-Bridge"
+    remote_ips = (
+        "149.154.160.0/20,91.108.4.0/22,91.108.8.0/21,"
+        "91.108.16.0/21,91.108.56.0/22,95.161.64.0/20"
+    )
+    try:
+        chk = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
+            capture_output=True,
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if chk.returncode != 0:
+            subprocess.run(
+                [
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={rule_name}", "dir=in", "action=allow", "protocol=TCP",
+                    f"localport={port}", f"remoteip={remote_ips}", "profile=any",
+                ],
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+    except Exception:
+        pass
 
 
 class BrasletEngine:
@@ -576,11 +623,13 @@ class BrasletEngine:
         self.relay_msk: TokenRelayClient | None = None
         self.quic_proxy: QuicBoosterProxy | None = None
         self.sni_bridge: TokenSniBridge | None = None
+        self.tg_bridge: TelegramWsServer | None = None
 
         self._discord_voice_seen: set[str] = set()
         self._local_tcp_seen: set[str] = set()
         self._local_quic_pending: dict[tuple[str, int, str, int], tuple[q.StreamReassembler, float]] = {}
         self._local_quic_drop_flows: dict[tuple[str, int, str, int], float] = {}
+        self._tg_orig_port: dict[tuple[str, int], int] = {}
 
         self.total_dns_h3 = 0
         self.total_dns_aaaa_drop = 0
@@ -715,6 +764,11 @@ class BrasletEngine:
         self._log("      Локальный PAWS + разрез SNI и Discord Voice готовы (без серверов).")
 
     def start(self, on_ready: Any = None) -> None:
+        if self.config.enable_telegram:
+            _ensure_tg_firewall_rule(TG_PROXY_PORT)
+            self.tg_bridge = TelegramWsServer(port=TG_PROXY_PORT, log_cb=self._log_cb)
+            self.tg_bridge.start()
+
         if self.mode == "online":
             self._start_online_components()
             self._log("[4/4] Включаю перехват WinDivert (DNS + Discord Voice)...")
@@ -751,7 +805,13 @@ class BrasletEngine:
 
     def stop(self) -> None:
         with self._stop_lock:
-            was_running = self._running or self.handle is not None or self.sni_bridge is not None or self.quic_proxy is not None
+            was_running = (
+                self._running
+                or self.handle is not None
+                or self.sni_bridge is not None
+                or self.quic_proxy is not None
+                or self.tg_bridge is not None
+            )
             self._running = False
             self._ready = False
             h = self.handle
@@ -764,6 +824,9 @@ class BrasletEngine:
             if self.sni_bridge:
                 self.sni_bridge.stop()
                 self.sni_bridge = None
+            if self.tg_bridge:
+                self.tg_bridge.stop()
+                self.tg_bridge = None
             if self.quic_proxy:
                 self.quic_proxy.stop()
                 self.quic_proxy = None
@@ -834,6 +897,8 @@ class BrasletEngine:
                     continue
 
             elif proto == 6:
+                if self.tg_bridge and self._handle_telegram_tcp_reflect(pkt_bytes, addr):
+                    continue
                 if self.mode == "online":
                     if self._handle_stale_tcp_reset(pkt_bytes, addr):
                         continue
@@ -936,6 +1001,38 @@ class BrasletEngine:
             self._local_quic_drop_flows[key] = now
             self.total_local_quic_drops += 1
             return True
+        return False
+
+    def _handle_telegram_tcp_reflect(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
+        """WinDivert streamdump-style reflection for Telegram Desktop IPv4 DC TCP flows."""
+        if len(pkt_bytes) < 40 or (pkt_bytes[0] >> 4) != 4 or pkt_bytes[9] != 6:
+            return False
+        ihl = (pkt_bytes[0] & 0x0F) * 4
+        if ihl < 20 or len(pkt_bytes) < ihl + 20:
+            return False
+        src_port, dst_port = struct.unpack("!HH", pkt_bytes[ihl : ihl + 4])
+        dst_ip = socket.inet_ntoa(pkt_bytes[16:20])
+
+        # Direction A: Telegram Desktop -> Telegram DC (443/80/5222) => reflect to local TelegramWsServer
+        if src_port != TG_PROXY_PORT and dst_port in (443, 80, 5222) and is_telegram_dc_ipv4(dst_ip):
+            if len(self._tg_orig_port) > 4096:
+                self._tg_orig_port.clear()
+            self._tg_orig_port[(dst_ip, src_port)] = dst_port
+            ref = bytearray(pkt_bytes)
+            ref[12:16], ref[16:20] = pkt_bytes[16:20], pkt_bytes[12:16]
+            ref[ihl + 2 : ihl + 4] = struct.pack("!H", TG_PROXY_PORT)
+            self._inject_packet(ref, make_inbound_addr(out_addr, is_ipv6=False), calc_cksum=True)
+            return True
+
+        # Direction B: local TelegramWsServer (SrcPort == TG_PROXY_PORT) -> reflect back to Telegram Desktop
+        if src_port == TG_PROXY_PORT:
+            orig_dp = self._tg_orig_port.get((dst_ip, dst_port), 443)
+            ref = bytearray(pkt_bytes)
+            ref[12:16], ref[16:20] = pkt_bytes[16:20], pkt_bytes[12:16]
+            ref[ihl : ihl + 2] = struct.pack("!H", orig_dp)
+            self._inject_packet(ref, make_inbound_addr(out_addr, is_ipv6=False), calc_cksum=True)
+            return True
+
         return False
 
     def _handle_local_tcp_bypass(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:

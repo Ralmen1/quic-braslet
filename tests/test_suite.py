@@ -397,6 +397,45 @@ def test_windows_auto_updater() -> None:
     print("[PASS] 10/10 Windows auto-updater semver, release JSON, safe ZIP extract & update script")
 
 
+def test_windows_telegram_ws_bridge_and_reflection() -> None:
+    import os
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from src import tg_ws_bridge as tg
+
+    assert tg.is_telegram_dc_ipv4("149.154.167.50")
+    assert tg.is_telegram_dc_ipv4("91.108.56.192")
+    assert tg.is_telegram_dc_ipv4("95.161.76.100")
+    assert not tg.is_telegram_dc_ipv4("8.8.8.8")
+    assert tg.infer_dc_from_ipv4("149.154.175.59") == 1
+    assert tg.infer_dc_from_ipv4("149.154.167.50") == 2
+    assert tg.infer_dc_from_ipv4("149.154.175.211") == 3
+    assert tg.infer_dc_from_ipv4("149.154.167.91") == 4
+    assert tg.infer_dc_from_ipv4("91.108.56.192") == 5
+    assert tg.decode_cf_domain("virkgj.com").endswith(".co.uk")
+
+    # Obfuscated2 parsing + MtprotoPacketSplitter
+    rnd = bytearray(os.urandom(64))
+    rnd[0] = 0x42
+    ek, eiv = bytes(rnd[8:40]), bytes(rnd[40:56])
+    enc = Cipher(algorithms.AES(ek), modes.CTR(eiv)).encryptor()
+    ks = enc.update(bytes(rnd))
+    tail = b"\xee\xee\xee\xee\x00\x00\x11\x22"
+    init = bytearray(rnd)
+    for i in range(8):
+        init[56 + i] = tail[i] ^ (ks[56 + i] ^ rnd[56 + i])
+    parsed = tg.parse_direct_obf2_init(bytes(init), "149.154.167.50")
+    assert parsed is not None and parsed[0] == 2 and parsed[1] == tg.PROTO_INTERMEDIATE
+    splitter = tg.MtprotoPacketSplitter(parsed[1], parsed[2])
+    p1 = struct.pack("<I", 8) + b"12345678"
+    p2 = struct.pack("<I", 4) + b"abcd"
+    ct = enc.update(p1 + p2)
+    frames = splitter.feed(ct[:10]) + splitter.feed(ct[10:])
+    assert len(frames) == 2 and len(frames[0]) == 12 and len(frames[1]) == 8
+    # TLS ClientHello must not parse as Obfuscated2
+    assert tg.parse_direct_obf2_init(b"\x16\x03\x01\x00\x80" + b"\x00" * 64, "149.154.167.99") is None
+    print("[PASS] 11/11 Windows Telegram DC matching, Obfuscated2 & MTProto WS packet splitter")
+
+
 if __name__ == "__main__":
     test_windivert_filters_and_checksums()
     test_local_paws_and_sni_split()
@@ -408,4 +447,5 @@ if __name__ == "__main__":
     test_live_helper_tcp_sni_bridge()
     test_gui_and_dual_mode_engine_helpers()
     test_windows_auto_updater()
-    print("\nALL 10 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_windows_telegram_ws_bridge_and_reflection()
+    print("\nALL 11 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
