@@ -16,7 +16,7 @@ Only the initial 5-16 KB handshake traverses a lightweight helper server while b
 
 <br />
 
-<img src="docs/how_it_works.png" alt="Architecture comparison: Traditional VPN vs Local DPI tools vs QuicBraslet RFC 9000 QUIC Migration" width="880" />
+<img src="docs/how_it_works_en.png" alt="Architecture comparison: Traditional VPN vs Local DPI tools vs QuicBraslet RFC 9000 QUIC Migration" width="880" />
 
 </div>
 
