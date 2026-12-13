@@ -41,10 +41,8 @@ jobs:
       - name: Fetch official WinDivert 2.2.2 (verified SHA-256)
         run: python scripts/fetch_windivert.py
 
-      - name: Run unit, UI and loopback integration tests
-        run: |
-          python tests/test_suite.py
-          python tests/test_ui_swiss.py
+      - name: Run unit, UI, contract and privacy tests
+        run: python -m preflight auto
 
       - name: Build portable QuicBraslet.exe
         run: python scripts/build_exe.py
@@ -52,6 +50,9 @@ jobs:
       - name: Package portable zip
         shell: pwsh
         run: Compress-Archive -Path dist/QuicBraslet/* -DestinationPath QuicBraslet-windows-x64.zip -Force
+
+      - name: Verify Windows ZIP integrity and privacy
+        run: python -m preflight scan QuicBraslet-windows-x64.zip
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -115,17 +116,11 @@ jobs:
       - name: Rename and verify signed release APK
         env:
           RELEASE_REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          APK_CERT_SHA256: ${{ vars.APK_CERT_SHA256 }}
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk QuicBraslet-android.apk
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)
-          if [ -n "$APKSIGNER" ]; then
-            OUT=$("$APKSIGNER" verify --print-certs QuicBraslet-android.apk)
-            echo "$OUT"
-            if [ "$RELEASE_REQUIRE_SIGNING" = "true" ] && echo "$OUT" | grep -qi "Android Debug"; then
-              echo "ERROR: Release APK is signed with Android Debug key!"
-              exit 1
-            fi
-          fi
+          python3 -m preflight.android QuicBraslet-android.apk
+          python3 -m preflight scan QuicBraslet-android.apk
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4

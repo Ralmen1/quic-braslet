@@ -78,6 +78,7 @@ class LocalSocks5Router(
         return DomainRouter.isRuExcluded(h) ||
             DomainRouter.domainMatches(h, DomainRouter.DIRECT_PASSTHROUGH_SUFFIXES) ||
             DomainRouter.domainMatches(h, DomainRouter.LOCAL_INFRA_SKIP) ||
+            DomainRouter.domainMatches(h, DomainRouter.GAME_CDN_SKIP) ||
             isHelperHost(h)
     }
 

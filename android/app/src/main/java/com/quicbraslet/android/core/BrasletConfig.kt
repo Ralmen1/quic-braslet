@@ -812,12 +812,17 @@ object DomainRouter {
         "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "live-video.net"
     )
 
+    val GAME_CDN_SKIP = listOf(
+        "steamcontent.com", "steamserver.net", "valve.net", "riotgames.com", "pvp.net",
+        "battle.net", "blizzard.com", "xboxlive.com", "playstation.net", "nintendo.net"
+    )
+
     // OS connectivity checks, NTP, and local network suffixes kept direct even in 'All sites & apps' mode
     val LOCAL_INFRA_SKIP = listOf(
         ".local", ".lan", ".home", ".internal", ".arpa", ".localhost",
         "msftconnecttest.com", "msftncsi.com", "captive.apple.com",
         "connectivitycheck.gstatic.com", "connectivitycheck.android.com",
-        "pool.ntp.org", "time.windows.com"
+        "pool.ntp.org", "time.windows.com", "update.microsoft.com", "windowsupdate.com"
     )
 
     // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB
@@ -869,7 +874,9 @@ object DomainRouter {
 
     fun isLocalTcpBypass(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
-        if (h.isEmpty() || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP || domainMatches(h, DIRECT_PASSTHROUGH_SUFFIXES)) return false
+        if (!h.contains('.') || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP ||
+            domainMatches(h, DIRECT_PASSTHROUGH_SUFFIXES) || domainMatches(h, GAME_CDN_SKIP) ||
+            domainMatches(h, LOCAL_INFRA_SKIP)) return false
         return true
     }
 

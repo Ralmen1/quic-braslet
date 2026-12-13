@@ -10,6 +10,31 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class BrasletCoreTest {
+    @Test
+    fun testReleaseRoutingContract() {
+        val cfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
+        val pubDomains = cfg.activePublicAiDomains()
+        // YouTube player API must stay local first (only in fallback list) to avoid EU GGC assignment
+        assertFalse(DomainRouter.domainMatches("youtubei.googleapis.com", pubDomains))
+        assertFalse(DomainRouter.domainMatches("www.youtube.com", pubDomains))
+        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", cfg.activePublicFallbackDomains()))
+        assertTrue(DomainRouter.domainMatches("chatgpt.com", pubDomains))
+        assertTrue(DomainRouter.domainMatches("rutracker.org", pubDomains))
+        // Built-in EU profile services remain strictly read-only
+        assertEquals(cfg, cfg.withUpdatedActiveProfileServices(
+            true, false, false, false, false, false, false, listOf("extra.example")
+        ))
+        // Game CDNs and local LAN suffixes bypass both local TCP split and online routing
+        assertTrue(DomainRouter.domainMatches("cdn.steamcontent.com.", DomainRouter.GAME_CDN_SKIP))
+        assertFalse(DomainRouter.domainMatches("notsteamcontent.com", DomainRouter.GAME_CDN_SKIP))
+        assertFalse(DomainRouter.isLocalTcpBypass("cdn.steamcontent.com"))
+        assertFalse(DomainRouter.isLocalTcpBypass("printer.lan"))
+        // Redaction scrubs custom secrets & AUTH tokens while keeping diagnostic target IPs readable
+        val clean = BrasletConfig.redactSecrets("AUTH mysecret123 target 83.174.196.208", listOf("mysecret123"))
+        assertFalse(clean.contains("mysecret123"))
+        assertTrue(clean.contains("83.174.196.208"))
+    }
+
 
     @Test
     fun testDomainRoutingAndServiceToggles() {

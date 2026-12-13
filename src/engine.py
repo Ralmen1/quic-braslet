@@ -234,6 +234,7 @@ def is_local_infra_or_direct(host: str) -> bool:
         is_ru_excluded(h)
         or domain_matches(h, DIRECT_PASSTHROUGH_SUFFIXES)
         or domain_matches(h, LOCAL_INFRA_SKIP_SUFFIXES)
+        or domain_matches(h, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES)
     )
 
 

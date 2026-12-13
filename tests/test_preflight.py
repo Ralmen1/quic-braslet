@@ -1,0 +1,175 @@
+"""Cross-platform routing invariants, helper caps, VideoMeter & privacy scanner tests."""
+
+from __future__ import annotations
+
+import re
+import secrets
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from preflight import privacy
+from preflight.live import VideoMeter
+from server.helper_server import BrasletHelperServer, _UdpFlowProtocol
+from src import config, engine, quic_proxy
+from test_suite import _make_dns_query
+
+
+class PreflightContractTests(unittest.TestCase):
+    def test_cross_platform_domain_parity(self) -> None:
+        kotlin = (ROOT / "android/app/src/main/java/com/quicbraslet/android/core/BrasletConfig.kt").read_text("utf-8")
+        groups = {"SERVICE_" + k.upper(): values for k, values in config.SERVICE_DOMAIN_GROUPS.items()}
+        groups.update(
+            GAME_CDN_SKIP=engine.ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES,
+            LOCAL_INFRA_SKIP=engine.LOCAL_INFRA_SKIP_SUFFIXES,
+            DIRECT_PASSTHROUGH_SUFFIXES=engine.DIRECT_PASSTHROUGH_SUFFIXES,
+            BRASLET_QUIC_SUFFIXES=engine.BRASLET_QUIC_SUFFIXES,
+            RU_EXCLUDE_SUFFIXES=engine.RU_EXCLUDE_SUFFIXES,
+        )
+        for name, domains in groups.items():
+            m = re.search(r"val\s+" + name + r"\s*=\s*listOf\((.*?)\)", kotlin, re.S)
+            self.assertIsNotNone(m, f"Missing {name} in BrasletConfig.kt")
+            kt_domains = re.findall(r'"([^"]+)"', m.group(1))
+            self.assertEqual(sorted(domains), sorted(kt_domains), f"Domain mismatch between Python and Kotlin: {name}")
+
+        for value in (config.PUBLIC_EU_ENDPOINT, config.PUBLIC_QUIC_TOKEN, *config.PUBLIC_EU_SPKI_PINS):
+            self.assertIn(f'"{value}"', kotlin, "Built-in EU constant mismatch between Python and Kotlin")
+
+    def test_youtube_online_invariants(self) -> None:
+        # 1) Built-in EU must never force youtubei.googleapis.com or www.youtube.com via EU
+        #    (otherwise YouTube assigns EU GGC 173.194.x.x which stalls from Russia).
+        cfg = config.AppConfig(mode="online")
+        pub_domains = cfg.active_public_ai_domains()
+        self.assertNotIn("youtubei.googleapis.com", pub_domains)
+        self.assertNotIn("www.youtube.com", pub_domains)
+        self.assertNotIn("youtube.com", pub_domains)
+        self.assertIn("chatgpt.com", pub_domains)
+        self.assertIn("rutracker.org", pub_domains)
+        # Built-in EU remains strictly read-only
+        self.assertFalse(cfg.update_active_profile_services({"route_all_apps": True, "enable_chatgpt": False}))
+
+        # 2) Android LocalSocks5Router keeps youtubei local-first, prefers phone public dstIp,
+        #    and separates postHeaderMode (true for googlevideo) from pingPongEnabled (false).
+        router_kt = (ROOT / "android/app/src/main/java/com/quicbraslet/android/vpn/LocalSocks5Router.kt").read_text("utf-8")
+        self.assertIn('sni.equals("youtubei.googleapis.com", ignoreCase = true)', router_kt)
+        self.assertIn("postHeaderMode = isVideo", router_kt)
+        self.assertIn("pingPongEnabled = false", router_kt)
+        self.assertIn("val targetIp = if (isPublicDstIp) dstIp", router_kt)
+
+        # 3) Windows QuicBoosterProxy keeps post_header_mode=is_geo and ping_pong_enabled=False
+        qp_src = (ROOT / "src/quic_proxy.py").read_text("utf-8")
+        self.assertIn("post_header_mode=is_geo", qp_src)
+        self.assertIn("ping_pong_enabled=False", qp_src)
+        self.assertTrue(quic_proxy._match_suffix("rr1---sn-abc.googlevideo.com", quic_proxy.GEO_POST_HEADER_SUFFIXES))
+
+    def test_dns_bypass_all_modes(self) -> None:
+        for mode in ("local", "eu", "all", "manual"):
+            cfg = config.AppConfig(mode="local" if mode == "local" else "online")
+            if mode in ("manual", "all"):
+                profile = cfg.upsert_profile(
+                    config.ServerProfile(
+                        id="custom",
+                        name="Custom",
+                        eu_endpoint="helper.example.org:9443",
+                        token=secrets.token_hex(16),
+                        route_all_apps=(mode == "all"),
+                        extra_tcp_domains=["chosen.example.org"],
+                    )
+                )
+                self.assertTrue(cfg.select_profile(profile.id))
+            router = engine.BrasletEngine(cfg)
+            for host in (
+                "printer.lan",
+                "ya.ru",
+                "sberbank.ru",
+                "ozon.ru",
+                "cdn.twitch.tv",
+                "edge.steamcontent.com",
+                "cdn.riotgames.com",
+                "pool.ntp.org",
+            ):
+                self.assertFalse(engine.is_local_tcp_bypass(host), host)
+                for qtype in (1, 28, 65):
+                    self.assertIsNone(router._build_dns_reply_if_boosted(_make_dns_query(host, qtype)), f"{mode}:{host}:{qtype}")
+            if mode in ("manual", "all"):
+                for qtype in (1, 28, 65):
+                    self.assertIsNone(
+                        router._build_dns_reply_if_boosted(_make_dns_query("helper.example.org", qtype)),
+                        f"helper loop in {mode}",
+                    )
+                self.assertTrue(router._should_use_tcp_only_dns("chosen.example.org"))
+                self.assertEqual(mode == "all", router._should_use_tcp_only_dns("notchosen.example.org"))
+
+    def test_helper_limits(self) -> None:
+        helper = BrasletHelperServer(secrets.token_hex(16))
+        self.assertEqual((helper.max_quic_bytes, helper.max_quic_sec), (65536, 15))
+        self.assertFalse(helper.allow_private_targets)
+        received: list[int] = []
+        flow = _UdpFlowProtocol("check", lambda _, b: received.append(len(b)), helper.max_quic_bytes)
+        flow.datagram_received(bytes(65536), ("", 0))
+        flow.datagram_received(bytes(1), ("", 0))
+        self.assertTrue(flow.closed)
+        self.assertEqual(received, [65536])
+
+    def test_video_meter_filters(self) -> None:
+        meter = VideoMeter()
+        base = {
+            "url": "https://rr1---sn-test.googlevideo.com/videoplayback",
+            "status": 206,
+            "securityDetails": {"valid": True},
+            "mimeType": "video/mp4",
+            "remoteIPAddress": "83.174.196.208",
+        }
+        for patch in (
+            {"mimeType": "audio/mp4"},
+            {"status": 403},
+            {"fromDiskCache": True},
+            {"url": "https://googlevideo.com.invalid/videoplayback"},
+            {},
+        ):
+            meter.response({"requestId": "1", "response": {**base, **patch}})
+            meter.chunk({"requestId": "1", "encodedDataLength": 500})
+        self.assertEqual(meter.received, 500)
+        self.assertIn("83.174.196.208", meter.ggc_ips)
+        meter.response({"requestId": "2", "response": {**base, "mimeType": "application/vnd.yt-ump"}})
+        meter.chunk({"requestId": "2", "encodedDataLength": 200})
+        self.assertEqual(meter.received, 700)
+        meter.response({"requestId": "2", "response": {**base, "status": 403}})
+        meter.chunk({"requestId": "2", "encodedDataLength": 200})
+        self.assertEqual(meter.received, 700)
+        self.assertEqual(meter.rejected, 2)
+
+    def test_privacy_scanner_and_external_blocklist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bl = Path(tmp) / "blocklist.txt"
+            bl.write_text("# operator local rules\nsynthblockbrand\nre:203\\.0\\.113\\.77\n", encoding="utf-8")
+            extras = privacy.load_external_blocklist(bl)
+
+            for sample in (
+                "-----BEGIN " + "PRIVATE KEY-----",
+                "ghp_" + "A" * 36,
+                "+7" + " (999) 123-45-67",
+                "C:\\" + "Users\\realperson\\secret.txt",
+                "leak " + "synthblockbrand here",
+                "ip 203.0.113.77 leaked",
+            ):
+                self.assertTrue(list(privacy.scan_bytes(sample.encode("utf-8"), extra_patterns=extras)), sample)
+                self.assertTrue(list(privacy.scan_bytes(sample.encode("utf-16le"), binary=True, extra_patterns=extras)), sample)
+
+            # Normal diagnostic logs with public IPs must NOT false-positive
+            self.assertFalse(list(privacy.scan_bytes(b"[DIRECT] rr1.googlevideo.com (83.174.196.208)", extra_patterns=extras)))
+            self.assertFalse(list(privacy.scan_bytes(b"C:\\Users\\yourname\\QuicBraslet", extra_patterns=extras)))
+
+        # Real diagnostic IPs stay readable in redact_secrets while custom tokens are scrubbed
+        clean = config.redact_secrets("AUTH mytok9999 target 83.174.196.208", ["mytok9999"])
+        self.assertNotIn("mytok9999", clean)
+        self.assertIn("83.174.196.208", clean)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,8 +24,16 @@ settings.json
 
 # Android Gradle & downloaded AAR
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/app/libs/*.aar
 android/local.properties
 *.apk
+.preflight/
+*.p12
+*.jks
+*.keystore
+*.qbproof
+*.qbkey
+QuicBraslet-windows-x64.zip

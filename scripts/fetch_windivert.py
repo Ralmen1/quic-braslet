@@ -24,8 +24,10 @@ def main() -> int:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     dll = BIN_DIR / "WinDivert.dll"
     sysf = BIN_DIR / "WinDivert64.sys"
-    if dll.exists() and sysf.exists():
-        print(f"WinDivert already present in {BIN_DIR}")
+    if (dll.is_file() and sysf.is_file()
+            and _sha256_bytes(dll.read_bytes()) == WINDIVERT_DLL_SHA256
+            and _sha256_bytes(sysf.read_bytes()) == WINDIVERT_SYS_SHA256):
+        print("WinDivert cache verified")
         return 0
 
     print(f"Downloading {WINDIVERT_URL} ...")
