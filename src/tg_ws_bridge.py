@@ -353,6 +353,18 @@ def ws_handshake_on_socket(sock: socket.socket, host: str) -> bytearray | None:
     return prebuf
 
 
+def _tune_tg_socket(sock: socket.socket, buf_bytes: int = 512 * 1024) -> None:
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, buf_bytes)
+        except OSError:
+            pass
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 def _pipe_sockets(
     a: socket.socket,
     b: socket.socket,
@@ -362,7 +374,7 @@ def _pipe_sockets(
     def _one_way(src: socket.socket, dst: socket.socket, cb: Callable[[int], None] | None) -> None:
         try:
             while True:
-                data = src.recv(32768)
+                data = src.recv(131072)
                 if not data:
                     break
                 dst.sendall(data)
@@ -385,9 +397,16 @@ def _pipe_sockets(
 class TelegramWsServer:
     """Local TCP listener fed by WinDivert reflection for transparent Telegram Desktop bypass."""
 
-    def __init__(self, port: int = TG_PROXY_PORT, log_cb: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        port: int = TG_PROXY_PORT,
+        log_cb: Callable[[str], None] | None = None,
+        tcp_bridge_opener: Callable[[str, int], tuple[socket.socket, str] | None] | None = None,
+    ) -> None:
         self.port = port
         self._log_cb = log_cb
+        self._tcp_bridge_opener = tcp_bridge_opener
+        self._bridge_retry_after = 0.0
         self._running = False
         self._sock: socket.socket | None = None
         self._ipv6_blocked_until = 0.0
@@ -475,7 +494,7 @@ class TelegramWsServer:
         if not self._track_socket(cli):
             return
         try:
-            cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _tune_tg_socket(cli)
             cli.settimeout(6.0)
             first = cli.recv(4096)
             if not first:
@@ -509,6 +528,33 @@ class TelegramWsServer:
             extra_bytes = bytes(buf[64:])
             obf = parse_direct_obf2_init(init_bytes, orig_dst_ip)
             dc_id = obf[0] if obf else infer_dc_from_ipv4(orig_dst_ip)
+
+            # Tier 0 (personal EU server only): full-speed unthrottled TCP_BRIDGE to Telegram DC
+            if self._tcp_bridge_opener is not None and time.monotonic() >= self._bridge_retry_after:
+                br = self._tcp_bridge_opener(orig_dst_ip, 443)
+                if br is not None:
+                    up, resolved_ip = br
+                    if not self._track_socket(up):
+                        up = None
+                        return
+                    _tune_tg_socket(up)
+                    self.total_conns += 1
+                    if "tg:bridge" not in self._seen_log:
+                        self._seen_log.add("tg:bridge")
+                        self._log(f"[TELEGRAM] DC{dc_id} -> личный EU-мост ({resolved_ip}, без троттлинга ТСПУ)")
+                    up.sendall(init_bytes)
+                    self._count_tx(len(init_bytes))
+                    if extra_bytes:
+                        up.sendall(extra_bytes)
+                        self._count_tx(len(extra_bytes))
+                    _pipe_sockets(
+                        cli,
+                        up,
+                        on_a_to_b=lambda n: self._count_tx(n),
+                        on_b_to_a=lambda n: self._count_rx(n),
+                    )
+                    return
+                self._bridge_retry_after = time.monotonic() + 30.0
 
             # Tier 1: Direct Telegram IPv6 DC (65ms, 0 Cloudflare, 0 VPS!)
             if time.monotonic() >= self._ipv6_blocked_until:
@@ -574,7 +620,7 @@ class TelegramWsServer:
         s: socket.socket | None = None
         try:
             s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _tune_tg_socket(s)
             s.settimeout(1.2)
             s.connect((ip6, 443, 0, 0))
             s.settimeout(None)
@@ -816,7 +862,7 @@ class TelegramWsServer:
         rx_t.start()
         try:
             while True:
-                data = cli.recv(16384)
+                data = cli.recv(65536)
                 if not data:
                     break
                 parts = splitter.feed(data)

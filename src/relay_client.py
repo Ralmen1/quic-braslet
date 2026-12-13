@@ -594,10 +594,65 @@ class TokenRelayClient:
             pass
 
 
+def _tune_high_throughput_socket(sock: socket.socket, buf_bytes: int = 512 * 1024) -> None:
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, buf_bytes)
+        except OSError:
+            pass
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def open_helper_tcp_bridge(
+    helper_host: str,
+    helper_port: int,
+    token: str,
+    target_host: str,
+    target_port: int = 443,
+    *,
+    use_tls: bool = True,
+    spki_pins: tuple[str, ...] = (),
+    timeout: float = 6.0,
+) -> tuple[socket.socket, str] | None:
+    """Open a Zero-MITM TCP_BRIDGE tunnel through helper_server.py; returns (sock, resolved_ip) or None."""
+    up: socket.socket | None = None
+    try:
+        up = _connect_helper_socket(
+            helper_host,
+            helper_port,
+            use_tls=use_tls,
+            timeout=timeout,
+            spki_pins=spki_pins,
+        )
+        _tune_high_throughput_socket(up)
+        up.settimeout(timeout)
+        up.sendall(f"AUTH {token} TCP_BRIDGE {target_host} {target_port}\n".encode("utf-8"))
+        resp = _recv_line(up)
+        if resp.startswith("OK"):
+            resolved_ip = resp.split(" ", 1)[1].strip() if " " in resp else target_host
+            up.settimeout(None)
+            return up, resolved_ip
+        try:
+            up.close()
+        except Exception:
+            pass
+        return None
+    except OSError:
+        if up is not None:
+            try:
+                up.close()
+            except Exception:
+                pass
+        return None
+
+
 def _pipe_half(src: socket.socket, dst: socket.socket, counter_cb: Any = None) -> None:
     try:
         while True:
-            data = src.recv(32768)
+            data = src.recv(131072)
             if not data:
                 break
             dst.sendall(data)
@@ -986,6 +1041,8 @@ class TokenSniBridge:
                     safe_log(f"[TCP-МОСТ] {target_host}:{port} -> Zero-MITM IPv4 ({resolved_ip})", self._log_cb)
                 up.settimeout(None)
                 cli.settimeout(None)
+                _tune_high_throughput_socket(cli)
+                _tune_high_throughput_socket(up)
                 up.sendall(initial)
                 self.total_bytes += len(initial)
                 self.tx_bytes += len(initial)

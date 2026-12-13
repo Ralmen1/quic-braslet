@@ -257,6 +257,54 @@ class PreflightContractTests(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_telegram_personal_bridge_tier0(self) -> None:
+        import socket
+        import threading
+        from src.tg_ws_bridge import TelegramWsServer
+
+        # Mock upstream echo server returned by personal TCP_BRIDGE opener
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(2)
+        echo_port = echo_srv.getsockname()[1]
+
+        def _echo() -> None:
+            try:
+                c, _ = echo_srv.accept()
+                data = c.recv(128)
+                c.sendall(b"TGOK:" + data[:8])
+                c.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=_echo, daemon=True).start()
+        opened: list[tuple[str, int]] = []
+
+        def _opener(ip: str, port: int):
+            opened.append((ip, port))
+            return socket.create_connection(("127.0.0.1", echo_port), timeout=2.0), "149.154.167.51"
+
+        tg = TelegramWsServer(port=0, tcp_bridge_opener=_opener)
+        tg.start()
+        tg_port = tg._sock.getsockname()[1]
+        try:
+            cli = socket.create_connection(("127.0.0.1", tg_port), timeout=2.0)
+            cli.settimeout(3.0)
+            cli.sendall(b"ABCDEFGH" + b"\x00" * 56)
+            resp = cli.recv(64)
+            cli.close()
+            self.assertEqual(resp, b"TGOK:ABCDEFGH")
+            self.assertEqual(len(opened), 1)
+            self.assertGreaterEqual(tg.tx_bytes, 64)
+            self.assertGreaterEqual(tg.rx_bytes, len(resp))
+        finally:
+            tg.stop()
+            try:
+                echo_srv.close()
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

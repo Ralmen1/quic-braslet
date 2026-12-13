@@ -27,7 +27,14 @@ from .quic_proxy import (
     extract_crypto_from_quic_initial,
     extract_sni_from_reasm,
 )
-from .relay_client import TokenRelayClient, TokenSniBridge, parse_sni_from_client_hello, parse_sni_with_offset, safe_log
+from .relay_client import (
+    TokenRelayClient,
+    TokenSniBridge,
+    open_helper_tcp_bridge,
+    parse_sni_from_client_hello,
+    parse_sni_with_offset,
+    safe_log,
+)
 from .tg_ws_bridge import TG_PROXY_PORT, TelegramWsServer, is_telegram_dc_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -1061,7 +1068,22 @@ class BrasletEngine:
             _ensure_tg_firewall_rule(TG_PROXY_PORT)
             if self._cancel_event.is_set():
                 return
-            self.tg_bridge = TelegramWsServer(port=TG_PROXY_PORT, log_cb=self._log_cb)
+            tg_bridge_opener = None
+            if self.mode == "online" and not self.public_hybrid:
+                eu = parse_endpoint(self.config.eu_endpoint)
+                tok = self.config.token.strip()
+                if eu and len(tok) >= 8:
+                    eu_h, eu_p = eu
+                    pins = self.config.effective_spki_pins()
+                    tls_on = True if pins else self.config.use_tls
+                    tg_bridge_opener = lambda dst_ip, dst_port, _h=eu_h, _p=eu_p, _t=tok, _tls=tls_on, _pins=pins: (
+                        open_helper_tcp_bridge(_h, _p, _t, dst_ip, dst_port, use_tls=_tls, spki_pins=_pins)
+                    )
+            self.tg_bridge = TelegramWsServer(
+                port=TG_PROXY_PORT,
+                log_cb=self._log_cb,
+                tcp_bridge_opener=tg_bridge_opener,
+            )
             self.tg_bridge.start()
 
         if self._cancel_event.is_set():
