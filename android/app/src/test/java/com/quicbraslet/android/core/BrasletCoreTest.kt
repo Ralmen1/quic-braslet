@@ -48,7 +48,8 @@ class BrasletCoreTest {
         assertTrue(DomainRouter.domainMatches("deepl.com", defaultCfg.activePublicAiDomains()))
         assertTrue(DomainRouter.domainMatches("rutor.info", defaultCfg.activePublicAiDomains()))
         assertTrue(DomainRouter.domainMatches("telegra.ph", defaultCfg.activePublicAiDomains()))
-        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", defaultCfg.activePublicAiDomains()))
+        assertFalse(DomainRouter.domainMatches("youtubei.googleapis.com", defaultCfg.activePublicAiDomains()))
+        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", defaultCfg.activePublicFallbackDomains()))
 
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:67c:4e8:f002:0:0:0:a"))
         assertTrue(DomainRouter.isTelegramDcIpv6("2001:067c:04e8:f004::a"))
