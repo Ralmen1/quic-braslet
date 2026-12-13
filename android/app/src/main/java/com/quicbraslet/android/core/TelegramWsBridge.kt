@@ -390,10 +390,16 @@ object TelegramWsBridge {
                     if (dbg) {
                         RuntimeStats.debug("[DEV-TGWS#$cid] DIRECT-V6 DC${obf.dcId} ($dstHost:$dstPort) -> [$v6Ip]:443 (${System.currentTimeMillis() - t0}ms)")
                     }
+                    try {
+                        v6Sock.sendBufferSize = 512 * 1024
+                        v6Sock.receiveBufferSize = 512 * 1024
+                        cli.sendBufferSize = 512 * 1024
+                        cli.receiveBufferSize = 512 * 1024
+                    } catch (_: Exception) {}
                     var txBytes = 64L
                     var rxBytes = 0L
                     val rxThread = Thread({
-                        val rbuf = ByteArray(16384)
+                        val rbuf = ByteArray(131072)
                         try {
                             while (!v6Sock.isClosed && !cli.isClosed) {
                                 val n = upIn.read(rbuf)
@@ -409,7 +415,7 @@ object TelegramWsBridge {
                         }
                     }, "tgv6-rx-$cid").apply { isDaemon = true }
                     rxThread.start()
-                    val tbuf = ByteArray(16384)
+                    val tbuf = ByteArray(131072)
                     try {
                         while (!v6Sock.isClosed && !cli.isClosed) {
                             val n = cliIn.read(tbuf)
@@ -491,7 +497,13 @@ object TelegramWsBridge {
             rxThread.start()
 
             // Current thread: Telegram Android client -> WebSocket
-            val buf = ByteArray(16384)
+            try {
+                wsSock.sendBufferSize = 512 * 1024
+                wsSock.receiveBufferSize = 512 * 1024
+                cli.sendBufferSize = 512 * 1024
+                cli.receiveBufferSize = 512 * 1024
+            } catch (_: Exception) {}
+            val buf = ByteArray(65536)
             try {
                 while (!wsSock.isClosed && !cli.isClosed) {
                     val n = cliIn.read(buf)
@@ -969,32 +981,53 @@ object TelegramWsBridge {
     private fun writeWsFrame(out: OutputStream, opcode: Int, data: ByteArray, off: Int, len: Int) {
         val mask = ByteArray(4)
         rng.nextBytes(mask)
-        val hdr = ByteArrayOutputStream(14)
-        hdr.write(0x80 or (opcode and 0x0F))
+        val hdrLen = when {
+            len < 126 -> 6
+            len < 65536 -> 8
+            else -> 14
+        }
+        val frame = ByteArray(hdrLen + len)
+        frame[0] = (0x80 or (opcode and 0x0F)).toByte()
+        var pos = 2
         when {
-            len < 126 -> hdr.write(0x80 or len)
+            len < 126 -> frame[1] = (0x80 or len).toByte()
             len < 65536 -> {
-                hdr.write(0x80 or 126)
-                hdr.write((len ushr 8) and 0xFF)
-                hdr.write(len and 0xFF)
+                frame[1] = (0x80 or 126).toByte()
+                frame[2] = ((len ushr 8) and 0xFF).toByte()
+                frame[3] = (len and 0xFF).toByte()
+                pos = 4
             }
             else -> {
-                hdr.write(0x80 or 127)
+                frame[1] = (0x80 or 127).toByte()
                 val l = len.toLong()
-                for (shift in 56 downTo 0 step 8) {
-                    hdr.write(((l ushr shift) and 0xFF).toInt())
+                for (i in 0 until 8) {
+                    frame[2 + i] = ((l ushr (56 - i * 8)) and 0xFF).toByte()
                 }
+                pos = 10
             }
         }
-        hdr.write(mask)
-        out.write(hdr.toByteArray())
-        if (len > 0) {
-            val masked = ByteArray(len)
-            for (i in 0 until len) {
-                masked[i] = ((data[off + i].toInt() and 0xFF) xor (mask[i and 3].toInt() and 0xFF)).toByte()
-            }
-            out.write(masked)
+        frame[pos] = mask[0]
+        frame[pos + 1] = mask[1]
+        frame[pos + 2] = mask[2]
+        frame[pos + 3] = mask[3]
+        val m0 = mask[0].toInt() and 0xFF
+        val m1 = mask[1].toInt() and 0xFF
+        val m2 = mask[2].toInt() and 0xFF
+        val m3 = mask[3].toInt() and 0xFF
+        val bodyOff = pos + 4
+        var i = 0
+        while (i + 3 < len) {
+            frame[bodyOff + i] = ((data[off + i].toInt() and 0xFF) xor m0).toByte()
+            frame[bodyOff + i + 1] = ((data[off + i + 1].toInt() and 0xFF) xor m1).toByte()
+            frame[bodyOff + i + 2] = ((data[off + i + 2].toInt() and 0xFF) xor m2).toByte()
+            frame[bodyOff + i + 3] = ((data[off + i + 3].toInt() and 0xFF) xor m3).toByte()
+            i += 4
         }
+        while (i < len) {
+            frame[bodyOff + i] = ((data[off + i].toInt() and 0xFF) xor (mask[i and 3].toInt() and 0xFF)).toByte()
+            i++
+        }
+        out.write(frame)
     }
 
     private fun readExactBytes(inp: InputStream, n: Int): ByteArray? {

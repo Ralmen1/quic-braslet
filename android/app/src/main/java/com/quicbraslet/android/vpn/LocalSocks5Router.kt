@@ -641,15 +641,22 @@ class LocalSocks5Router(
                 return
             }
 
-            // 2) ONLINE MODE: for HTTP/HTTPS ports, accept immediately so we can inspect TLS ClientHello SNI before choosing direct vs bridge
-            if (dstPort == 443 || dstPort == 80) {
+            // 2) ONLINE MODE: for HTTP/HTTPS/Telegram ports, accept immediately so we can route Telegram DC or inspect TLS SNI
+            if (dstPort == 443 || dstPort == 80 || (dstPort == 5222 && config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost))) {
                 val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
                 if (isTgIp) {
                     action = "BRIDGE-TG"
+                    val bridgePort = if (dstPort == 80) 80 else 443
                     val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
-                        euHost, euPort, config.token.trim(), effectiveUseTls, dstHost, dstPort, protectSocket, spkiPins
+                        euHost, euPort, config.token.trim(), effectiveUseTls, dstHost, bridgePort, protectSocket, spkiPins
                     )
                     if (!trackSocket(bridgeSock)) return
+                    try {
+                        bridgeSock.sendBufferSize = 512 * 1024
+                        bridgeSock.receiveBufferSize = 512 * 1024
+                        cli.sendBufferSize = 512 * 1024
+                        cli.receiveBufferSize = 512 * 1024
+                    } catch (_: Exception) {}
                     up = bridgeSock
                     out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                     out.flush()
@@ -1210,6 +1217,12 @@ class LocalSocks5Router(
         stats: PipeStats? = null,
         captureRxHex: Boolean = false,
     ) {
+        try {
+            a.sendBufferSize = 512 * 1024
+            a.receiveBufferSize = 512 * 1024
+            b.sendBufferSize = 512 * 1024
+            b.receiveBufferSize = 512 * 1024
+        } catch (_: Exception) {}
         val t = Thread {
             val reason = pipeOneWay(b, a, counter, isUpstreamToClient = true, stats = stats, captureRxHex = captureRxHex)
             if (stats != null) stats.u2cEnd = reason
@@ -1229,7 +1242,7 @@ class LocalSocks5Router(
         stats: PipeStats? = null,
         captureRxHex: Boolean = false,
     ): String {
-        val buf = ByteArray(32768)
+        val buf = ByteArray(131072)
         var reason = "EOF"
         try {
             val inp = src.getInputStream()

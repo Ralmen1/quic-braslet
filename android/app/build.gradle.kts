@@ -11,7 +11,7 @@ android {
         applicationId = "com.quicbraslet.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 27
+        versionCode = 28
         versionName = "1.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
