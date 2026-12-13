@@ -265,8 +265,14 @@ data class BrasletConfig(
         out.addAll(SERVICE_BOOKS_FORUMS)
         out.add("challenges.cloudflare.com")
         out.add("telegra.ph")
-        out.add("youtubei.googleapis.com")
         out.addAll(SERVICE_GEO_UNBLOCK)
+        return out
+    }
+
+    /** Domains allowed as last-resort BRIDGE-FALLBACK on public helper if local TCP + failover fail. */
+    fun activePublicFallbackDomains(): Set<String> {
+        val out = LinkedHashSet<String>(activePublicAiDomains())
+        out.add("youtubei.googleapis.com")
         return out
     }
 

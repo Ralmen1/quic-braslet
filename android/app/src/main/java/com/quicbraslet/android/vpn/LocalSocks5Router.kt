@@ -45,6 +45,7 @@ class LocalSocks5Router(
 ) {
     private val activeTcpDomains: Set<String> = config.activeTcpBridgeDomains()
     private val activePublicAiDomains: Set<String> = config.activePublicAiDomains()
+    private val activePublicFallbackDomains: Set<String> = config.activePublicFallbackDomains()
     private val isPublicHelper: Boolean = config.isUsingPublicHelper()
     private val routeAllApps: Boolean = (config.mode == BrasletConfig.MODE_ONLINE && !isPublicHelper && config.routeAllApps)
     private val spkiPins: List<String> = config.effectiveSpkiPins()
@@ -681,7 +682,10 @@ class LocalSocks5Router(
                 val sni = tls?.sni ?: httpHost ?: ""
                 if (sni.isNotEmpty()) label = sni
 
-                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && !isLocalInfraOrDirect(sni) && (
+                // Keep YouTube player API (youtubei.googleapis.com) on local Russian IP first (with Google IPv4
+                // failover + BRIDGE-FALLBACK below) so YouTube assigns local Russian GGC video nodes instead of EU 173.194.x.x!
+                val preferLocalForGeo = sni.equals("youtubei.googleapis.com", ignoreCase = true)
+                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && !isLocalInfraOrDirect(sni) && !preferLocalForGeo && (
                     if (isPublicHelper) DomainRouter.domainMatches(sni, activePublicAiDomains)
                     else if (routeAllApps) true
                     else DomainRouter.isManagedDomain(sni, activeTcpDomains)
@@ -735,7 +739,7 @@ class LocalSocks5Router(
                         ps = ps,
                     )
                     if (res == null) {
-                        if (!tcpBridgeDisabled && !shouldUseBridge && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicAiDomains))) {
+                        if (!tcpBridgeDisabled && !shouldUseBridge && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicFallbackDomains))) {
                             try {
                                 val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
                                     euHost, euPort, config.token.trim(), effectiveUseTls, tls.sni, dstPort, protectSocket, spkiPins
@@ -1745,15 +1749,31 @@ class LocalSocks5Router(
                         }
 
                         val relay = pickRelay(sni) ?: continue
-                        val targetIp = resolveRemoteIpv4(sni, relay) ?: dstIp
+                        // Prefer the phone's own resolved public IPv4 (dstIp) so QUIC-Braslet connects to the nearest
+                        // regional GGC / edge node instead of an EU IP resolved on the helper server.
+                        val isPublicDstIp = if (!dstIp.contains(':')) {
+                            try {
+                                val ia = InetAddress.getByName(dstIp)
+                                val b = ia.address
+                                val isCgnat = b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64
+                                !ia.isAnyLocalAddress && !ia.isLoopbackAddress && !ia.isLinkLocalAddress &&
+                                    !ia.isSiteLocalAddress && !ia.isMulticastAddress && !isCgnat
+                            } catch (_: Exception) {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        val targetIp = if (isPublicDstIp) dstIp else (resolveRemoteIpv4(sni, relay) ?: dstIp)
                         var scid = ByteArray(0)
                         for (bp in pend.first) {
                             scid = QuicInitialParser.extractClientScid(bp)
                             if (scid.isNotEmpty()) break
                         }
                         val fid = "a${nextFid.getAndIncrement()}"
-                        // Single clean RFC 9000 migration per flow (close relay after 4KB direct RX); never re-enter IGNITION
-                        val usePingPong = false
+                        val isVideo = DomainRouter.isPostHeaderVideo(sni)
+                        // Wait for first 3.2KB of 1-RTT response on googlevideo.com before switching DIRECT,
+                        // but keep pingPongEnabled=false so long streams never re-enter IGNITION and hit server caps.
                         val newFlow = QuicBrasletFlow(
                             fid = fid,
                             sni = sni,
@@ -1761,8 +1781,8 @@ class LocalSocks5Router(
                             targetIp = targetIp,
                             relay = relay,
                             clientScid = scid,
-                            postHeaderMode = usePingPong,
-                            pingPongEnabled = usePingPong,
+                            postHeaderMode = isVideo,
+                            pingPongEnabled = false,
                             stage = "IGNITION",
                         )
                         quicFlows[fKey] = newFlow
@@ -1796,7 +1816,8 @@ class LocalSocks5Router(
 
                     if (fl.stage == "IGNITION" && !isLong) {
                         val ready = if (fl.postHeaderMode) {
-                            fl.serverShortBytesPhase >= 3200
+                            fl.serverShortBytesPhase >= 3200 ||
+                                (fl.serverShortSeen >= 1 && fl.clientShortSeen >= 4 && now - fl.lastClientLongAt >= 3000L)
                         } else {
                             (fl.serverShortSeen >= 1 && fl.clientShortSeen >= 2) ||
                                 (fl.relayBytesTotal >= 2000 && now - fl.lastClientLongAt >= 220L)

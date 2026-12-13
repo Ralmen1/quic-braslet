@@ -484,9 +484,8 @@ class QuicBoosterProxy:
             # and geo-locked TCP-bridge domains so browser switches instantaneously to TCP 443.
             if self.is_domain_incompatible(sni, now) or is_google_anycast_no_msk or force_relay_only:
                 return
-            # Single clean migration per flow (close relay once direct RX >= 4KB) so long video streams
-            # on googlevideo.com never re-enter IGNITION and hit server --max-quic-kb / --max-quic-sec caps.
-            use_ping_pong = False
+            # Wait for first 3.2KB 1-RTT response on googlevideo.com before migrating DIRECT (post_header_mode=is_geo),
+            # but keep ping_pong_enabled=False so long streams never re-enter IGNITION and hit server QUIC caps.
             evicted: QuicFlow | None = None
             with self._lock:
                 if len(self._flows) >= 512:
@@ -503,8 +502,8 @@ class QuicBoosterProxy:
                     relay=relay,
                     client_scid=c_scid,
                     initial_dcid=c_dcid,
-                    post_header_mode=use_ping_pong,
-                    ping_pong_enabled=use_ping_pong,
+                    post_header_mode=is_geo,
+                    ping_pong_enabled=False,
                     stage="IGNITION",
                 )
                 self._flows[client_addr] = flow
@@ -526,7 +525,9 @@ class QuicBoosterProxy:
 
         if flow.stage == "IGNITION" and not is_long:
             if flow.post_header_mode:
-                ready = flow.server_short_bytes_phase >= 3200
+                ready = flow.server_short_bytes_phase >= 3200 or (
+                    flow.server_short_seen >= 1 and flow.client_short_seen >= 4 and (now - flow.last_client_long_at) >= 3.0
+                )
             else:
                 ready = (flow.server_short_seen >= 1 and flow.client_short_seen >= 2) or (
                     flow.stats.relay_rx >= 2000 and (now - flow.last_client_long_at) >= self.switch_delay_s

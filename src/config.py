@@ -501,7 +501,11 @@ class AppConfig:
         return tuple(dict.fromkeys(out))
 
     def active_public_ai_domains(self) -> tuple[str, ...]:
-        """Fixed domain allowlist served by the built-in community EU bridge (read-only)."""
+        """Fixed domain allowlist served by the built-in community EU bridge (read-only).
+
+        Note: youtubei.googleapis.com is intentionally kept on local Russian IP (not forced via EU)
+        so YouTube assigns fast local Russian GGC video nodes instead of EU 173.194.x.x nodes.
+        """
         out: list[str] = []
         out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
         out.extend(SERVICE_DOMAIN_GROUPS["claude"])
@@ -509,7 +513,6 @@ class AppConfig:
         out.extend(SERVICE_DOMAIN_GROUPS["books_forums"])
         out.append("challenges.cloudflare.com")
         out.append("telegra.ph")
-        out.append("youtubei.googleapis.com")
         out.extend(SERVICE_DOMAIN_GROUPS["geo_unblock"])
         return tuple(dict.fromkeys(out))
 

@@ -511,7 +511,8 @@ def test_v142_security_and_regression_fixes() -> None:
     # 4) #29 Built-in EU fixed allowlist (read-only) + custom profile toggles & #38 IPv6 endpoint + whitespace token
     cfg_t = AppConfig(mode="online")
     pub_doms = cfg_t.active_public_ai_domains()
-    assert "rutracker.org" in pub_doms and "youtubei.googleapis.com" in pub_doms and "telegra.ph" in pub_doms
+    assert "rutracker.org" in pub_doms and "telegra.ph" in pub_doms
+    assert "youtubei.googleapis.com" not in pub_doms
     assert cfg_t.update_active_profile_services({"enable_books_forums": False, "route_all_apps": True}) is False
     assert parse_endpoint("[2001:db8::1]:8443") == ("2001:db8::1", 8443)
     assert parse_endpoint("2001:db8::1") == ("2001:db8::1", 8443)
@@ -791,9 +792,9 @@ def test_per_profile_services_and_route_all_apps() -> None:
 def test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix() -> None:
     from src.quic_proxy import QuicBoosterProxy, QuicFlow
 
-    # 1) Public EU Online mode now routes unicast QUIC (googlevideo, x.com) to 127.0.0.3 + h3,
-    #    and AI/Turnstile/youtubei to 127.0.0.4 (TCP-only -> instant Alt-Svc h3 fallback),
-    #    while i.ytimg.com (Google Anycast without MSK) never hits 127.0.0.3!
+    # 1) Public EU Online mode routes unicast QUIC (googlevideo, x.com) to 127.0.0.3 + h3,
+    #    and AI/Turnstile/RuTracker to 127.0.0.4 (TCP-only -> instant Alt-Svc h3 fallback),
+    #    while youtubei.googleapis.com & i.ytimg.com stay on local Russian IP (no EU GGC assignment, no Anycast QUIC stall)!
     cfg_pub = AppConfig(mode="online")
     e_pub = eng.BrasletEngine(cfg_pub)
     assert e_pub.public_hybrid is True
@@ -803,8 +804,7 @@ def test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix() -> None:
     assert r_x is not None and r_x[-4:] == socket.inet_aton("127.0.0.3")
     r_cf = e_pub._build_dns_reply_if_boosted(_make_dns_query("challenges.cloudflare.com", 1))
     assert r_cf is not None and r_cf[-4:] == socket.inet_aton("127.0.0.4")
-    r_yti = e_pub._build_dns_reply_if_boosted(_make_dns_query("youtubei.googleapis.com", 1))
-    assert r_yti is not None and r_yti[-4:] == socket.inet_aton("127.0.0.4")
+    assert e_pub._build_dns_reply_if_boosted(_make_dns_query("youtubei.googleapis.com", 1)) is None
     assert e_pub._build_dns_reply_if_boosted(_make_dns_query("i.ytimg.com", 1)) is None
 
     # 2) Dynamic HTTP/3 promotion + incompatible cache demotion

@@ -947,7 +947,7 @@ class BrasletEngine:
         if self.public_hybrid:
             # Dual-loopback hybrid Online mode:
             # - 127.0.0.3:443 UDP+TCP -> full RFC 9000 QUIC-Braslet (googlevideo, X, Discord CDN, dynamic HTTP/3)
-            # - 127.0.0.4:443 TCP-only -> EU Zero-MITM bridge (AI, Turnstile, RuTracker, youtubei; UDP closed -> instant TCP)
+            # - 127.0.0.4:443 TCP-only -> EU Zero-MITM bridge (AI, Turnstile, RuTracker; UDP closed -> instant TCP)
             self._log("[3/4] Запускаю движок 127.0.0.3 (QUIC-Браслет) + 127.0.0.4 (TCP-мост EU)...")
             self.quic_proxy = QuicBoosterProxy(
                 listen_ip=LOCAL_LOOPBACK_IP,

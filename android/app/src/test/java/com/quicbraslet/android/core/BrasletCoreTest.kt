@@ -334,7 +334,8 @@ class BrasletCoreTest {
         val pubCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
         val pubDoms = pubCfg.activePublicAiDomains()
         assertTrue(DomainRouter.domainMatches("rutracker.org", pubDoms))
-        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", pubDoms))
+        assertFalse(DomainRouter.domainMatches("youtubei.googleapis.com", pubDoms))
+        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", pubCfg.activePublicFallbackDomains()))
         assertTrue(DomainRouter.domainMatches("telegra.ph", pubDoms))
         val unchangedPub = pubCfg.withUpdatedActiveProfileServices(
             routeAllApps = true,
