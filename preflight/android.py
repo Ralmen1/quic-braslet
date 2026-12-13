@@ -18,6 +18,16 @@ def _app_version() -> str:
     return src.APP_VERSION
 
 
+_SIGNER_SHA256_RE = re.compile(
+    r"^(?:Signer #\d+|V\d+\s+Signer:)\s+certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$",
+    re.M,
+)
+
+
+def parse_signer_digests(sig_out: str) -> list[str]:
+    return sorted({m.lower() for m in _SIGNER_SHA256_RE.findall(sig_out)})
+
+
 def verify_apk(apk: Path, *, fingerprint: str = "", require_release_signing: bool = False) -> dict[str, str]:
     android_home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
     if not android_home:
@@ -34,10 +44,10 @@ def verify_apk(apk: Path, *, fingerprint: str = "", require_release_signing: boo
         return subprocess.check_output(args, stderr=subprocess.PIPE, timeout=90).decode("utf-8", "replace")
 
     sig_out = run_tool(str(signer), "verify", "--print-certs", str(apk))
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$", sig_out, re.M)
+    signers = parse_signer_digests(sig_out)
     if len(signers) != 1:
-        raise AssertionError(f"expected 1 APK signer, found {len(signers)}")
-    cert_sha = signers[0].lower()
+        raise AssertionError(f"expected 1 unique APK signer, found {len(signers)}")
+    cert_sha = signers[0]
 
     if require_release_signing:
         if "android debug" in sig_out.lower():

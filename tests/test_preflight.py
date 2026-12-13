@@ -170,6 +170,15 @@ class PreflightContractTests(unittest.TestCase):
         self.assertNotIn("mytok9999", clean)
         self.assertIn("83.174.196.208", clean)
 
+    def test_apksigner_output_parser(self) -> None:
+        from preflight.android import parse_signer_digests
+
+        h = "a" * 64
+        old_fmt = f"Signer #1 certificate SHA-256 digest: {h}\n"
+        new_fmt = f"V2 Signer: certificate SHA-256 digest: {h}\nV3 Signer: certificate SHA-256 digest: {h}\n"
+        self.assertEqual(parse_signer_digests(old_fmt), [h])
+        self.assertEqual(parse_signer_digests(new_fmt), [h])
+
 
 if __name__ == "__main__":
     unittest.main()
