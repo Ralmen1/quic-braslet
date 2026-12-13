@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +39,168 @@ from .relay_client import (
 from .tg_ws_bridge import TG_PROXY_PORT, TelegramWsServer, is_telegram_dc_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-LOCAL_LOOPBACK_IP = "127.0.0.3"      # UDP QUIC-Braslet + TCP fallback
-LOCAL_TCP_ONLY_IP = "127.0.0.4"      # Zero-MITM TCP-only bridge (UDP:443 closed -> instant Alt-Svc h3 fallback)
+LOCAL_LOOPBACK_IP = "127.0.0.3"      # Fallback UDP QUIC-Braslet + TCP loopback IP
+LOCAL_TCP_ONLY_IP = "127.0.0.4"      # Fallback Zero-MITM TCP-only loopback IP (UDP:443 closed)
+QUIC_LOOPBACK_PREFIX = "127.32."     # Per-host QUIC-Braslet pool (prevents HTTP/3 connection coalescing)
+TCP_ONLY_LOOPBACK_PREFIX = "127.64." # Per-host TCP-only pool (prevents HTTP/2 connection coalescing)
 DISCORD_VOICE_DEC_REPEATS = 6
+
+# Multi-domain mega-SAN TLS certificate families (RFC 9113 sec 9.1.1 coalescing guard)
+_CERT_FAMILY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "__google__",
+        (
+            "google.com", "youtube.com", "youtu.be", "googleapis.com", "gstatic.com",
+            "ytimg.com", "ggpht.com", "googlevideo.com", "googleusercontent.com",
+            "gvt1.com", "gvt2.com", "withgoogle.com", "android.com",
+        ),
+    ),
+    (
+        "__github__",
+        ("github.com", "githubusercontent.com", "githubassets.com", "github.io"),
+    ),
+    (
+        "__meta__",
+        ("facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "whatsapp.com", "whatsapp.net", "threads.net"),
+    ),
+    (
+        "__x__",
+        ("x.com", "twitter.com", "twimg.com", "t.co"),
+    ),
+    (
+        "__discord__",
+        ("discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"),
+    ),
+    (
+        "__openai__",
+        ("openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"),
+    ),
+    (
+        "__anthropic__",
+        ("claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"),
+    ),
+    (
+        "__cloudflare__",
+        ("cloudflare.com", "cloudflare-dns.com", "workers.dev", "pages.dev"),
+    ),
+)
+
+_MULTI_PART_PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "com.br", "com.mx", "com.tr", "com.ua", "com.cn", "com.tw", "com.hk", "com.sg",
+    "co.jp", "ne.jp", "or.jp", "co.kr", "co.in", "co.il", "co.nz", "co.za",
+})
+
+
+def is_quic_loopback_ip(ip: str) -> bool:
+    return ip == LOCAL_LOOPBACK_IP or ip.startswith(QUIC_LOOPBACK_PREFIX)
+
+
+def is_tcp_only_loopback_ip(ip: str) -> bool:
+    return ip == LOCAL_TCP_ONLY_IP or ip.startswith(TCP_ONLY_LOOPBACK_PREFIX)
+
+
+def _cert_family(host: str) -> str:
+    """Group hostnames that may share a wildcard or multi-SAN TLS certificate."""
+    h = host.lower().strip().rstrip(".")
+    if not h:
+        return ""
+    for fam_name, suffixes in _CERT_FAMILY_GROUPS:
+        for s in suffixes:
+            if h == s or h.endswith("." + s):
+                return fam_name
+    parts = h.split(".")
+    if len(parts) >= 3 and f"{parts[-2]}.{parts[-1]}" in _MULTI_PART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return h
+
+
+class LoopbackIpAllocator:
+    """Per-host loopback IPv4 pool (127.x.y.z) that prevents HTTP/2 & HTTP/3 connection coalescing.
+
+    Browsers coalesce HTTP/2 (RFC 9113 sec 9.1.1) and HTTP/3 connections whenever two hostnames
+    resolve to the same IP and share a wildcard/multi-SAN TLS certificate (e.g., github.com and
+    collector.github.com both presenting *.github.com). Giving each distinct hostname its own
+    loopback IP guarantees browsers never misroute requests across subdomains.
+    """
+
+    RECENT_FAMILY_TTL_S = 600.0
+
+    def __init__(self, second_octet: int, fallback_ip: str, max_ips: int = 256) -> None:
+        self.second_octet = int(second_octet)
+        self.fallback_ip = fallback_ip
+        self.max_ips = max(1, int(max_ips))
+        self._lock = threading.Lock()
+        self._next_idx = 0
+        self._host_to_ip: dict[str, str] = {}
+        self._ip_to_host: OrderedDict[str, str] = OrderedDict()
+        self._ip_recent_families: dict[str, dict[str, float]] = {}
+
+    def _candidate_ip(self, idx: int) -> str:
+        third = (idx // 250) % 255
+        fourth = (idx % 250) + 1
+        return f"127.{self.second_octet}.{third}.{fourth}"
+
+    def allocate(self, host: str, bind_fn: Any = None) -> str:
+        h = host.lower().strip().rstrip(".")
+        if not h:
+            return self.fallback_ip
+        now = time.monotonic()
+        fam = _cert_family(h)
+        with self._lock:
+            existing = self._host_to_ip.get(h)
+            if existing is not None:
+                self._ip_to_host.move_to_end(existing)
+                fams = self._ip_recent_families.setdefault(existing, {})
+                fams[fam] = now
+                return existing
+
+            if len(self._ip_to_host) < self.max_ips:
+                for _ in range(4):
+                    ip = self._candidate_ip(self._next_idx)
+                    self._next_idx += 1
+                    if ip in self._ip_to_host:
+                        continue
+                    if bind_fn is not None:
+                        try:
+                            if not bind_fn(ip):
+                                continue
+                        except Exception:
+                            continue
+                    self._host_to_ip[h] = ip
+                    self._ip_to_host[ip] = h
+                    self._ip_recent_families[ip] = {fam: now}
+                    return ip
+                return self.fallback_ip
+
+            # Pool at capacity: reuse the least-recently-used already-bound IP whose recent
+            # certificate families do not collide with the new hostname.
+            chosen_ip: str | None = None
+            fallback_lru_ip: str | None = None
+            for ip, cur_host in self._ip_to_host.items():
+                cur_fam = _cert_family(cur_host)
+                fams = self._ip_recent_families.get(ip, {})
+                active_fams = {f: ts for f, ts in fams.items() if (now - ts) < self.RECENT_FAMILY_TTL_S}
+                self._ip_recent_families[ip] = active_fams
+                if cur_fam != fam and fam not in active_fams:
+                    chosen_ip = ip
+                    break
+                if fallback_lru_ip is None and cur_fam != fam:
+                    fallback_lru_ip = ip
+            if chosen_ip is None:
+                chosen_ip = fallback_lru_ip or next(iter(self._ip_to_host))
+
+            old_host = self._ip_to_host.get(chosen_ip)
+            if old_host is not None:
+                self._host_to_ip.pop(old_host, None)
+            self._host_to_ip[h] = chosen_ip
+            self._ip_to_host[chosen_ip] = h
+            self._ip_to_host.move_to_end(chosen_ip)
+            self._ip_recent_families.setdefault(chosen_ip, {})[fam] = now
+            return chosen_ip
 
 # Unicast QUIC-Braslet domains that migrate cleanly even with a single EU helper (no MSK helper needed)
 UNICAST_BRASLET_QUIC_SUFFIXES = (
@@ -768,6 +928,8 @@ class BrasletEngine:
         self._dynamic_quic_domains: dict[str, float] = {}
         self._quic_incompatible_domains: dict[str, float] = {}
         self._tg_orig_port: dict[tuple[str, int], int] = {}
+        self._quic_ip_pool: LoopbackIpAllocator | None = LoopbackIpAllocator(32, LOCAL_LOOPBACK_IP, max_ips=128)
+        self._tcp_ip_pool: LoopbackIpAllocator | None = LoopbackIpAllocator(64, LOCAL_TCP_ONLY_IP, max_ips=256)
 
         self.total_dns_h3 = 0
         self.total_dns_aaaa_drop = 0
@@ -1164,6 +1326,8 @@ class BrasletEngine:
             self.relay_eu = None
             r_msk = self.relay_msk
             self.relay_msk = None
+            self._quic_ip_pool = LoopbackIpAllocator(32, LOCAL_LOOPBACK_IP, max_ips=128)
+            self._tcp_ip_pool = LoopbackIpAllocator(64, LOCAL_TCP_ONLY_IP, max_ips=256)
 
         if h:
             try:
@@ -1273,6 +1437,35 @@ class BrasletEngine:
 
             self._pass_outbound(raw_buf, n, addr)
 
+    def _allocate_quic_loopback_ip(self, host: str) -> str:
+        pool = getattr(self, "_quic_ip_pool", None)
+        if pool is None:
+            pool = LoopbackIpAllocator(32, LOCAL_LOOPBACK_IP, max_ips=128)
+            self._quic_ip_pool = pool
+        qp = getattr(self, "quic_proxy", None)
+        sb = getattr(self, "sni_bridge", None)
+        if qp is None and sb is None:
+            return pool.allocate(host, bind_fn=None)
+
+        def _bind_quic_and_tcp(ip: str) -> bool:
+            if sb is not None and not sb.ensure_listen_ip(ip):
+                return False
+            if qp is not None and not qp.ensure_listen_ip(ip):
+                return False
+            return True
+
+        return pool.allocate(host, bind_fn=_bind_quic_and_tcp)
+
+    def _allocate_tcp_loopback_ip(self, host: str) -> str:
+        pool = getattr(self, "_tcp_ip_pool", None)
+        if pool is None:
+            pool = LoopbackIpAllocator(64, LOCAL_TCP_ONLY_IP, max_ips=256)
+            self._tcp_ip_pool = pool
+        sb = getattr(self, "sni_bridge", None)
+        if sb is None:
+            return pool.allocate(host, bind_fn=None)
+        return pool.allocate(host, bind_fn=sb.ensure_listen_ip)
+
     def _is_online_loopback_domain(self, host: str) -> bool:
         if self.mode != "online" or is_local_infra_or_direct(host) or self._is_helper_host(host):
             return False
@@ -1295,11 +1488,12 @@ class BrasletEngine:
             return None
 
         # Online mode:
-        # 1) QUIC-Braslet domains (unicast googlevideo/X/Discord CDN + dynamic HTTP/3) -> 127.0.0.3 + HTTPS(h3)
+        # 1) QUIC-Braslet domains (unicast googlevideo/X/Discord CDN + dynamic HTTP/3) -> per-host 127.32.x.y + HTTPS(h3)
         if self._should_use_quic_braslet_dns(qname):
             if qtype == 1:
                 self.total_dns_a += 1
-                return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
+                ip = self._allocate_quic_loopback_ip(qname)
+                return build_dns_a_response(payload, q_end, ip, ttl=15, has_edns=(arcount > 0))
             if qtype == 65:
                 self.total_dns_h3 += 1
                 return build_dns_https_h3_response(payload, q_end, has_edns=(arcount > 0))
@@ -1308,11 +1502,12 @@ class BrasletEngine:
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
 
-        # 2) TCP-only Zero-MITM bridge domains (AI, Turnstile, YouTube Anycast on private server, or All sites) -> 127.0.0.4
+        # 2) TCP-only Zero-MITM bridge domains -> per-host 127.64.x.y (prevents HTTP/2 connection coalescing!)
         if self._should_use_tcp_only_dns(qname):
             if qtype == 1:
                 self.total_dns_a += 1
-                return build_dns_a_response(payload, q_end, LOCAL_TCP_ONLY_IP, ttl=15, has_edns=(arcount > 0))
+                ip = self._allocate_tcp_loopback_ip(qname)
+                return build_dns_a_response(payload, q_end, ip, ttl=15, has_edns=(arcount > 0))
             if qtype in (28, 65):
                 self.total_dns_aaaa_drop += 1
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))

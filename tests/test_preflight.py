@@ -305,6 +305,90 @@ class PreflightContractTests(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_per_host_loopback_ip_prevents_http2_and_http3_coalescing(self) -> None:
+        import socket
+        import struct
+        from src import engine as eng
+        from src.config import AppConfig, ServerProfile
+        from src.quic_proxy import QuicBoosterProxy, QuicFlow
+        from src.relay_client import TokenSniBridge
+
+        def _dns_q(domain: str) -> bytes:
+            labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+            return b"\x11\x22\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + struct.pack("!HH", 1, 1)
+
+        # 1) GitHub wildcard-cert subdomains MUST get distinct 127.64.x.y IPs (prevents RFC 9113 coalescing onto collector.github.com)
+        cfg = AppConfig(mode="online")
+        prof = cfg.upsert_profile(ServerProfile(id="", name="Personal", eu_endpoint="my.example.net:9443", token="strong_token_99"))
+        cfg.select_profile(prof.id)
+        e = eng.BrasletEngine(cfg)
+        gh_hosts = ["github.com", "collector.github.com", "alive.github.com", "api.github.com", "insights.github.com"]
+        gh_ips = [socket.inet_ntoa(e._build_dns_reply_if_boosted(_dns_q(h))[-4:]) for h in gh_hosts]
+        self.assertEqual(len(set(gh_ips)), len(gh_hosts), f"Subdomains collided on loopback IP: {dict(zip(gh_hosts, gh_ips))}")
+        for ip in gh_ips:
+            self.assertTrue(eng.is_tcp_only_loopback_ip(ip), f"Unexpected TCP loopback IP: {ip}")
+        # Sticky: repeated queries for github.com return the exact same IP
+        self.assertEqual(socket.inet_ntoa(e._build_dns_reply_if_boosted(_dns_q("github.com"))[-4:]), gh_ips[0])
+
+        # 2) QUIC-Braslet wildcard subdomains MUST get distinct 127.32.x.y IPs (prevents HTTP/3 coalescing)
+        cfg_pub = AppConfig(mode="online")
+        e_pub = eng.BrasletEngine(cfg_pub)
+        q_hosts = ["rr1---sn-a.googlevideo.com", "rr2---sn-b.googlevideo.com", "x.com", "pbs.twimg.com"]
+        q_ips = [socket.inet_ntoa(e_pub._build_dns_reply_if_boosted(_dns_q(h))[-4:]) for h in q_hosts]
+        self.assertEqual(len(set(q_ips)), len(q_hosts), f"QUIC hosts collided: {dict(zip(q_hosts, q_ips))}")
+        for ip in q_ips:
+            self.assertTrue(eng.is_quic_loopback_ip(ip), f"Unexpected QUIC loopback IP: {ip}")
+
+        # 3) LRU eviction respects cert families: never reuses a *.github.com IP for another *.github.com subdomain
+        alloc = eng.LoopbackIpAllocator(64, "127.0.0.4", max_ips=2)
+        ip_gh = alloc.allocate("github.com")
+        ip_other = alloc.allocate("example.org")
+        ip_coll = alloc.allocate("collector.github.com")
+        self.assertNotEqual(ip_coll, ip_gh, "LRU must not reuse github.com IP for collector.github.com")
+        self.assertEqual(ip_coll, ip_other)
+
+        # 4) Live dynamic loopback bind on TokenSniBridge + QuicBoosterProxy reply source-IP fidelity
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_sock.bind(("127.64.99.1", 0))
+        dyn_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+
+        bridge = TokenSniBridge("127.64.99.1", "127.0.0.1", 1, "tok_dummy_1234", use_tls=False)
+        bridge.start(ports=(dyn_port,))
+        try:
+            self.assertTrue(bridge.ensure_listen_ip("127.64.99.2"))
+            self.assertTrue(bridge.ensure_listen_ip("127.64.99.3"))
+            for target_ip in ("127.64.99.1", "127.64.99.2", "127.64.99.3"):
+                c = socket.create_connection((target_ip, dyn_port), timeout=2.0)
+                c.close()
+        finally:
+            bridge.stop()
+
+        proxy = QuicBoosterProxy(listen_ip="127.32.99.1", listen_port=0, bind_ip="127.0.0.1", bind_if_index=0)
+        try:
+            self.assertTrue(proxy.ensure_listen_ip("127.32.99.2"))
+            cli_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            cli_udp.bind(("127.0.0.1", 0))
+            cli_udp.settimeout(2.0)
+            fl = QuicFlow(
+                fid="f_multi",
+                client_addr=cli_udp.getsockname(),
+                sni="x.com",
+                target_ip="1.1.1.1",
+                target_port=443,
+                relay=None,
+                local_sock=proxy._listen_socks["127.32.99.2"],
+                flow_key=("127.32.99.2", cli_udp.getsockname()),
+            )
+            proxy._on_relay_rx(fl, b"\x40hello-from-multi-ip")
+            pkt, src = cli_udp.recvfrom(2048)
+            cli_udp.close()
+            self.assertEqual(pkt, b"\x40hello-from-multi-ip")
+            self.assertEqual(src[0], "127.32.99.2")
+            self.assertEqual(src[1], proxy.listen_port)
+        finally:
+            proxy.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

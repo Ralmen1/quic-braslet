@@ -737,8 +737,107 @@ def test_helper_connection(
     return res.ok, res.message
 
 
+class _AcceptShard:
+    """Single select()-driven accept thread handling up to MAX_SOCKS non-blocking listeners.
+
+    Keeps Winsock select() well under FD_SETSIZE (512) while allowing hundreds of
+    per-host loopback IPs (127.64.x.y / 127.32.x.y) with zero thread explosion.
+    """
+
+    MAX_SOCKS = 128
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[socket.socket, int] = {}
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._closed = False
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def add_many(self, pairs: list[tuple[socket.socket, int]]) -> None:
+        with self._lock:
+            if self._closed:
+                for srv, _ in pairs:
+                    try:
+                        srv.close()
+                    except Exception:
+                        pass
+                return
+            for srv, port in pairs:
+                self._entries[srv] = port
+        self._wake()
+
+    def _wake(self) -> None:
+        try:
+            self._wake_w.send(b"\x01")
+        except (BlockingIOError, OSError):
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            socks = list(self._entries.keys())
+            self._entries.clear()
+        self._wake()
+        for s in socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+        for s in (self._wake_r, self._wake_w):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def run(self, is_running: Any, on_accept: Any) -> None:
+        while is_running() and not self._closed:
+            with self._lock:
+                entries = [(s, p) for s, p in self._entries.items() if s.fileno() >= 0]
+            if self._closed or self._wake_r.fileno() < 0:
+                break
+            rlist: list[socket.socket] = [self._wake_r] + [s for s, _ in entries]
+            port_map = dict(entries)
+            try:
+                readable, _, _ = select.select(rlist, [], [], 0.5)
+            except (OSError, ValueError):
+                if not is_running() or self._closed:
+                    break
+                time.sleep(0.02)
+                continue
+            for sock in readable:
+                if sock is self._wake_r:
+                    try:
+                        while sock.recv(1024):
+                            pass
+                    except (BlockingIOError, OSError):
+                        pass
+                    continue
+                port = port_map.get(sock, 443)
+                while is_running() and not self._closed:
+                    try:
+                        cli, _ = sock.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    try:
+                        cli.setblocking(True)
+                    except OSError:
+                        try:
+                            cli.close()
+                        except Exception:
+                            pass
+                        continue
+                    on_accept(cli, port)
+
+
 class TokenSniBridge:
-    """Zero-MITM local TCP SNI bridge (127.0.0.3 & 127.0.0.4 :443 & :80) -> helper_server.py TCP_BRIDGE."""
+    """Zero-MITM local TCP SNI bridge (per-host loopback IPs :443 & :80) -> helper_server.py TCP_BRIDGE."""
 
     def __init__(
         self,
@@ -765,6 +864,10 @@ class TokenSniBridge:
         self._relay_resolver = relay_resolver
         self.tcp_bridge_disabled = tcp_bridge_disabled
         self._bridge_domains = tuple(d.lower().lstrip(".") for d in bridge_domains) if bridge_domains is not None else None
+        self._listen_lock = threading.Lock()
+        self._ports: tuple[int, ...] = (443, 80)
+        self._bound_ips: set[str] = set()
+        self._shards: list[_AcceptShard] = []
         self._socks_list: list[socket.socket] = []
         self._active_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
@@ -779,32 +882,90 @@ class TokenSniBridge:
         self._seen_hosts: set[str] = set()
         self._dns_cache: dict[str, tuple[str, float]] = {}
 
-    def start(self, ports: tuple[int, ...] = (443, 80)) -> None:
-        self._running = True
-        listen_ips = (self.listen_ip,) + self.extra_listen_ips
-        for ip in listen_ips:
-            for port in ports:
+    def _spawn_client(self, cli: socket.socket, port: int) -> None:
+        threading.Thread(target=self._handle_client, args=(cli, port), daemon=True).start()
+
+    def ensure_listen_ip(self, ip: str, raise_on_primary: bool = False) -> bool:
+        """Bind and start accepting connections on an additional local loopback IP (thread-safe)."""
+        if not ip:
+            return False
+        with self._listen_lock:
+            if not self._running:
+                return False
+            if ip in self._bound_ips:
+                return True
+            opened: list[tuple[socket.socket, int]] = []
+            ports = self._ports or (443, 80)
+            for idx, port in enumerate(ports):
+                srv: socket.socket | None = None
                 try:
                     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     srv.bind((ip, port))
                     srv.listen(128)
-                    srv.settimeout(0.5)
-                    self._socks_list.append(srv)
-                    threading.Thread(target=self._accept_loop, args=(srv, port), daemon=True, name=f"sni-{ip}-{port}").start()
+                    srv.setblocking(False)
+                    opened.append((srv, port))
                 except OSError:
-                    if ip == self.listen_ip and port == ports[0]:
-                        self.stop()
-                        raise
+                    if srv is not None:
+                        try:
+                            srv.close()
+                        except Exception:
+                            pass
+                    if idx == 0:
+                        for s_old, _ in opened:
+                            try:
+                                s_old.close()
+                            except Exception:
+                                pass
+                        if raise_on_primary:
+                            raise
+                        return False
+            if not opened:
+                return False
+            shard: _AcceptShard | None = None
+            for cand in reversed(self._shards):
+                if cand.count() + len(opened) <= _AcceptShard.MAX_SOCKS:
+                    shard = cand
+                    break
+            if shard is None:
+                shard = _AcceptShard()
+                self._shards.append(shard)
+                shard_idx = len(self._shards)
+                threading.Thread(
+                    target=shard.run,
+                    args=(lambda: self._running, self._spawn_client),
+                    daemon=True,
+                    name=f"sni-shard-{shard_idx}",
+                ).start()
+            shard.add_many(opened)
+            for srv, _ in opened:
+                self._socks_list.append(srv)
+            self._bound_ips.add(ip)
+            return True
+
+    def start(self, ports: tuple[int, ...] = (443, 80)) -> None:
+        self._ports = tuple(ports)
+        self._running = True
+        listen_ips = (self.listen_ip,) + self.extra_listen_ips
+        try:
+            for ip in listen_ips:
+                self.ensure_listen_ip(ip, raise_on_primary=(ip == self.listen_ip))
+        except OSError:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         self._running = False
-        for s in self._socks_list:
+        with self._listen_lock:
+            shards = list(self._shards)
+            self._shards.clear()
+            self._socks_list.clear()
+            self._bound_ips.clear()
+        for shard in shards:
             try:
-                s.close()
+                shard.close()
             except Exception:
                 pass
-        self._socks_list.clear()
         with self._active_lock:
             active = list(self._active_sockets)
             self._active_sockets.clear()
@@ -817,16 +978,6 @@ class TokenSniBridge:
                 s.close()
             except Exception:
                 pass
-
-    def _accept_loop(self, srv: socket.socket, port: int) -> None:
-        while self._running:
-            try:
-                cli, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle_client, args=(cli, port), daemon=True).start()
 
     def _add_bytes(self, n: int) -> None:
         self.total_bytes += n

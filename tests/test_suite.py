@@ -367,13 +367,13 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
     assert "chatgpt.com" not in act and "instagram.com" not in act
     assert "claude.ai" in act and "gemini.google.com" in act
     e_on = eng.BrasletEngine(cfg_on)
-    # Without MSK helper, www.youtube.com (Google Anycast) goes to 127.0.0.4 TCP-only (fixes thumbnail/QUIC stalls)
+    # Without MSK helper, www.youtube.com (Google Anycast) goes to per-host TCP-only loopback (fixes thumbnail/QUIC stalls)
     yt_reply = e_on._build_dns_reply_if_boosted(qa_yt)
-    assert yt_reply is not None and yt_reply[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    assert yt_reply is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(yt_reply[-4:]))
     # Public hybrid Online mode:
     # - YouTube Anycast (www.youtube.com) stays on local TCP (DNS A passes through),
-    # - googlevideo.com / x.com use 127.0.0.3 (QUIC-Braslet!),
-    # - AI + geo/IP (deepl.com, rutracker.org, chatgpt.com) use 127.0.0.4 (TCP-only EU bridge!)
+    # - googlevideo.com / x.com use per-host QUIC-Braslet loopback (127.32.x.y),
+    # - AI + geo/IP (deepl.com, rutracker.org, chatgpt.com) use per-host TCP-only loopback (127.64.x.y)
     cfg_pub = AppConfig(mode="online")
     e_pub = eng.BrasletEngine(cfg_pub)
     assert e_pub.public_hybrid
@@ -381,10 +381,11 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
     assert e_pub._build_dns_reply_if_boosted(qaaaa_yt) is not None
     qa_deepl = b"\x12\x36\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05deepl\x03com\x00" + struct.pack("!HH", 1, 1)
     r_deepl = e_pub._build_dns_reply_if_boosted(qa_deepl)
-    assert r_deepl is not None and r_deepl[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    assert r_deepl is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(r_deepl[-4:]))
     qa_rt = b"\x12\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09rutracker\x03org\x00" + struct.pack("!HH", 1, 1)
     r_rt = e_pub._build_dns_reply_if_boosted(qa_rt)
-    assert r_rt is not None and r_rt[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    assert r_rt is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(r_rt[-4:]))
+    assert r_deepl[-4:] != r_rt[-4:]
     cuts = TokenSniBridge._compute_sni_cut_offsets("rr3---sn-hxb54vo-304s.googlevideo.com", 10, 200)
     assert len(cuts) == 2 and cuts[0] < cuts[1]
     print("[PASS] 9/16 Dual-mode BrasletEngine DNS/stats, dual-loopback Online & GUI helpers")
@@ -776,15 +777,16 @@ def test_per_profile_services_and_route_all_apps() -> None:
     assert cfg.select_profile(p2.id)
     e_all = eng.BrasletEngine(cfg)
     assert e_all.route_all_apps is True
-    # Arbitrary foreign domain goes to 127.0.0.4 (TCP-only bridge) without adding to manual list
+    # Arbitrary foreign domain goes to per-host TCP-only loopback (127.64.x.y) without adding to manual list
     r_any = e_all._build_dns_reply_if_boosted(_make_dns_query("any-blocked-site.example.org", 1))
-    assert r_any is not None and r_any[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
-    # On personal EU server without MSK helper (www.youtube.com -> EU 127.0.0.4), googlevideo uses 127.0.0.4
-    # TCP-only EU bridge (no h3 freeze on EU GGC), while non-YouTube unicast QUIC (x.com) still uses 127.0.0.3 + h3!
+    assert r_any is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(r_any[-4:]))
+    # On personal EU server without MSK helper (www.youtube.com -> EU TCP-only), googlevideo uses TCP-only EU bridge
+    # (no h3 freeze on EU GGC), while non-YouTube unicast QUIC (x.com) still uses QUIC-Braslet (127.32.x.y) + h3!
     r_gv = e_all._build_dns_reply_if_boosted(_make_dns_query("rr1---sn-test.googlevideo.com", 1))
-    assert r_gv is not None and r_gv[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    assert r_gv is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(r_gv[-4:]))
+    assert r_gv[-4:] != r_any[-4:]
     r_x_all = e_all._build_dns_reply_if_boosted(_make_dns_query("x.com", 1))
-    assert r_x_all is not None and r_x_all[-4:] == socket.inet_aton(eng.LOCAL_LOOPBACK_IP)
+    assert r_x_all is not None and eng.is_quic_loopback_ip(socket.inet_ntoa(r_x_all[-4:]))
     assert b"\x02h3" in (e_all._build_dns_reply_if_boosted(_make_dns_query("x.com", 65)) or b"")
     # Loop prevention (helper's own hostname!), RU, Twitch, OS connectivity check, and game CDN stay 100% direct!
     for direct_host in ("my2.example.net", "sberbank.ru", "ya.ru", "www.twitch.tv", "msftconnecttest.com", "cdn.steamcontent.com", "printer.local"):
@@ -802,11 +804,12 @@ def test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix() -> None:
     e_pub = eng.BrasletEngine(cfg_pub)
     assert e_pub.public_hybrid is True
     r_gv = e_pub._build_dns_reply_if_boosted(_make_dns_query("rr3---sn-abc.googlevideo.com", 1))
-    assert r_gv is not None and r_gv[-4:] == socket.inet_aton("127.0.0.3")
+    assert r_gv is not None and eng.is_quic_loopback_ip(socket.inet_ntoa(r_gv[-4:]))
     r_x = e_pub._build_dns_reply_if_boosted(_make_dns_query("x.com", 1))
-    assert r_x is not None and r_x[-4:] == socket.inet_aton("127.0.0.3")
+    assert r_x is not None and eng.is_quic_loopback_ip(socket.inet_ntoa(r_x[-4:]))
+    assert r_gv[-4:] != r_x[-4:]
     r_cf = e_pub._build_dns_reply_if_boosted(_make_dns_query("challenges.cloudflare.com", 1))
-    assert r_cf is not None and r_cf[-4:] == socket.inet_aton("127.0.0.4")
+    assert r_cf is not None and eng.is_tcp_only_loopback_ip(socket.inet_ntoa(r_cf[-4:]))
     assert e_pub._build_dns_reply_if_boosted(_make_dns_query("youtubei.googleapis.com", 1)) is None
     assert e_pub._build_dns_reply_if_boosted(_make_dns_query("i.ytimg.com", 1)) is None
 
@@ -814,7 +817,7 @@ def test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix() -> None:
     assert e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1)) is None
     assert e_pub._register_dynamic_quic_domain("h3news.example.org") is True
     r_dyn = e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1))
-    assert r_dyn is not None and r_dyn[-4:] == socket.inet_aton("127.0.0.3")
+    assert r_dyn is not None and eng.is_quic_loopback_ip(socket.inet_ntoa(r_dyn[-4:]))
     e_pub._mark_quic_incompatible("h3news.example.org")
     assert e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1)) is None
 

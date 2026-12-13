@@ -16,6 +16,7 @@ How it works (RFC 9000 NAT Rebinding / Connection Migration):
 
 from __future__ import annotations
 
+import select
 import socket
 import struct
 import subprocess
@@ -257,6 +258,8 @@ class QuicFlow:
     ping_pong_count: int = 0
     stateless_resets_dropped: int = 0
     relay_closed: bool = False
+    local_sock: socket.socket | None = None
+    flow_key: Any = None
     stats: FlowStats = field(default_factory=FlowStats)
 
 
@@ -294,11 +297,18 @@ class QuicBoosterProxy:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
         self.sock.bind((listen_ip, listen_port))
-        self.sock.settimeout(0.2)
+        self.listen_port = int(self.sock.getsockname()[1])
+        self.sock.setblocking(False)
+        self._socks_lock = threading.Lock()
+        self._listen_socks: dict[str, socket.socket] = {listen_ip: self.sock}
+        self._sock_to_ip: dict[socket.socket, str] = {self.sock: listen_ip}
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
 
         self._lock = threading.Lock()
-        self._flows: dict[tuple[str, int], QuicFlow] = {}
-        self._pending: dict[tuple[str, int], tuple[list[bytes], q.StreamReassembler, float]] = {}
+        self._flows: dict[Any, QuicFlow] = {}
+        self._pending: dict[Any, tuple[list[bytes], q.StreamReassembler, float]] = {}
         self._dns_cache: dict[str, tuple[str, float]] = {}
         self._incompatible_domains: dict[str, float] = {}
         self._next_fid = 1
@@ -366,6 +376,43 @@ class QuicBoosterProxy:
         else:
             self._serve_loop()
 
+    def ensure_listen_ip(self, ip: str) -> bool:
+        """Bind an additional local loopback UDP listener for per-host HTTP/3 isolation."""
+        if not ip:
+            return False
+        with self._socks_lock:
+            if ip in self._listen_socks:
+                return True
+            # Stay safely below Windows Winsock FD_SETSIZE (512)
+            if len(self._listen_socks) >= 384:
+                return False
+            s: socket.socket | None = None
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                if sys.platform == "win32":
+                    try:
+                        s.ioctl(0x9800000C, False)  # Disable SIO_UDP_CONNRESET
+                    except Exception:
+                        pass
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+                s.bind((ip, self.listen_port))
+                s.setblocking(False)
+                self._listen_socks[ip] = s
+                self._sock_to_ip[s] = ip
+            except OSError:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                return False
+        try:
+            self._wake_w.send(b"\x01")
+        except (BlockingIOError, OSError):
+            pass
+        return True
+
     def stop(self) -> None:
         self._running = False
         with self._lock:
@@ -379,28 +426,64 @@ class QuicBoosterProxy:
                         pass
             self._flows.clear()
         try:
-            self.sock.close()
-        except Exception:
+            self._wake_w.send(b"\x01")
+        except (BlockingIOError, OSError):
             pass
+        with self._socks_lock:
+            all_socks = list(self._listen_socks.values())
+            self._listen_socks.clear()
+            self._sock_to_ip.clear()
+        for s in all_socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+        for s in (self._wake_r, self._wake_w):
+            try:
+                s.close()
+            except Exception:
+                pass
 
     def _serve_loop(self) -> None:
         while self._running:
-            try:
-                data, client_addr = self.sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except ConnectionResetError:
-                continue
-            except OSError as e:
-                if not self._running:
-                    break
-                if getattr(e, "winerror", 0) in (10054, 10040):
-                    continue
+            with self._socks_lock:
+                socks = [s for s in self._listen_socks.values() if s.fileno() >= 0]
+                sock_to_ip = dict(self._sock_to_ip)
+            if not socks or self._wake_r.fileno() < 0:
                 break
             try:
-                self._handle_client_packet(client_addr, data)
-            except Exception:
+                readable, _, _ = select.select([self._wake_r, *socks], [], [], 0.2)
+            except (OSError, ValueError):
+                if not self._running:
+                    break
+                time.sleep(0.01)
                 continue
+            for sock in readable:
+                if sock is self._wake_r:
+                    try:
+                        while sock.recv(1024):
+                            pass
+                    except (BlockingIOError, OSError):
+                        pass
+                    continue
+                lip = sock_to_ip.get(sock, self.listen_ip)
+                for _ in range(64):
+                    try:
+                        data, client_addr = sock.recvfrom(65535)
+                    except BlockingIOError:
+                        break
+                    except ConnectionResetError:
+                        continue
+                    except OSError as e:
+                        if not self._running:
+                            return
+                        if getattr(e, "winerror", 0) in (10054, 10040):
+                            continue
+                        break
+                    try:
+                        self._handle_client_packet(client_addr, data, local_sock=sock, listen_ip=lip)
+                    except Exception:
+                        continue
 
     def _close_flow_resources(self, flow: QuicFlow) -> None:
         if not flow.relay_closed:
@@ -417,12 +500,20 @@ class QuicBoosterProxy:
             except Exception:
                 pass
 
-    def _handle_client_packet(self, client_addr: tuple[str, int], data: bytes) -> None:
+    def _handle_client_packet(
+        self,
+        client_addr: tuple[str, int],
+        data: bytes,
+        local_sock: socket.socket | None = None,
+        listen_ip: str = "",
+    ) -> None:
         now = time.perf_counter()
         is_long = bool(data and (data[0] & 0x80))
+        sock_out = local_sock if local_sock is not None else self.sock
+        flow_key: Any = client_addr if (not listen_ip or listen_ip == self.listen_ip) else (listen_ip, client_addr)
 
         with self._lock:
-            flow = self._flows.get(client_addr)
+            flow = self._flows.get(flow_key)
 
         # Detect UDP client-port reuse: ONLY a genuinely new QUIC Initial (never Handshake or Initial ACK
         # after RFC 9000 sec 7.2 DCID switch to server SCID) starts a fresh flow.
@@ -433,15 +524,15 @@ class QuicBoosterProxy:
             dcid_changed = bool(new_dcid and flow.initial_dcid and new_dcid != flow.initial_dcid)
             if dcid_changed and (scid_changed or not flow.client_scid) and extract_crypto_from_quic_initial(data):
                 with self._lock:
-                    old = self._flows.pop(client_addr, None)
+                    old = self._flows.pop(flow_key, None)
                 if old is not None:
                     self._close_flow_resources(old)
                 flow = None
 
         if flow is None:
-            if len(self._pending) > 512 and client_addr not in self._pending:
+            if len(self._pending) > 512 and flow_key not in self._pending:
                 self._pending.pop(next(iter(self._pending)), None)
-            pend = self._pending.get(client_addr)
+            pend = self._pending.get(flow_key)
             if pend is None:
                 reasm = q.StreamReassembler()
                 buffered: list[bytes] = []
@@ -453,11 +544,11 @@ class QuicBoosterProxy:
             sni = extract_sni_from_reasm(reasm)
             if not sni:
                 if len(buffered) <= 10:
-                    self._pending[client_addr] = (buffered, reasm, now)
+                    self._pending[flow_key] = (buffered, reasm, now)
                 else:
-                    self._pending.pop(client_addr, None)
+                    self._pending.pop(flow_key, None)
                 return
-            self._pending.pop(client_addr, None)
+            self._pending.pop(flow_key, None)
             relay = self._choose_relay(sni)
             ip = self._resolve(sni, relay=relay)
             if not ip:
@@ -505,8 +596,10 @@ class QuicBoosterProxy:
                     post_header_mode=is_geo,
                     ping_pong_enabled=False,
                     stage="IGNITION",
+                    local_sock=sock_out,
+                    flow_key=flow_key,
                 )
-                self._flows[client_addr] = flow
+                self._flows[flow_key] = flow
             if evicted is not None:
                 self._close_flow_resources(evicted)
             relay.open_flow(fid, ip, 443, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
@@ -570,7 +663,7 @@ class QuicBoosterProxy:
         flow.stats.relay_rx += len(data)
         self.totals.relay_rx += len(data)
         try:
-            self.sock.sendto(data, flow.client_addr)
+            (flow.local_sock or self.sock).sendto(data, flow.client_addr)
         except OSError:
             pass
 
@@ -610,9 +703,10 @@ class QuicBoosterProxy:
         # instead of lingering in capped RELAY_ONLY (64-128KB server cap freezes video/thumbnails forever).
         # Browser seamlessly falls back to TCP 443 (Zero-MITM bridge on private server or local split on public EU).
         self.mark_domain_incompatible(flow.sni)
+        fkey = flow.flow_key if flow.flow_key is not None else flow.client_addr
         with self._lock:
-            if self._flows.get(flow.client_addr) is flow:
-                self._flows.pop(flow.client_addr, None)
+            if self._flows.get(fkey) is flow:
+                self._flows.pop(fkey, None)
         self._close_flow_resources(flow)
         safe_log(f"[АВТООТКАТ->TCP] {flow.fid} {flow.sni}: {reason}", self._log_cb)
 
@@ -637,7 +731,7 @@ class QuicBoosterProxy:
                 flow.relay.close_flow(flow.fid)
                 flow.relay_closed = True
             try:
-                self.sock.sendto(data, flow.client_addr)
+                (flow.local_sock or self.sock).sendto(data, flow.client_addr)
             except OSError:
                 break
 
