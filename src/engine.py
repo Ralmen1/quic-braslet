@@ -436,6 +436,47 @@ def build_tcp_rst_ack_packet(orig_pkt: bytes) -> bytearray | None:
     return bytearray(ip_hdr + tcp_hdr)
 
 
+def parse_ipv6_tcp_tls(pkt: bytes) -> tuple[str, int, str, int, str] | None:
+    if len(pkt) < 105 or (pkt[0] >> 4) != 6 or pkt[6] != 6:
+        return None
+    payload_len = struct.unpack("!H", pkt[4:6])[0]
+    total_len = 40 + payload_len
+    if total_len > len(pkt) or total_len < 60:
+        return None
+    tcp_hdr_len = ((pkt[40 + 12] >> 4) & 0x0F) * 4
+    if tcp_hdr_len < 20 or total_len < 40 + tcp_hdr_len + 45:
+        return None
+    payload = pkt[40 + tcp_hdr_len : total_len]
+    if payload[0] != 0x16 or payload[5] != 0x01:
+        return None
+    parsed = parse_sni_with_offset(payload[5:])
+    if parsed is None:
+        return None
+    sni, _rel_off, _slen = parsed
+    src_ip = socket.inet_ntop(socket.AF_INET6, pkt[8:24])
+    dst_ip = socket.inet_ntop(socket.AF_INET6, pkt[24:40])
+    src_port, dst_port = struct.unpack("!HH", pkt[40:44])
+    return src_ip, src_port, dst_ip, dst_port, sni
+
+
+def build_ipv6_tcp_rst_ack_packet(orig_pkt: bytes) -> bytearray | None:
+    if len(orig_pkt) < 60 or (orig_pkt[0] >> 4) != 6 or orig_pkt[6] != 6:
+        return None
+    thl = ((orig_pkt[40 + 12] >> 4) & 0x0F) * 4
+    if len(orig_pkt) < 40 + thl:
+        return None
+    payload_len = len(orig_pkt) - (40 + thl)
+    src_ip16 = orig_pkt[8:24]
+    dst_ip16 = orig_pkt[24:40]
+    src_port, dst_port, seq, ack = struct.unpack("!HHII", orig_pkt[40:52])
+    ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, 20, 6, 64, dst_ip16, src_ip16)
+    tcp_hdr = struct.pack(
+        "!HHIIBBHHH",
+        dst_port, src_port, ack, (seq + max(1, payload_len)) & 0xFFFFFFFF, (5 << 4), 0x14, 0, 0, 0,
+    )
+    return bytearray(ip6_hdr + tcp_hdr)
+
+
 _FAKE_TLS_RECORD_CACHE: dict[str, bytes] = {}
 
 
@@ -623,24 +664,26 @@ TG_DIVERT_CLAUSE = (
 DIVERT_FILTER_ONLINE = (
     b"outbound and !loopback and ("
     b"udp.DstPort == 53 or "
-    b"(ip and udp.DstPort == 443) or "
+    b"udp.DstPort == 443 or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
     + TG_DIVERT_CLAUSE
     + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
-    b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
+    b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or "
+    b"(ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
     b")"
 )
 
 DIVERT_FILTER_LOCAL = (
     b"outbound and !loopback and ("
     b"udp.DstPort == 53 or "
-    b"(ip and udp.DstPort == 443) or "
+    b"udp.DstPort == 443 or "
     b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
     + TG_DIVERT_CLAUSE
     + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
-    b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
+    b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or "
+    b"(ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
     b")"
 )
 
@@ -794,6 +837,16 @@ class BrasletEngine:
         if self.public_hybrid and domain_matches(h, self.public_eu_domains):
             return False
         if domain_matches(h, UNICAST_BRASLET_QUIC_SUFFIXES):
+            # On a personal EU server without MSK helper, if www.youtube.com goes via EU TCP-bridge
+            # (e.g. route_all_apps=True), YouTube assigns EU GGC nodes (173.194.x.x / 185.181.x.x)
+            # where direct Russian UDP migration fails and freezes h3 at ~148B -> use TCP-only 127.0.0.4.
+            if (
+                "googlevideo.com" in h
+                and not self.public_hybrid
+                and self.relay_msk is None
+                and self._should_use_tcp_only_dns("www.youtube.com")
+            ):
+                return False
             return True
         if self.relay_msk is not None and is_braslet_domain(h):
             return True
@@ -1139,9 +1192,18 @@ class BrasletEngine:
 
                 if ip_ver == 6:
                     p6 = parse_ipv6_udp(pkt_bytes)
-                    if p6 is not None and p6[3] == 53:
+                    if p6 is not None:
                         src16, sport, dst16, dport, payload = p6
-                        if self._handle_dns_v6(src16, sport, dst16, dport, payload, addr):
+                        if dport == 53:
+                            if self._handle_dns_v6(src16, sport, dst16, dport, payload, addr):
+                                continue
+                        elif dport == 443:
+                            s_ip = socket.inet_ntop(socket.AF_INET6, src16)
+                            d_ip = socket.inet_ntop(socket.AF_INET6, dst16)
+                            if self._handle_local_quic_udp(s_ip, sport, d_ip, 443, payload):
+                                continue
+                    elif len(pkt_bytes) >= 105 and pkt_bytes[6] == 6:
+                        if self._handle_ipv6_tcp_fallback(pkt_bytes, addr):
                             continue
                     self._pass_outbound(raw_buf, n, addr)
                     continue
@@ -1286,17 +1348,16 @@ class BrasletEngine:
             self._local_quic_pending[key] = (reasm, now)
             return False
         self._local_quic_pending.pop(key, None)
-        if self.mode == "online" and self._is_eligible_dynamic_quic(sni):
+        if self._is_helper_host(sni) or is_local_infra_or_direct(sni):
+            return False
+        if self.mode == "online" and not self._is_online_loopback_domain(sni) and self._is_eligible_dynamic_quic(sni):
             # Dynamically promote newly discovered foreign HTTP/3 domains to QUIC-Braslet (127.0.0.3)
             # and drop this direct Initial so next connection / DNS lookup routes through RFC 9000 migration.
             self._register_dynamic_quic_domain(sni)
             self._local_quic_drop_flows[key] = now
             self.total_local_quic_drops += 1
             return True
-        should_drop = is_local_tcp_bypass(sni) and (
-            self.mode == "local" or not self._is_online_loopback_domain(sni)
-        )
-        if should_drop:
+        if is_local_tcp_bypass(sni) or (self.mode == "online" and self._is_online_loopback_domain(sni)):
             self._local_quic_drop_flows[key] = now
             self.total_local_quic_drops += 1
             return True
@@ -1367,6 +1428,36 @@ class BrasletEngine:
         if len(self._discord_voice_seen) < 1024 and dst_ip not in self._discord_voice_seen:
             self._discord_voice_seen.add(dst_ip)
             self._log(f"[DISCORD-ГОЛОС] Обход для голоса ({dst_ip}:{dst_port}) -> локально")
+
+    def _handle_ipv6_tcp_fallback(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
+        """Reset cached/direct IPv6 TLS for foreign/managed domains so browsers switch cleanly to protected IPv4."""
+        parsed = parse_ipv6_tcp_tls(pkt_bytes)
+        if parsed is None:
+            return False
+        _sip, _sp, dst_ip, _dp, sni = parsed
+        if self._is_helper_host(sni) or is_local_infra_or_direct(sni):
+            return False
+        needs_v4 = (self.mode == "online" and self._is_online_loopback_domain(sni)) or is_local_tcp_bypass(sni)
+        if not needs_v4:
+            return False
+        now = time.perf_counter()
+        key = (f"v6:{sni}", dst_ip)
+        count, first_ts = self._stale_rst_attempts.get(key, (0, now))
+        if now - first_ts > 60.0:
+            count, first_ts = 0, now
+        if count >= 4:
+            return False
+        if len(self._stale_rst_attempts) > 1024:
+            self._stale_rst_attempts.clear()
+        self._stale_rst_attempts[key] = (count + 1, first_ts)
+        rst = build_ipv6_tcp_rst_ack_packet(pkt_bytes)
+        if rst is not None:
+            self._inject_packet(rst, make_inbound_addr(out_addr, is_ipv6=True), calc_cksum=True)
+            self.total_stale_rst += 1
+            if count == 0:
+                self._log(f"[IPv6->IPv4] {sni} ({dst_ip}) -> перевод на защищённый IPv4")
+            return True
+        return False
 
     def _handle_stale_tcp_reset(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
         parsed = parse_ipv4_tcp_tls(pkt_bytes)

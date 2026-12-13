@@ -779,10 +779,13 @@ def test_per_profile_services_and_route_all_apps() -> None:
     # Arbitrary foreign domain goes to 127.0.0.4 (TCP-only bridge) without adding to manual list
     r_any = e_all._build_dns_reply_if_boosted(_make_dns_query("any-blocked-site.example.org", 1))
     assert r_any is not None and r_any[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
-    # Unicast googlevideo goes to 127.0.0.3 (QUIC-Braslet!) + h3
+    # On personal EU server without MSK helper (www.youtube.com -> EU 127.0.0.4), googlevideo uses 127.0.0.4
+    # TCP-only EU bridge (no h3 freeze on EU GGC), while non-YouTube unicast QUIC (x.com) still uses 127.0.0.3 + h3!
     r_gv = e_all._build_dns_reply_if_boosted(_make_dns_query("rr1---sn-test.googlevideo.com", 1))
-    assert r_gv is not None and r_gv[-4:] == socket.inet_aton(eng.LOCAL_LOOPBACK_IP)
-    assert b"\x02h3" in (e_all._build_dns_reply_if_boosted(_make_dns_query("rr1---sn-test.googlevideo.com", 65)) or b"")
+    assert r_gv is not None and r_gv[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    r_x_all = e_all._build_dns_reply_if_boosted(_make_dns_query("x.com", 1))
+    assert r_x_all is not None and r_x_all[-4:] == socket.inet_aton(eng.LOCAL_LOOPBACK_IP)
+    assert b"\x02h3" in (e_all._build_dns_reply_if_boosted(_make_dns_query("x.com", 65)) or b"")
     # Loop prevention (helper's own hostname!), RU, Twitch, OS connectivity check, and game CDN stay 100% direct!
     for direct_host in ("my2.example.net", "sberbank.ru", "ya.ru", "www.twitch.tv", "msftconnecttest.com", "cdn.steamcontent.com", "printer.local"):
         assert e_all._build_dns_reply_if_boosted(_make_dns_query(direct_host, 1)) is None, f"{direct_host} must stay direct!"

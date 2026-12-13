@@ -67,6 +67,28 @@ class PreflightContractTests(unittest.TestCase):
         self.assertIn("ping_pong_enabled=False", qp_src)
         self.assertTrue(quic_proxy._match_suffix("rr1---sn-abc.googlevideo.com", quic_proxy.GEO_POST_HEADER_SUFFIXES))
 
+        # 4) IPv6 TLS SNI parser & IPv6 RST+ACK packet synthesis work cleanly for cached IPv6 fallback
+        import socket as _sock
+        import struct as _struct
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from src import quic_core as _qc
+
+        ch, _, _ = _qc.build_tls13_client_hello("www.youtube.com", b"\x01" * 8, X25519PrivateKey.generate())
+        tls_rec = b"\x16\x03\x01" + _struct.pack("!H", len(ch)) + ch
+        src6 = _sock.inet_pton(_sock.AF_INET6, "2001:db8::1")
+        dst6 = _sock.inet_pton(_sock.AF_INET6, "2001:db8::2")
+        tcp_hdr = _struct.pack("!HHIIBBHHH", 51234, 443, 1000, 2000, 5 << 4, 0x18, 65535, 0, 0)
+        ip6_hdr = _struct.pack("!IHBB16s16s", 0x60000000, len(tcp_hdr) + len(tls_rec), 6, 64, src6, dst6)
+        pkt6 = ip6_hdr + tcp_hdr + tls_rec
+        parsed6 = engine.parse_ipv6_tcp_tls(pkt6)
+        self.assertIsNotNone(parsed6)
+        self.assertEqual(parsed6[4], "www.youtube.com")
+        rst6 = engine.build_ipv6_tcp_rst_ack_packet(pkt6)
+        self.assertIsNotNone(rst6)
+        self.assertEqual(len(rst6), 60)
+        self.assertEqual(rst6[6], 6)
+        self.assertEqual(rst6[40 + 13], 0x14)  # RST+ACK
+
     def test_dns_bypass_all_modes(self) -> None:
         for mode in ("local", "eu", "all", "manual"):
             cfg = config.AppConfig(mode="local" if mode == "local" else "online")
