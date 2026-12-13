@@ -925,7 +925,7 @@ class BrasletEngine:
         if self._cancel_event.is_set():
             return
         self._log(f"[1/4] Подключаю основной помощник ({eu_host}:{eu_port})...")
-        self.relay_eu = TokenRelayClient("EU", eu_host, eu_port, token, use_tls=use_tls, spki_pins=spki_pins)
+        self.relay_eu = TokenRelayClient("EU", eu_host, eu_port, token, use_tls=use_tls, spki_pins=spki_pins, log_cb=self._log_cb)
         if self._cancel_event.is_set():
             return
         self._log("      Основной помощник подключен.")
@@ -935,7 +935,7 @@ class BrasletEngine:
             msk_host, msk_port = msk
             self._log(f"[2/4] Подключаю доп. помощник для Google Anycast ({msk_host}:{msk_port})...")
             try:
-                self.relay_msk = TokenRelayClient("MSK", msk_host, msk_port, token, use_tls=use_tls)
+                self.relay_msk = TokenRelayClient("MSK", msk_host, msk_port, token, use_tls=use_tls, log_cb=self._log_cb)
                 self._log("      Дополнительный помощник подключен.")
             except Exception as e:
                 self._log(f"      Доп. помощник недоступен ({e}), работаю через основной.")

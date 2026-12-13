@@ -130,6 +130,13 @@ def _https_probe(host: str, path: str = "/", timeout: float = 8.0, min_bytes: in
                     if not chunk:
                         break
                     buf.extend(chunk)
+                    sep = buf.find(b"\r\n\r\n")
+                    if sep >= 0:
+                        st_line = bytes(buf[: min(sep, 64)]).decode("latin1", errors="ignore").splitlines()[0]
+                        if " 204 " in st_line or " 304 " in st_line:
+                            break
+                        if len(buf) - (sep + 4) >= min_bytes:
+                            break
         ms = int((time.monotonic() - t0) * 1000)
         head = bytes(buf[:256]).decode("latin1", errors="ignore").splitlines()
         status_line = head[0] if head else "EMPTY"

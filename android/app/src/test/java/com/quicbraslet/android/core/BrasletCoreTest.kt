@@ -424,6 +424,57 @@ class BrasletCoreTest {
     }
 
     @Test
+    fun testHelperRelayClientAutoReconnect() {
+        val srv = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = srv.localPort
+        val srvThread = Thread {
+            try {
+                // Connection #1: accept auth then immediately drop (EOF)
+                srv.accept().use { c1 ->
+                    c1.getInputStream().bufferedReader().readLine()
+                    c1.getOutputStream().write("OK\n".toByteArray(Charsets.US_ASCII))
+                    c1.getOutputStream().flush()
+                }
+                // Connection #2: accept reconnect and answer DNS
+                srv.accept().use { c2 ->
+                    val r = c2.getInputStream().bufferedReader()
+                    r.readLine()
+                    c2.getOutputStream().write("OK\n".toByteArray(Charsets.US_ASCII))
+                    c2.getOutputStream().flush()
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        val parts = line.trim().split(" ")
+                        if (parts.size == 3 && parts[0] == "D") {
+                            c2.getOutputStream().write("DNS ${parts[1]} 1.1.1.1\n".toByteArray(Charsets.US_ASCII))
+                            c2.getOutputStream().flush()
+                        } else if (parts.isNotEmpty() && parts[0] == "Q") {
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        srvThread.isDaemon = true
+        srvThread.start()
+
+        try {
+            val rc = HelperRelayClient("RECONN", "127.0.0.1", port, "test_token_12345", useTls = false)
+            // Wait for EOF disconnect then automatic reconnect
+            val deadline = System.currentTimeMillis() + 3000L
+            var resolved: String? = null
+            while (System.currentTimeMillis() < deadline) {
+                resolved = rc.resolveHost("example.com", 300L)
+                if (resolved == "1.1.1.1") break
+                Thread.sleep(100)
+            }
+            assertEquals("1.1.1.1", resolved)
+            rc.close()
+        } finally {
+            try { srv.close() } catch (_: Exception) {}
+        }
+    }
+
+    @Test
     fun testRingPhaseContinuityAndSpeedChange() {
         var now = 100.0
         val ctrl = RingPhaseController(initialPeriodSec = 50.0, clockSec = { now }, initialAngle = 15.0)

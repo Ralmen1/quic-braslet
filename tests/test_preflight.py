@@ -179,6 +179,62 @@ class PreflightContractTests(unittest.TestCase):
         self.assertEqual(parse_signer_digests(old_fmt), [h])
         self.assertEqual(parse_signer_digests(new_fmt), [h])
 
+    def test_relay_auto_reconnect_after_server_eof(self) -> None:
+        import socket
+        import threading
+        import time
+        from src.relay_client import TokenRelayClient
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        accepted = 0
+
+        def _serve() -> None:
+            nonlocal accepted
+            try:
+                # Conn #1: accept auth, then immediately close (simulates 300s idle / NAT drop)
+                c1, _ = srv.accept()
+                accepted += 1
+                c1.recv(256)
+                c1.sendall(b"OK\n")
+                c1.close()
+
+                # Conn #2: accept reconnect auth and serve DNS query
+                c2, _ = srv.accept()
+                accepted += 1
+                rf = c2.makefile("r", encoding="ascii", errors="ignore")
+                rf.readline()
+                c2.sendall(b"OK\n")
+                for line in rf:
+                    parts = line.strip().split(" ")
+                    if parts and parts[0] == "D" and len(parts) == 3:
+                        c2.sendall(f"DNS {parts[1]} 1.1.1.1\n".encode("ascii"))
+                    elif parts and parts[0] == "Q":
+                        break
+                rf.close()
+                c2.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            rc = TokenRelayClient("TEST", "127.0.0.1", port, "tok_reconnect_1234", use_tls=False)
+            deadline = time.monotonic() + 3.0
+            while rc.reconnect_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(rc.reconnect_count, 1)
+            self.assertEqual(rc.resolve_host("example.com", timeout=2.0), "1.1.1.1")
+            rc.close()
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

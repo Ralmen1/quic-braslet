@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import queue
+import select
 import socket
 import ssl
 import struct
@@ -246,7 +248,14 @@ def read_tls_client_hello_and_sni(cli: socket.socket) -> tuple[bytes, str | None
 
 
 class TokenRelayClient:
-    """Persistent multiplexed TLS/TCP connection to helper_server.py (QUIC_MUX mode)."""
+    """Persistent multiplexed TLS/TCP connection to helper_server.py (QUIC_MUX mode).
+
+    Uses a single dedicated non-blocking I/O thread so OpenSSL SSLSocket is never
+    touched concurrently from multiple threads, sends 45s keepalive heartbeats
+    (preventing server 300s idle / NAT drops), and auto-reconnects seamlessly.
+    """
+
+    KEEPALIVE_INTERVAL_S = 45.0
 
     def __init__(
         self,
@@ -257,89 +266,289 @@ class TokenRelayClient:
         use_tls: bool = True,
         timeout: float = 8.0,
         spki_pins: tuple[str, ...] = (),
+        auto_reconnect: bool = True,
+        log_cb: Any = None,
     ) -> None:
         self.name = name
         self.host = host
         self.port = port
         self.token = token
         self.use_tls = use_tls
+        self.timeout = timeout
         self.spki_pins = spki_pins
+        self.auto_reconnect = auto_reconnect
+        self._log_cb = log_cb
         self._lock = threading.Lock()
         self._callbacks: dict[str, Any] = {}
         self._dns_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
         self._dns_seq = 0
-        self._closed = False
+        self._user_closed = False
+        self._connected = False
+        self._tx_queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self.sock: socket.socket | None = None
+        self.reconnect_count = 0
 
+        self.sock, self.connect_rtt_ms = self._connect_and_auth()
+        self._connected = True
+        self._io_thread = threading.Thread(target=self._io_loop, daemon=True, name=f"relay-{name}")
+        self._io_thread.start()
+
+    @property
+    def _closed(self) -> bool:
+        return self._user_closed or not self._connected
+
+    def _connect_and_auth(self) -> tuple[socket.socket, int]:
         t_conn0 = time.perf_counter()
-        self.sock = _connect_helper_socket(host, port, use_tls=use_tls, timeout=timeout, spki_pins=spki_pins)
-        self.sock.settimeout(timeout)
-        self.sock.sendall(f"AUTH {token} QUIC_MUX\n".encode("utf-8"))
-        resp = _recv_line(self.sock)
+        s = _connect_helper_socket(
+            self.host,
+            self.port,
+            use_tls=self.use_tls,
+            timeout=self.timeout,
+            spki_pins=self.spki_pins,
+        )
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        s.settimeout(self.timeout)
+        s.sendall(f"AUTH {self.token} QUIC_MUX\n".encode("utf-8"))
+        resp = _recv_line(s)
         if not resp.startswith("OK"):
-            self.sock.close()
-            raise RuntimeError(f"Helper {name} ({host}:{port}) rejected auth: {resp!r}")
-        self.connect_rtt_ms: int = max(1, int(round((time.perf_counter() - t_conn0) * 1000.0)))
-        self.sock.settimeout(None)
-        self._rfile = self.sock.makefile("r", encoding="ascii", errors="ignore", newline="\n")
-        self._reader = threading.Thread(target=self._read_loop, daemon=True, name=f"relay-{name}")
-        self._reader.start()
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise RuntimeError(f"Helper {self.name} ({self.host}:{self.port}) rejected auth: {resp!r}")
+        rtt_ms = max(1, int(round((time.perf_counter() - t_conn0) * 1000.0)))
+        s.setblocking(False)
+        return s, rtt_ms
 
-    def _send_line(self, line: str) -> None:
-        if self._closed:
+    def _wake(self) -> None:
+        try:
+            self._wake_w.send(b"\x01")
+        except OSError:
+            pass
+
+    def _drain_wake(self) -> None:
+        try:
+            while self._wake_r.recv(1024):
+                pass
+        except OSError:
+            pass
+
+    def _enqueue_line(self, line: str) -> None:
+        if self._user_closed:
             return
+        self._tx_queue.put((line + "\n").encode("ascii"))
+        self._wake()
+
+    def _clear_tx_queue(self) -> None:
         try:
-            self.sock.settimeout(5.0)
-            self.sock.sendall((line + "\n").encode("ascii"))
-            self.sock.settimeout(None)
-        except OSError:
+            while True:
+                item = self._tx_queue.get_nowait()
+                if item is None:
+                    self._tx_queue.put(None)
+                    break
+        except queue.Empty:
             pass
 
-    def _read_loop(self) -> None:
+    def _close_current_sock(self, sock: socket.socket | None, send_quit: bool = False) -> None:
+        if sock is None:
+            return
+        if send_quit:
+            try:
+                sock.settimeout(0.2)
+                sock.sendall(b"Q\n")
+            except OSError:
+                pass
         try:
-            for raw in self._rfile:
-                if self._closed:
-                    break
-                line = raw.strip()
-                if not line:
-                    continue
-                parts = line.split(" ", 2)
-                if parts[0] == "R" and len(parts) == 3:
-                    fid, b64 = parts[1], parts[2]
-                    with self._lock:
-                        cb = self._callbacks.get(fid)
-                    if cb:
-                        try:
-                            cb(base64.b64decode(b64))
-                        except Exception:
-                            pass
-                elif parts[0] == "DNS" and len(parts) >= 2:
-                    req_id = parts[1]
-                    ip = parts[2].strip() if len(parts) == 3 else ""
-                    with self._lock:
-                        waiter = self._dns_waiters.pop(req_id, None)
-                    if waiter:
-                        ev, box = waiter
-                        box.append(ip)
-                        ev.set()
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _handle_server_line(self, line: str) -> None:
+        if not line or line == "PONG":
+            return
+        parts = line.split(" ", 2)
+        if parts[0] == "R" and len(parts) == 3:
+            fid, b64 = parts[1], parts[2]
             with self._lock:
-                self._closed = True
-                for ev, _box in self._dns_waiters.values():
-                    ev.set()
-                self._dns_waiters.clear()
+                cb = self._callbacks.get(fid)
+            if cb:
+                try:
+                    cb(base64.b64decode(b64))
+                except Exception:
+                    pass
+        elif parts[0] == "DNS" and len(parts) >= 2:
+            req_id = parts[1]
+            ip = parts[2].strip() if len(parts) == 3 else ""
+            with self._lock:
+                waiter = self._dns_waiters.pop(req_id, None)
+            if waiter:
+                ev, box = waiter
+                box.append(ip)
+                ev.set()
+
+    def _io_loop(self) -> None:
+        backoff = 0.5
+        try:
+            while not self._user_closed:
+                sock = self.sock
+                if sock is None:
+                    if not self.auto_reconnect:
+                        break
+                    deadline = time.monotonic() + backoff
+                    while not self._user_closed and time.monotonic() < deadline:
+                        rem = max(0.05, min(0.25, deadline - time.monotonic()))
+                        try:
+                            r, _, _ = select.select([self._wake_r], [], [], rem)
+                            if r:
+                                self._drain_wake()
+                        except OSError:
+                            break
+                    if self._user_closed:
+                        break
+                    try:
+                        new_sock, rtt_ms = self._connect_and_auth()
+                        self.sock = new_sock
+                        self.connect_rtt_ms = rtt_ms
+                        self._connected = True
+                        self.reconnect_count += 1
+                        backoff = 0.5
+                        safe_log(
+                            f"[РЕЛЕ] Соединение QUIC_MUX восстановлено ({self.name}, {rtt_ms} мс)",
+                            self._log_cb,
+                        )
+                        sock = new_sock
+                    except Exception:
+                        backoff = min(5.0, backoff * 2.0)
+                        continue
+
+                rx_buf = bytearray()
+                tx_buf = bytearray()
+                last_tx = time.monotonic()
+                need_write_for_read = False
+                broken = False
+
+                while not self._user_closed and not broken:
+                    try:
+                        while True:
+                            item = self._tx_queue.get_nowait()
+                            if item is None:
+                                self._user_closed = True
+                                break
+                            tx_buf.extend(item)
+                    except queue.Empty:
+                        pass
+                    if self._user_closed:
+                        break
+
+                    now = time.monotonic()
+                    if not tx_buf and (now - last_tx) >= self.KEEPALIVE_INTERVAL_S:
+                        tx_buf.extend(b"P\n")
+
+                    ssl_pending = getattr(sock, "pending", None)
+                    want_write = bool(tx_buf) or need_write_for_read
+                    if callable(ssl_pending) and ssl_pending() > 0:
+                        rlist: list[socket.socket] = [sock]
+                        wlist: list[socket.socket] = [sock] if want_write else []
+                    else:
+                        try:
+                            rlist, wlist, _ = select.select(
+                                [sock, self._wake_r],
+                                [sock] if want_write else [],
+                                [],
+                                1.0,
+                            )
+                        except OSError:
+                            broken = True
+                            break
+
+                    if self._wake_r in rlist:
+                        self._drain_wake()
+
+                    if sock in wlist and tx_buf:
+                        try:
+                            sent = sock.send(tx_buf[:32768])
+                            if sent <= 0:
+                                broken = True
+                                break
+                            del tx_buf[:sent]
+                            last_tx = time.monotonic()
+                        except (ssl.SSLWantWriteError, ssl.SSLWantReadError, BlockingIOError):
+                            pass
+                        except OSError:
+                            broken = True
+                            break
+
+                    if sock in rlist or (need_write_for_read and sock in wlist):
+                        need_write_for_read = False
+                        while True:
+                            try:
+                                chunk = sock.recv(65536)
+                            except ssl.SSLWantWriteError:
+                                need_write_for_read = True
+                                break
+                            except (ssl.SSLWantReadError, BlockingIOError):
+                                break
+                            except OSError:
+                                broken = True
+                                break
+                            if not chunk:
+                                broken = True
+                                break
+                            rx_buf.extend(chunk)
+                            if len(rx_buf) > 4 * 1024 * 1024:
+                                broken = True
+                                break
+                            if not (callable(ssl_pending) and ssl_pending() > 0):
+                                break
+
+                        while b"\n" in rx_buf:
+                            nl = rx_buf.index(b"\n")
+                            line = bytes(rx_buf[:nl]).decode("ascii", errors="ignore").strip()
+                            del rx_buf[: nl + 1]
+                            self._handle_server_line(line)
+
+                self._connected = False
+                self.sock = None
+                self._close_current_sock(sock, send_quit=self._user_closed)
+                self._clear_tx_queue()
+                with self._lock:
+                    self._callbacks.clear()
+                    for ev, _box in self._dns_waiters.values():
+                        ev.set()
+                    self._dns_waiters.clear()
+                if not self.auto_reconnect:
+                    break
+        finally:
+            self._connected = False
+            sock = self.sock
+            self.sock = None
+            self._close_current_sock(sock, send_quit=False)
+            for s in (self._wake_r, self._wake_w):
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def resolve_host(self, host: str, timeout: float = 2.0) -> str | None:
         ev = threading.Event()
         box: list[str] = []
         with self._lock:
-            if self._closed:
+            if self._user_closed or not self._connected:
                 return None
             self._dns_seq += 1
             req_id = str(self._dns_seq)
             self._dns_waiters[req_id] = (ev, box)
-            self._send_line(f"D {req_id} {host}")
+        self._enqueue_line(f"D {req_id} {host}")
         if ev.wait(timeout) and box and box[0]:
             return box[0]
         with self._lock:
@@ -348,47 +557,39 @@ class TokenRelayClient:
 
     def open_flow(self, fid: str, dst_ip: str, dst_port: int, on_recv: Any) -> None:
         with self._lock:
+            if self._user_closed or not self._connected:
+                return
             self._callbacks[fid] = on_recv
-            self._send_line(f"O {fid} {dst_ip} {dst_port}")
+        self._enqueue_line(f"O {fid} {dst_ip} {dst_port}")
 
     def send(self, fid: str, data: bytes) -> None:
-        b64 = base64.b64encode(data).decode("ascii")
         with self._lock:
-            if fid not in self._callbacks:
+            if self._user_closed or not self._connected or fid not in self._callbacks:
                 return
-            self._send_line(f"S {fid} {b64}")
+        b64 = base64.b64encode(data).decode("ascii")
+        self._enqueue_line(f"S {fid} {b64}")
 
     def close_flow(self, fid: str) -> None:
         with self._lock:
             existed = self._callbacks.pop(fid, None) is not None
-            if existed:
-                self._send_line(f"C {fid}")
+        if existed:
+            self._enqueue_line(f"C {fid}")
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._user_closed:
                 return
-            self._closed = True
+            self._user_closed = True
+            self._connected = False
             self._callbacks.clear()
             for ev, _box in self._dns_waiters.values():
                 ev.set()
             self._dns_waiters.clear()
-        # Non-blocking shutdown BEFORE closing makefile so close() never stalls waiting for peer FIN
+        self._tx_queue.put(None)
+        self._wake()
         try:
-            self.sock.settimeout(0.25)
-            self.sock.sendall(b"Q\n")
-        except OSError:
-            pass
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except Exception:
-            pass
-        try:
-            self._rfile.close()
+            if self._io_thread.is_alive() and threading.current_thread() is not self._io_thread:
+                self._io_thread.join(timeout=1.0)
         except Exception:
             pass
 

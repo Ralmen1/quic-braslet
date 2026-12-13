@@ -458,6 +458,8 @@ class BrasletHelperServer:
                         dt.add_done_callback(dns_tasks.discard)
                     else:
                         _enqueue_line(f"DNS {req_id} \n".encode("ascii"))
+                elif cmd == "P":
+                    _enqueue_line(b"PONG\n")
                 elif cmd == "Q":
                     break
         finally:

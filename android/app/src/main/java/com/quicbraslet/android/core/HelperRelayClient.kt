@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -33,6 +34,7 @@ class HelperRelayClient(
     private val useTls: Boolean,
     private val protectSocket: (Socket) -> Boolean = { true },
     private val spkiPins: List<String> = emptyList(),
+    private val autoReconnect: Boolean = true,
 ) {
     private val writeLock = Any()
     private val callbacks = ConcurrentHashMap<String, (ByteArray) -> Unit>()
@@ -40,96 +42,178 @@ class HelperRelayClient(
     private val dnsSeq = AtomicInteger(0)
 
     @Volatile
-    private var closed = false
+    private var userClosed = false
+
+    @Volatile
+    private var connected = false
 
     val isClosed: Boolean
-        get() = closed
+        get() = userClosed || !connected
 
-    val connectRttMs: Long
+    @Volatile
+    var connectRttMs: Long = 1L
+        private set
 
-    private val sock: Socket
-    private val out: OutputStream
-    private val inp: BufferedInputStream
+    @Volatile
+    private var sock: Socket? = null
+
+    @Volatile
+    private var out: OutputStream? = null
+
+    @Volatile
+    private var inp: BufferedInputStream? = null
 
     init {
-        val t0 = System.nanoTime()
-        sock = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
-        out = sock.getOutputStream()
-        inp = BufferedInputStream(sock.getInputStream())
-        sock.soTimeout = 8000
-        out.write("AUTH $token QUIC_MUX\n".toByteArray(Charsets.UTF_8))
-        out.flush()
-        val resp = readLineAscii(inp) ?: ""
-        if (!resp.startsWith("OK")) {
-            sock.close()
-            throw IllegalStateException("Helper $name ($host:$port) rejected auth: $resp")
-        }
-        connectRttMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-        sock.soTimeout = 0
+        val (s, o, i, rtt) = connectMux()
+        sock = s
+        out = o
+        inp = i
+        connectRttMs = rtt
+        connected = true
         Thread(::readLoop, "relay-$name").apply { isDaemon = true }.start()
     }
 
-    private fun sendLine(line: String) {
-        if (closed) return
+    private data class MuxConn(val s: Socket, val o: OutputStream, val i: BufferedInputStream, val rttMs: Long)
+
+    private fun connectMux(): MuxConn {
+        val t0 = System.nanoTime()
+        val s = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
+        try {
+            s.keepAlive = true
+        } catch (_: Exception) {}
+        val o = s.getOutputStream()
+        val i = BufferedInputStream(s.getInputStream())
+        s.soTimeout = 8000
+        o.write("AUTH $token QUIC_MUX\n".toByteArray(Charsets.UTF_8))
+        o.flush()
+        val resp = readLineAscii(i) ?: ""
+        if (!resp.startsWith("OK")) {
+            try { s.close() } catch (_: Exception) {}
+            throw IllegalStateException("Helper $name ($host:$port) rejected auth: $resp")
+        }
+        val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        s.soTimeout = 45_000
+        return MuxConn(s, o, i, rtt)
+    }
+
+    private fun sendLine(line: String): Boolean {
+        if (userClosed || !connected) return false
         synchronized(writeLock) {
-            if (closed) return
-            try {
-                out.write((line + "\n").toByteArray(Charsets.US_ASCII))
-                out.flush()
+            if (userClosed || !connected) return false
+            val curOut = out ?: return false
+            return try {
+                curOut.write((line + "\n").toByteArray(Charsets.US_ASCII))
+                curOut.flush()
+                true
             } catch (_: Exception) {
+                false
             }
         }
     }
 
     private fun readLoop() {
+        var backoffMs = 500L
         try {
-            while (!closed) {
-                val line = readLineAscii(inp) ?: break // Clean exit on EOF (prevents 100% CPU spin!)
-                if (line.isEmpty()) continue
-                val sp1 = line.indexOf(' ')
-                if (sp1 <= 0) continue
-                val cmd = line.substring(0, sp1)
-                if (cmd == "R") {
-                    val sp2 = line.indexOf(' ', sp1 + 1)
-                    if (sp2 > sp1) {
-                        val fid = line.substring(sp1 + 1, sp2)
-                        val b64 = line.substring(sp2 + 1)
-                        val cb = callbacks[fid]
-                        if (cb != null) {
-                            try {
-                                cb(Base64.getDecoder().decode(b64))
-                            } catch (_: Exception) {
+            while (!userClosed) {
+                val curSock = sock
+                val curInp = inp
+                if (curSock == null || curInp == null) {
+                    if (!autoReconnect) break
+                    var slept = 0L
+                    while (!userClosed && slept < backoffMs) {
+                        try { Thread.sleep(100L) } catch (_: InterruptedException) { break }
+                        slept += 100L
+                    }
+                    if (userClosed) break
+                    try {
+                        val mc = connectMux()
+                        synchronized(writeLock) {
+                            sock = mc.s
+                            out = mc.o
+                            inp = mc.i
+                        }
+                        connectRttMs = mc.rttMs
+                        connected = true
+                        backoffMs = 500L
+                        RuntimeStats.log("[РЕЛЕ] Соединение QUIC_MUX восстановлено ($name, ${mc.rttMs} мс)")
+                    } catch (_: Exception) {
+                        backoffMs = (backoffMs * 2L).coerceAtMost(5000L)
+                    }
+                    continue
+                }
+
+                try {
+                    while (!userClosed && connected) {
+                        val line = try {
+                            readLineAscii(curInp)
+                        } catch (_: SocketTimeoutException) {
+                            // 45s idle keepalive resets helper_server 300s idle timeout & NAT timers
+                            if (!sendLine("P")) break
+                            continue
+                        } ?: break // Clean exit on EOF (prevents 100% CPU spin!)
+                        if (line.isEmpty() || line == "PONG") continue
+                        val sp1 = line.indexOf(' ')
+                        if (sp1 <= 0) continue
+                        val cmd = line.substring(0, sp1)
+                        if (cmd == "R") {
+                            val sp2 = line.indexOf(' ', sp1 + 1)
+                            if (sp2 > sp1) {
+                                val fid = line.substring(sp1 + 1, sp2)
+                                val b64 = line.substring(sp2 + 1)
+                                val cb = callbacks[fid]
+                                if (cb != null) {
+                                    try {
+                                        cb(Base64.getDecoder().decode(b64))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        } else if (cmd == "DNS") {
+                            val sp2 = line.indexOf(' ', sp1 + 1)
+                            val reqId = if (sp2 > sp1) line.substring(sp1 + 1, sp2) else line.substring(sp1 + 1)
+                            val ip = if (sp2 > sp1) line.substring(sp2 + 1).trim() else ""
+                            val waiter = dnsWaiters.remove(reqId)
+                            if (waiter != null) {
+                                waiter.second[0] = ip
+                                waiter.first.countDown()
                             }
                         }
                     }
-                } else if (cmd == "DNS") {
-                    val sp2 = line.indexOf(' ', sp1 + 1)
-                    val reqId = if (sp2 > sp1) line.substring(sp1 + 1, sp2) else line.substring(sp1 + 1)
-                    val ip = if (sp2 > sp1) line.substring(sp2 + 1).trim() else ""
-                    val waiter = dnsWaiters.remove(reqId)
-                    if (waiter != null) {
-                        waiter.second[0] = ip
-                        waiter.first.countDown()
+                } catch (_: Exception) {
+                } finally {
+                    connected = false
+                    synchronized(writeLock) {
+                        if (sock === curSock) {
+                            sock = null
+                            out = null
+                            inp = null
+                        }
                     }
+                    callbacks.clear()
+                    for ((_, w) in dnsWaiters) w.first.countDown()
+                    dnsWaiters.clear()
+                    try { curSock.close() } catch (_: Exception) {}
                 }
+                if (!autoReconnect) break
             }
-        } catch (_: Exception) {
         } finally {
-            closed = true
+            connected = false
             callbacks.clear()
             for ((_, w) in dnsWaiters) w.first.countDown()
             dnsWaiters.clear()
-            try { sock.close() } catch (_: Exception) {}
         }
     }
 
     fun resolveHost(targetHost: String, timeoutMs: Long = 2000L): String? {
-        if (closed) return null
+        if (isClosed) return null
         val reqId = dnsSeq.incrementAndGet().toString()
         val latch = CountDownLatch(1)
         val box = arrayOfNulls<String>(1)
         dnsWaiters[reqId] = latch to box
-        sendLine("D $reqId $targetHost")
+        if (!sendLine("D $reqId $targetHost")) {
+            dnsWaiters.remove(reqId)
+            return null
+        }
         if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             val ip = box[0]
             if (!ip.isNullOrEmpty() && !ip.startsWith("127.") && ip != "0.0.0.0") return ip
@@ -139,12 +223,13 @@ class HelperRelayClient(
     }
 
     fun openFlow(fid: String, dstIp: String, dstPort: Int, onRecv: (ByteArray) -> Unit) {
+        if (isClosed) return
         callbacks[fid] = onRecv
         sendLine("O $fid $dstIp $dstPort")
     }
 
     fun send(fid: String, data: ByteArray, length: Int = data.size) {
-        if (closed || !callbacks.containsKey(fid)) return
+        if (isClosed || !callbacks.containsKey(fid)) return
         val slice = if (length == data.size) data else data.copyOf(length)
         val b64 = Base64.getEncoder().encodeToString(slice)
         sendLine("S $fid $b64")
@@ -157,21 +242,28 @@ class HelperRelayClient(
     }
 
     fun close() {
-        if (closed) return
-        closed = true
+        if (userClosed) return
+        userClosed = true
+        connected = false
         callbacks.clear()
         for ((_, w) in dnsWaiters) w.first.countDown()
         dnsWaiters.clear()
-        try {
-            synchronized(writeLock) {
-                out.write("Q\n".toByteArray(Charsets.US_ASCII))
-                out.flush()
+        val s = synchronized(writeLock) {
+            val curOut = out
+            val curSock = sock
+            try {
+                curOut?.write("Q\n".toByteArray(Charsets.US_ASCII))
+                curOut?.flush()
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+            sock = null
+            out = null
+            inp = null
+            curSock
         }
-        try { sock.shutdownInput() } catch (_: Exception) {}
-        try { sock.shutdownOutput() } catch (_: Exception) {}
-        try { sock.close() } catch (_: Exception) {}
+        try { s?.shutdownInput() } catch (_: Exception) {}
+        try { s?.shutdownOutput() } catch (_: Exception) {}
+        try { s?.close() } catch (_: Exception) {}
     }
 
     companion object {
