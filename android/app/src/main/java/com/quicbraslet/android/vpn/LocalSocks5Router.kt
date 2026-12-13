@@ -46,13 +46,19 @@ class LocalSocks5Router(
     private val activeTcpDomains: Set<String> = config.activeTcpBridgeDomains()
     private val activePublicAiDomains: Set<String> = config.activePublicAiDomains()
     private val isPublicHelper: Boolean = config.isUsingPublicHelper()
+    private val routeAllApps: Boolean = (config.mode == BrasletConfig.MODE_ONLINE && !isPublicHelper && config.routeAllApps)
     private val spkiPins: List<String> = config.effectiveSpkiPins()
     private val effectiveUseTls: Boolean = if (spkiPins.isNotEmpty()) true else config.useTls
+    private val helperHosts: Set<String> = buildSet {
+        DomainRouter.parseEndpoint(config.euEndpoint)?.first?.lowercase()?.trimEnd('.')?.let { if (it.isNotEmpty()) add(it) }
+        DomainRouter.parseEndpoint(config.mskEndpoint)?.first?.lowercase()?.trimEnd('.')?.let { if (it.isNotEmpty()) add(it) }
+    }
     private val pool = Executors.newCachedThreadPool()
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     private val seenLogs = ConcurrentHashMap.newKeySet<String>()
     private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val quicIncompatibleUntilMs = ConcurrentHashMap<String, Long>()
     private val nextFid = AtomicInteger(1)
     private val nextCid = AtomicInteger(1)
     private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
@@ -63,12 +69,39 @@ class LocalSocks5Router(
     private val healthyGoogleIpv4s = CopyOnWriteArrayList<String>()
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
 
+    private fun isHelperHost(host: String): Boolean = host.lowercase().trimEnd('.') in helperHosts
+
+    private fun isLocalInfraOrDirect(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty() || !h.contains('.')) return true
+        return DomainRouter.isRuExcluded(h) ||
+            DomainRouter.domainMatches(h, DomainRouter.DIRECT_PASSTHROUGH_SUFFIXES) ||
+            DomainRouter.domainMatches(h, DomainRouter.LOCAL_INFRA_SKIP) ||
+            isHelperHost(h)
+    }
+
+    private fun isQuicIncompatible(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        val until = quicIncompatibleUntilMs[h] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        quicIncompatibleUntilMs.remove(h, until)
+        return false
+    }
+
+    private fun markQuicIncompatible(host: String, ttlMs: Long = 600_000L) {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty()) return
+        if (quicIncompatibleUntilMs.size > 512) quicIncompatibleUntilMs.clear()
+        quicIncompatibleUntilMs[h] = System.currentTimeMillis() + ttlMs
+    }
+
     fun onNetworkChanged() {
         strategyCache.clear()
         tlsRecOobWins.set(0)
         fallbackWinDomains.clear()
         deadIpv4UntilMs.clear()
         healthyGoogleIpv4s.clear()
+        quicIncompatibleUntilMs.clear()
         lastFallbackWinner = null
         dnsCache.clear()
         seenDebugUdp.clear()
@@ -648,8 +681,9 @@ class LocalSocks5Router(
                 val sni = tls?.sni ?: httpHost ?: ""
                 if (sni.isNotEmpty()) label = sni
 
-                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && (
+                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && !isLocalInfraOrDirect(sni) && (
                     if (isPublicHelper) DomainRouter.domainMatches(sni, activePublicAiDomains)
+                    else if (routeAllApps) true
                     else DomainRouter.isManagedDomain(sni, activeTcpDomains)
                 )
                 if (shouldUseBridge) {
@@ -1357,18 +1391,16 @@ class LocalSocks5Router(
             val ds = fl.directSock
             fl.directSock = null
             untrackDatagram(ds)
-            if (fl.relayClosed || fl.relay.isClosed || isPublicHelper || tcpBridgeDisabled) {
-                // Relay is already closed or capped (64KB/15s) -> remove flow & drop QUIC for this IP for 60s so app switches cleanly to TCP!
-                quicFlows.remove(fKey, fl)
-                localDropKeys[fKey] = System.currentTimeMillis()
-                if (!fl.relayClosed) {
-                    fl.relay.closeFlow(fl.fid)
-                    fl.relayClosed = true
-                }
-                RuntimeStats.log("[АВТООТКАТ->TCP] ${fl.sni}: $reason")
-            } else {
-                RuntimeStats.log("[АВТООТКАТ] ${fl.sni}: $reason")
+            // Cache domain as QUIC-migration incompatible and drop UDP flow so client switches cleanly to TCP 443
+            // instead of stalling on server --max-quic-kb / --max-quic-sec caps.
+            markQuicIncompatible(fl.sni)
+            quicFlows.remove(fKey, fl)
+            localDropKeys[fKey] = System.currentTimeMillis()
+            if (!fl.relayClosed) {
+                fl.relay.closeFlow(fl.fid)
+                fl.relayClosed = true
             }
+            RuntimeStats.log("[АВТООТКАТ->TCP] ${fl.sni}: $reason")
         }
 
         fun switchFlowToDirect(fl: QuicBrasletFlow, fKey: String) {
@@ -1505,16 +1537,22 @@ class LocalSocks5Router(
                 if (dstPort == 53) {
                     val q = DnsParser.parseQuestion(payload)
                     if (q != null && q.qclass == 1) {
-                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE && (
+                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE && !isLocalInfraOrDirect(q.qname) && (
                             if (isPublicHelper || tcpBridgeDisabled) {
                                 DomainRouter.isBrasletDomain(q.qname) && !(relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))
+                            } else if (routeAllApps) {
+                                true
                             } else {
                                 DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
                             }
                         )
-                        val suppressHttps = q.qtype == 65 && (
+                        val suppressHttps = q.qtype == 65 && !isLocalInfraOrDirect(q.qname) && (
                             (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isLocalTcpBypass(q.qname)) ||
-                                (config.mode == BrasletConfig.MODE_ONLINE && DomainRouter.domainMatches(q.qname, activePublicAiDomains))
+                                (config.mode == BrasletConfig.MODE_ONLINE && (
+                                    DomainRouter.domainMatches(q.qname, activePublicAiDomains) ||
+                                        isQuicIncompatible(q.qname) ||
+                                        (relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))
+                                ))
                         )
                         if (suppressAaaa || suppressHttps) {
                             if (isDebug()) {
@@ -1680,11 +1718,9 @@ class LocalSocks5Router(
                         }
                         quicPending.remove(fKey)
 
-                        if (DomainRouter.isRuExcluded(sni) || sni in DomainRouter.GOOGLE_SEARCH_SKIP ||
-                            !DomainRouter.isManagedDomain(sni, activeTcpDomains)
-                        ) {
+                        if (isLocalInfraOrDirect(sni) || sni in DomainRouter.GOOGLE_SEARCH_SKIP) {
                             if (isDebug()) {
-                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-unmanaged) sni=$sni $dstIp:443")
+                                RuntimeStats.debug("[DEV-QUIC] PASS-DIRECT(online-excl) sni=$sni $dstIp:443")
                             }
                             val sess = getOrOpenDirect(dstIp, 443)
                             val addr = InetAddress.getByName(dstIp)
@@ -1695,11 +1731,12 @@ class LocalSocks5Router(
                         val forceRelay = DomainRouter.isForceRelayOnly(sni)
                         val isGoogleAnycastWithoutMsk = (relayMsk == null && DomainRouter.isGoogleAnycast(sni))
                         val isCappedHelper = isPublicHelper || tcpBridgeDisabled
-                        // On public helper (64KB/15s QUIC cap) or without local MSK helper:
-                        // - Drop QUIC Initial for AI domains (ChatGPT/Claude/Gemini/Grok) so they go straight to EU IPv4 TCP_BRIDGE!
-                        // - Drop QUIC Initial for Google Anycast (youtubei/www.youtube/i.ytimg) & Instagram so they fly over TCP 443 (TLS-split+OOB)!
-                        // - Keep unicast googlevideo.com / rutracker / discord CDN / x.com on QUIC-Braslet (direct after handshake)!
-                        if (isCappedHelper && (forceRelay || isGoogleAnycastWithoutMsk || DomainRouter.domainMatches(sni, activePublicAiDomains) || !DomainRouter.isBrasletDomain(sni))) {
+                        val isPublicTcpDomain = isCappedHelper && DomainRouter.domainMatches(sni, activePublicAiDomains)
+                        // Drop QUIC for incompatible domains, Google Anycast without MSK PoP match,
+                        // and geo-locked/AI domains -> clean instant switch to TCP 443 (Zero-MITM bridge or local split).
+                        // Any other foreign HTTP/3 domain dynamically uses RFC 9000 QUIC-Braslet (5-15KB -> direct IP)!
+                        if (isQuicIncompatible(sni) || forceRelay || isGoogleAnycastWithoutMsk || isPublicTcpDomain) {
+                            localDropKeys[fKey] = System.currentTimeMillis()
                             RuntimeStats.localQuicDrops.incrementAndGet()
                             if (isDebug()) {
                                 RuntimeStats.debug("[DEV-QUIC] DROP(online-tcp) sni=$sni $dstIp:443")
@@ -1715,8 +1752,8 @@ class LocalSocks5Router(
                             if (scid.isNotEmpty()) break
                         }
                         val fid = "a${nextFid.getAndIncrement()}"
-                        val isVideo = DomainRouter.isPostHeaderVideo(sni)
-                        val usePingPong = isVideo && !isCappedHelper
+                        // Single clean RFC 9000 migration per flow (close relay after 4KB direct RX); never re-enter IGNITION
+                        val usePingPong = false
                         val newFlow = QuicBrasletFlow(
                             fid = fid,
                             sni = sni,
@@ -1726,7 +1763,7 @@ class LocalSocks5Router(
                             clientScid = scid,
                             postHeaderMode = usePingPong,
                             pingPongEnabled = usePingPong,
-                            stage = if (forceRelay) "RELAY_ONLY" else "IGNITION",
+                            stage = "IGNITION",
                         )
                         quicFlows[fKey] = newFlow
                         RuntimeStats.quicFlows.incrementAndGet()

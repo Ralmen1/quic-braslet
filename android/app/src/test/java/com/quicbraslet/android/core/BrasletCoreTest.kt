@@ -330,12 +330,25 @@ class BrasletCoreTest {
         reasm.add(0, ch.copyOfRange(0, 10))
         assertEquals("www.youtube.com", reasm.extractSni())
 
-        // #29 Service toggles remove books/forums and telegra.ph from public helper domains
-        val offCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE, enableBooksForums = false, enableTelegram = false)
-        val pubDoms = offCfg.activePublicAiDomains()
-        assertFalse(DomainRouter.domainMatches("rutracker.org", pubDoms))
-        assertFalse(DomainRouter.domainMatches("flibusta.is", pubDoms))
-        assertFalse(DomainRouter.domainMatches("telegra.ph", pubDoms))
+        // #29 Built-in EU allowlist is fixed read-only; custom profiles manage their own services/domains & routeAllApps
+        val pubCfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
+        val pubDoms = pubCfg.activePublicAiDomains()
+        assertTrue(DomainRouter.domainMatches("rutracker.org", pubDoms))
+        assertTrue(DomainRouter.domainMatches("youtubei.googleapis.com", pubDoms))
+        assertTrue(DomainRouter.domainMatches("telegra.ph", pubDoms))
+        val unchangedPub = pubCfg.withUpdatedActiveProfileServices(
+            routeAllApps = true,
+            enableChatGpt = false,
+            enableClaude = false,
+            enableInstagram = false,
+            enableTelegram = false,
+            enableDiscordTcp = false,
+            enableBooksForums = false,
+            extraDomains = listOf("blocked.example.org"),
+        )
+        assertFalse(unchangedPub.routeAllApps)
+        assertTrue(unchangedPub.enableChatGpt)
+        assertTrue(unchangedPub.extraDomains.isEmpty())
 
         // #38 IPv6 endpoint parsing & whitespace token validation
         assertEquals("2001:db8::1" to 8443, DomainRouter.parseEndpoint("[2001:db8::1]:8443"))
@@ -526,6 +539,52 @@ class BrasletCoreTest {
         assertEquals("auth", UiFormatters.classifyHelperError("UNAUTHORIZED").first)
         assertEquals("timeout", UiFormatters.classifyHelperError("SocketTimeoutException: timed out").first)
         assertEquals("unreachable", UiFormatters.classifyHelperError("ConnectException").first)
+    }
+
+    @Test
+    fun testPerProfileServicesAndSerializationRoundTrip() {
+        var cfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
+        assertTrue(cfg.servicesSummaryText().contains("фиксированный список"))
+
+        val p1 = ServerProfile(id = "srv_one", name = "Мой EU", euEndpoint = "one.example.net:9443", token = "secret_token_one")
+        val p2 = ServerProfile(id = "srv_two", name = "Мой US", euEndpoint = "two.example.net:9443", token = "secret_token_two")
+        assertTrue(p1.routeAllApps)
+        cfg = cfg.withUpsertedProfile(p1).withUpsertedProfile(p2).withSelectedProfile("srv_one")
+        assertTrue(cfg.routeAllApps)
+        assertTrue(cfg.servicesSummaryText().contains("Все сайты и приложения"))
+
+        cfg = cfg.withUpdatedActiveProfileServices(
+            routeAllApps = false,
+            enableChatGpt = true,
+            enableClaude = false,
+            enableInstagram = true,
+            enableTelegram = true,
+            enableDiscordTcp = true,
+            enableBooksForums = false,
+            extraDomains = listOf("custom.example.org"),
+        )
+        assertFalse(cfg.routeAllApps)
+        assertFalse(cfg.enableClaude)
+        assertEquals(listOf("custom.example.org"), cfg.extraDomains)
+
+        // Second profile stays independent with routeAllApps = true
+        val onTwo = cfg.withSelectedProfile("srv_two")
+        assertTrue(onTwo.routeAllApps)
+        assertTrue(onTwo.enableClaude)
+        assertTrue(onTwo.extraDomains.isEmpty())
+
+        // Round-trip JSON serialization preserves per-profile service fields
+        val json = BrasletConfig.serializeProfiles(cfg.profiles)
+        val parsed = BrasletConfig.parseProfiles(json)
+        assertNotNull(parsed)
+        val restoredOne = parsed!!.first { it.id == "srv_one" }
+        val restoredTwo = parsed.first { it.id == "srv_two" }
+        assertFalse(restoredOne.routeAllApps)
+        assertFalse(restoredOne.enableClaude)
+        assertEquals(listOf("custom.example.org"), restoredOne.extraDomains)
+        assertTrue(restoredTwo.routeAllApps)
+        assertTrue(restoredTwo.enableClaude)
+        assertTrue(DomainRouter.domainMatches("msftconnecttest.com", DomainRouter.LOCAL_INFRA_SKIP))
     }
 
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {

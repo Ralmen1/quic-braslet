@@ -329,7 +329,7 @@ object SwissSheetFactory {
         val tlsLbl = if (prof.effectiveUseTls()) "TLS" else "TCP"
         val items = listOf(
             Triple("servers", "server", "Серверы" to "${prof.name} · $tlsLbl"),
-            Triple("services", "services", "Сервисы и домены" to "Группы ${cfg.enabledServiceCount()} из 6 · Домены ${cfg.extraDomains.size}"),
+            Triple("services", "services", "Сервисы и домены" to cfg.servicesSummaryText()),
             Triple("ring", "ring", "Кольцо" to "Цвет, толщина, скорость"),
             Triple("display", "display", "Главный экран" to "Тема, таймер, показатели"),
             Triple("alerts", "bell", "Уведомления" to "Сеанс и смена режима"),
@@ -812,6 +812,14 @@ object SwissSheetFactory {
                 token = tok,
                 useTls = if (isPub) true else swTls.checked,
                 builtin = false,
+                routeAllApps = editing?.routeAllApps ?: true,
+                enableChatGpt = editing?.enableChatGpt ?: true,
+                enableClaude = editing?.enableClaude ?: true,
+                enableInstagram = editing?.enableInstagram ?: true,
+                enableTelegram = editing?.enableTelegram ?: true,
+                enableDiscordTcp = editing?.enableDiscordTcp ?: true,
+                enableBooksForums = editing?.enableBooksForums ?: true,
+                extraDomains = editing?.extraDomains ?: emptyList(),
             )
             savedClean = true
             cancelProbe()
@@ -844,19 +852,70 @@ object SwissSheetFactory {
         pal: UiPalette,
         onSaved: (BrasletConfig) -> Unit,
     ): SheetPage {
+        val prof = cfg.activeProfile()
+        val isReadOnly = prof.builtin || cfg.isUsingPublicHelper()
         var savedClean = false
-        val initExtra = cfg.extraDomains.joinToString(", ")
+        val initAllApps = if (isReadOnly) false else prof.routeAllApps
+        val initExtra = if (isReadOnly) "" else prof.extraDomains.joinToString(", ")
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
-        val (rGpt, swGpt) = makeSwitchRow(ctx, pal, "ChatGPT / OpenAI", cfg.enableChatGpt)
-        val (rClaude, swClaude) = makeSwitchRow(ctx, pal, "Claude / Anthropic", cfg.enableClaude)
-        val (rIg, swIg) = makeSwitchRow(ctx, pal, "Instagram", cfg.enableInstagram)
-        val (rTg, swTg) = makeSwitchRow(ctx, pal, "Telegram", cfg.enableTelegram)
-        val (rDisc, swDisc) = makeSwitchRow(ctx, pal, "Discord", cfg.enableDiscordTcp)
-        val (rBooks, swBooks) = makeSwitchRow(ctx, pal, "Книги и форумы", cfg.enableBooksForums)
-        listOf(rGpt, rClaude, rIg, rTg, rDisc, rBooks).forEachIndexed { idx, row ->
-            if (idx > 0) root.addView(divider(ctx, pal))
-            root.addView(row)
+        // Active profile banner
+        val banner = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ctx.roundedBg(pal.surfaceAlt, pal.border, 10)
+            setPadding(ctx.dp(12), ctx.dp(9), ctx.dp(12), ctx.dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(8) }
+        }
+        banner.addView(TextView(ctx).apply {
+            text = "Профиль: ${prof.name}"
+            setTextColor(Color.parseColor(pal.text))
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+        })
+        banner.addView(TextView(ctx).apply {
+            text = if (isReadOnly) "Встроенный сервер · только просмотр" else "Личный сервер · отдельные настройки"
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(0, ctx.dp(2), 0, 0)
+        })
+        root.addView(banner)
+
+        val manualBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+
+        var swAllApps: SwissSwitchView? = null
+        if (!isReadOnly) {
+            val (rAll, swAll) = makeSwitchRow(ctx, pal, "Все сайты и приложения", initAllApps) { on ->
+                manualBox.visibility = if (on) View.GONE else View.VISIBLE
+            }
+            swAllApps = swAll
+            root.addView(rAll)
+            root.addView(TextView(ctx).apply {
+                text = "Зарубежные сайты и приложения идут через ваш сервер автоматически. РФ-сайты, банки и игры работают напрямую."
+                setTextColor(Color.parseColor(pal.muted))
+                textSize = 11.5f
+                setPadding(0, 0, 0, ctx.dp(8))
+            })
+            root.addView(divider(ctx, pal))
+        }
+
+        val (rGpt, swGpt) = makeSwitchRow(ctx, pal, "ChatGPT / OpenAI", if (isReadOnly) true else prof.enableChatGpt)
+        val (rClaude, swClaude) = makeSwitchRow(ctx, pal, "Claude / Anthropic", if (isReadOnly) true else prof.enableClaude)
+        val (rIg, swIg) = makeSwitchRow(ctx, pal, "Instagram", if (isReadOnly) true else prof.enableInstagram)
+        val (rTg, swTg) = makeSwitchRow(ctx, pal, "Telegram", if (isReadOnly) true else prof.enableTelegram)
+        val (rDisc, swDisc) = makeSwitchRow(ctx, pal, "Discord", if (isReadOnly) true else prof.enableDiscordTcp)
+        val (rBooks, swBooks) = makeSwitchRow(ctx, pal, "Книги и форумы", if (isReadOnly) true else prof.enableBooksForums)
+        val groupRows = listOf(rGpt to swGpt, rClaude to swClaude, rIg to swIg, rTg to swTg, rDisc to swDisc, rBooks to swBooks)
+        groupRows.forEachIndexed { idx, (row, sw) ->
+            if (idx > 0) manualBox.addView(divider(ctx, pal))
+            if (isReadOnly) {
+                sw.isEnabled = false
+                sw.alpha = 0.55f
+                row.isClickable = false
+                row.setOnClickListener(null)
+            }
+            manualBox.addView(row)
         }
 
         val lblDom = TextView(ctx).apply {
@@ -872,58 +931,73 @@ object SwissSheetFactory {
             visibility = View.GONE
             setPadding(ctx.dp(2), ctx.dp(4), 0, 0)
         }
+        if (!isReadOnly) {
+            manualBox.addView(lblDom)
+            manualBox.addView(inExtra)
+            manualBox.addView(lblErr)
+        }
+        manualBox.visibility = if (!isReadOnly && initAllApps) View.GONE else View.VISIBLE
+        root.addView(manualBox)
+
         val lblHint = TextView(ctx).apply {
-            text = if (cfg.isUsingPublicHelper()) {
-                "Встроенный EU-профиль обслуживает только разрешённый список лёгких доменов; свои домены работают на собственном сервере."
+            text = if (isReadOnly) {
+                "Настройки встроенного EU-сервера фиксированы (только просмотр). Чтобы включить режим «Все сайты» или свои домены, выберите свой сервер."
             } else {
-                "Правила применяются в режиме «Онлайн» на выбранном сервере."
+                "Настройки сохраняются отдельно для этого сервера и применяются в режиме «Онлайн»."
             }
             setTextColor(Color.parseColor(pal.muted))
             textSize = 11.5f
-            setPadding(0, ctx.dp(6), 0, ctx.dp(10))
+            setPadding(0, ctx.dp(8), 0, ctx.dp(10))
         }
-        val btnSave = primaryBtn(ctx, pal, "Сохранить").apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener {
-                val (valid, invalid) = BrasletConfig.normalizeCustomDomains(inExtra.text.toString())
-                if (invalid.isNotEmpty()) {
-                    lblErr.text = "Некорректные домены: ${invalid.take(4).joinToString(", ")}"
-                    lblErr.visibility = View.VISIBLE
-                    inExtra.background = ctx.roundedBg(pal.inputBg, pal.danger, 11)
-                    return@setOnClickListener
-                }
-                lblErr.visibility = View.GONE
-                savedClean = true
-                onSaved(
-                    cfg.copy(
-                        enableChatGpt = swGpt.checked,
-                        enableClaude = swClaude.checked,
-                        enableInstagram = swIg.checked,
-                        enableTelegram = swTg.checked,
-                        enableDiscordTcp = swDisc.checked,
-                        enableBooksForums = swBooks.checked,
-                        extraDomains = valid,
-                    )
+        root.addView(lblHint)
+
+        if (!isReadOnly) {
+            val btnSave = primaryBtn(ctx, pal, "Сохранить").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 )
+                setOnClickListener {
+                    val allOn = swAllApps?.checked ?: true
+                    val (valid, invalid) = BrasletConfig.normalizeCustomDomains(inExtra.text.toString())
+                    if (!allOn && invalid.isNotEmpty()) {
+                        lblErr.text = "Некорректные домены: ${invalid.take(4).joinToString(", ")}"
+                        lblErr.visibility = View.VISIBLE
+                        inExtra.background = ctx.roundedBg(pal.inputBg, pal.danger, 11)
+                        return@setOnClickListener
+                    }
+                    lblErr.visibility = View.GONE
+                    savedClean = true
+                    onSaved(
+                        cfg.withUpdatedActiveProfileServices(
+                            routeAllApps = allOn,
+                            enableChatGpt = swGpt.checked,
+                            enableClaude = swClaude.checked,
+                            enableInstagram = swIg.checked,
+                            enableTelegram = swTg.checked,
+                            enableDiscordTcp = swDisc.checked,
+                            enableBooksForums = swBooks.checked,
+                            extraDomains = if (invalid.isEmpty()) valid else prof.extraDomains,
+                        )
+                    )
+                }
             }
+            root.addView(btnSave)
         }
-        root.addView(lblDom); root.addView(inExtra); root.addView(lblErr); root.addView(lblHint); root.addView(btnSave)
 
         return object : SheetPage {
             override val title = "Сервисы"
             override val showBack = true
             override val view = root
             override fun hasUnsavedChanges(): Boolean {
-                if (savedClean) return false
-                return inExtra.text.toString().trim() != initExtra ||
-                    swGpt.checked != cfg.enableChatGpt ||
-                    swClaude.checked != cfg.enableClaude ||
-                    swIg.checked != cfg.enableInstagram ||
-                    swTg.checked != cfg.enableTelegram ||
-                    swDisc.checked != cfg.enableDiscordTcp ||
-                    swBooks.checked != cfg.enableBooksForums
+                if (savedClean || isReadOnly) return false
+                return (swAllApps?.checked ?: false) != initAllApps ||
+                    inExtra.text.toString().trim() != initExtra ||
+                    swGpt.checked != prof.enableChatGpt ||
+                    swClaude.checked != prof.enableClaude ||
+                    swIg.checked != prof.enableInstagram ||
+                    swTg.checked != prof.enableTelegram ||
+                    swDisc.checked != prof.enableDiscordTcp ||
+                    swBooks.checked != prof.enableBooksForums
             }
         }
     }

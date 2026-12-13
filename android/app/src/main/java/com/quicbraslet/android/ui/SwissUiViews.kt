@@ -531,6 +531,7 @@ class SwissSwitchView(
     }
 
     fun toggle(): Boolean {
+        if (!isEnabled) return _checked
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         setCheckedAnimated(!_checked, animate = true)
         onToggleChanged?.invoke(_checked)

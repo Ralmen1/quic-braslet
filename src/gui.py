@@ -73,6 +73,13 @@ from .ui_state import (
     format_latency_ms,
     format_speed_mbps,
 )
+from .autostart import (
+    AUTOSTART_ARG,
+    disable_autostart,
+    enable_autostart,
+    is_autostart_enabled,
+    sync_autostart_path,
+)
 from .updater import (
     UpdateCheckResult,
     UpdateInfo,
@@ -185,12 +192,22 @@ class UpdateDownloadDialog(QDialog):
 
 
 class QuicBrasletWindow(QMainWindow):
-    def __init__(self, probe_fn: Any = test_helper_connection_detailed) -> None:
+    def __init__(self, probe_fn: Any = test_helper_connection_detailed, autostart_launch: bool = False) -> None:
         super().__init__()
         self._probe_fn = probe_fn
+        self._autostart_launch = autostart_launch
         # Allow tests to monkeypatch load_config cleanly while also surfacing corrupt-file errors when unpatched
         if load_config is _ORIG_LOAD_CONFIG:
             self.cfg, self._config_load_error = load_config_detailed()
+            if sys.platform == "win32":
+                real_auto = is_autostart_enabled()
+                self.cfg.autostart = real_auto
+                if real_auto and is_windows_admin():
+                    threading.Thread(
+                        target=lambda: sync_autostart_path(True),
+                        daemon=True,
+                        name="autostart-sync",
+                    ).start()
         else:
             self.cfg = load_config()
             self._config_load_error = ""
@@ -251,6 +268,8 @@ class QuicBrasletWindow(QMainWindow):
 
         # Startup silent update check
         QTimer.singleShot(2500, lambda: self._check_updates_async(manual=False))
+        if self._autostart_launch and is_windows_admin():
+            QTimer.singleShot(800, self._start_engine)
         self._sync_ring_timer()
 
     # ---------------- UI Construction ----------------
@@ -1124,17 +1143,20 @@ class QuicBrasletWindow(QMainWindow):
         self._apply_theme_and_sync(animate_ring=False)
 
     def _on_services_saved(self, patch: dict[str, Any]) -> None:
-        for k, v in patch.items():
-            setattr(self.cfg, k, v)
+        if not self.cfg.update_active_profile_services(patch):
+            self._show_toast("Настройки встроенного сервера нельзя изменить")
+            return
         self._save_cfg()
-        self._show_toast("Настройки сервисов сохранены")
+        self._show_toast(f"Настройки профиля «{self.cfg.active_profile().name}» сохранены")
         self.sheet.request_back()
+        if isinstance(self.sheet.current_page(), SettingsMenuPanel):
+            self.sheet.replace_top(SettingsMenuPanel(self.cfg, self.palette, on_select=self._open_settings_section))
         self._apply_theme_and_sync(animate_ring=False)
         if self.state == "connected" and self.active_mode == "online":
             ans = QMessageBox.question(
                 self,
                 "Применить правила доменов",
-                "Переподключить онлайн-сеанс для применения нового списка доменов?",
+                "Переподключить онлайн-сеанс для применения новых настроек профиля?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
@@ -1158,6 +1180,26 @@ class QuicBrasletWindow(QMainWindow):
         self._apply_theme_and_sync(animate_ring=False)
 
     def _on_display_changed(self, patch: dict[str, Any]) -> None:
+        if "autostart" in patch:
+            want = bool(patch["autostart"])
+            if sys.platform == "win32" and load_config is _ORIG_LOAD_CONFIG:
+                if want and not is_windows_admin():
+                    cur = self.sheet.current_page()
+                    if isinstance(cur, DisplaySettingsPanel):
+                        cur.set_autostart_checked_silent(self.cfg.autostart)
+                    self._show_toast("Для автозапуска без UAC запусти от администратора", force=True)
+                    return
+                ok, err = enable_autostart() if want else disable_autostart()
+                if not ok:
+                    cur = self.sheet.current_page()
+                    if isinstance(cur, DisplaySettingsPanel):
+                        cur.set_autostart_checked_silent(self.cfg.autostart)
+                    self._show_toast(f"Ошибка автозапуска: {err[:55]}", force=True)
+                    return
+                self._show_toast("Автозапуск с Windows включён (в трей без UAC)" if want else "Автозапуск с Windows отключён")
+            self.cfg.autostart = want
+            self._save_cfg()
+            return
         for k, v in patch.items():
             setattr(self.cfg, k, v)
         self._save_cfg()
@@ -1276,7 +1318,9 @@ class QuicBrasletWindow(QMainWindow):
 _ORIG_LOAD_CONFIG = load_config
 
 
-def run_gui() -> int:
+def run_gui(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    autostart_launch = (AUTOSTART_ARG in args) or ("--minimized" in args)
     mutex = None
     if sys.platform == "win32":
         mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
@@ -1285,8 +1329,11 @@ def run_gui() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_TITLE)
-    win = QuicBrasletWindow()
-    win.show()
+    win = QuicBrasletWindow(autostart_launch=autostart_launch)
+    if autostart_launch and win.tray is not None:
+        win.hide()
+    else:
+        win.show()
     rc = app.exec()
     if mutex and sys.platform == "win32":
         ctypes.windll.kernel32.CloseHandle(mutex)

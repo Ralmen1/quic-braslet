@@ -351,27 +351,43 @@ def test_gui_and_dual_mode_engine_helpers() -> None:
 
     cfg_on = AppConfig(mode="online", eu_endpoint="helper.example.com:8443", token="strong_token_123")
     assert cfg_on.has_online_server()
+    assert cfg_on.route_all_apps is True
     assert "chatgpt.com" in cfg_on.active_tcp_bridge_domains()
     assert "claude.ai" in cfg_on.active_tcp_bridge_domains()
-    cfg_no_gpt = AppConfig(mode="online", enable_chatgpt=False, enable_instagram=False, extra_tcp_domains=["gemini.google.com"])
+    # Custom profile service toggles & custom domains
+    cfg_no_gpt = AppConfig(
+        mode="online",
+        eu_endpoint="helper.example.com:8443",
+        token="strong_token_123",
+        enable_chatgpt=False,
+        enable_instagram=False,
+        extra_tcp_domains=["gemini.google.com"],
+    )
     act = cfg_no_gpt.active_tcp_bridge_domains()
     assert "chatgpt.com" not in act and "instagram.com" not in act
     assert "claude.ai" in act and "gemini.google.com" in act
     e_on = eng.BrasletEngine(cfg_on)
-    assert e_on._build_dns_reply_if_boosted(qa_yt) is not None
-    # Public hybrid Online mode: YouTube stays on local PAWS+SNI (DNS A passes through), AI + geo/IP go to 127.0.0.3
+    # Without MSK helper, www.youtube.com (Google Anycast) goes to 127.0.0.4 TCP-only (fixes thumbnail/QUIC stalls)
+    yt_reply = e_on._build_dns_reply_if_boosted(qa_yt)
+    assert yt_reply is not None and yt_reply[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    # Public hybrid Online mode:
+    # - YouTube Anycast (www.youtube.com) stays on local TCP (DNS A passes through),
+    # - googlevideo.com / x.com use 127.0.0.3 (QUIC-Braslet!),
+    # - AI + geo/IP (deepl.com, rutracker.org, chatgpt.com) use 127.0.0.4 (TCP-only EU bridge!)
     cfg_pub = AppConfig(mode="online")
     e_pub = eng.BrasletEngine(cfg_pub)
     assert e_pub.public_hybrid
     assert e_pub._build_dns_reply_if_boosted(qa_yt) is None
     assert e_pub._build_dns_reply_if_boosted(qaaaa_yt) is not None
     qa_deepl = b"\x12\x36\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05deepl\x03com\x00" + struct.pack("!HH", 1, 1)
-    assert e_pub._build_dns_reply_if_boosted(qa_deepl) is not None
+    r_deepl = e_pub._build_dns_reply_if_boosted(qa_deepl)
+    assert r_deepl is not None and r_deepl[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
     qa_rt = b"\x12\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09rutracker\x03org\x00" + struct.pack("!HH", 1, 1)
-    assert e_pub._build_dns_reply_if_boosted(qa_rt) is not None
+    r_rt = e_pub._build_dns_reply_if_boosted(qa_rt)
+    assert r_rt is not None and r_rt[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
     cuts = TokenSniBridge._compute_sni_cut_offsets("rr3---sn-hxb54vo-304s.googlevideo.com", 10, 200)
     assert len(cuts) == 2 and cuts[0] < cuts[1]
-    print("[PASS] 9/10 Dual-mode BrasletEngine DNS/stats, hybrid Online & GUI helpers")
+    print("[PASS] 9/16 Dual-mode BrasletEngine DNS/stats, dual-loopback Online & GUI helpers")
 
 
 def test_windows_auto_updater() -> None:
@@ -492,10 +508,11 @@ def test_v142_security_and_regression_fixes() -> None:
     sr.add(0, b"012")
     assert sr.contiguous() == b"0123456789"
 
-    # 4) #29 Service toggles & #38 IPv6 endpoint + whitespace token
-    cfg_t = AppConfig(mode="online", enable_books_forums=False, enable_telegram=False)
+    # 4) #29 Built-in EU fixed allowlist (read-only) + custom profile toggles & #38 IPv6 endpoint + whitespace token
+    cfg_t = AppConfig(mode="online")
     pub_doms = cfg_t.active_public_ai_domains()
-    assert "rutracker.org" not in pub_doms and "flibusta.is" not in pub_doms and "telegra.ph" not in pub_doms
+    assert "rutracker.org" in pub_doms and "youtubei.googleapis.com" in pub_doms and "telegra.ph" in pub_doms
+    assert cfg_t.update_active_profile_services({"enable_books_forums": False, "route_all_apps": True}) is False
     assert parse_endpoint("[2001:db8::1]:8443") == ("2001:db8::1", 8443)
     assert parse_endpoint("2001:db8::1") == ("2001:db8::1", 8443)
     assert parse_endpoint("bad host:8443") is None
@@ -714,7 +731,139 @@ def test_rfc9000_handshake_and_initial_ack_dcid_switch() -> None:
     assert not relay.closed and len(relay.sent) == 2
 
     proxy.stop()
-    print("[PASS] 13/13 RFC 9000 sec 7.2 QUIC Handshake & Initial ACK DCID switch preserves active flow")
+    print("[PASS] 13/16 RFC 9000 sec 7.2 QUIC Handshake & Initial ACK DCID switch preserves active flow")
+
+
+def _make_dns_query(domain: str, qtype: int = 1) -> bytes:
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+    return b"\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + struct.pack("!HH", qtype, 1)
+
+
+def test_per_profile_services_and_route_all_apps() -> None:
+    from src.config import BUILTIN_EU_PROFILE_ID, ServerProfile
+
+    cfg = AppConfig(mode="online")
+    # 1) Builtin EU is strictly read-only
+    assert cfg.active_profile().builtin is True
+    assert cfg.route_all_apps is False
+    assert cfg.update_active_profile_services({"route_all_apps": True, "enable_chatgpt": False, "extra_tcp_domains": ["foo.org"]}) is False
+    assert cfg.route_all_apps is False and cfg.enable_chatgpt is True and cfg.extra_tcp_domains == []
+    assert "фиксированный список" in cfg.services_summary_text()
+
+    # 2) Two custom profiles keep independent service settings; new custom profile defaults to route_all_apps=True
+    p1 = cfg.upsert_profile(ServerProfile(id="", name="Личный 1", eu_endpoint="my1.example.net:9443", token="secret_token_one"))
+    p2 = cfg.upsert_profile(ServerProfile(id="", name="Личный 2", eu_endpoint="my2.example.net:9443", token="secret_token_two"))
+    assert p1.route_all_apps is True and p2.route_all_apps is True
+
+    assert cfg.select_profile(p1.id)
+    assert cfg.route_all_apps is True
+    assert "Все сайты и приложения" in cfg.services_summary_text()
+    assert cfg.update_active_profile_services({"route_all_apps": False, "enable_claude": False, "extra_tcp_domains": ["custom1.org"]}) is True
+    assert cfg.route_all_apps is False and cfg.enable_claude is False and cfg.extra_tcp_domains == ["custom1.org"]
+
+    # Switching to p2 keeps p2's own route_all_apps=True untouched
+    assert cfg.select_profile(p2.id)
+    assert cfg.route_all_apps is True and cfg.enable_claude is True and cfg.extra_tcp_domains == []
+
+    # Switching back to builtin_eu restores fixed read-only defaults without mutating p1/p2
+    assert cfg.select_profile(BUILTIN_EU_PROFILE_ID)
+    assert cfg.route_all_apps is False and cfg.extra_tcp_domains == []
+    assert cfg.select_profile(p1.id)
+    assert cfg.route_all_apps is False and cfg.extra_tcp_domains == ["custom1.org"]
+
+    # 3) Engine DNS behavior for route_all_apps=True on custom server (loop protection + RU/game/infra bypass)
+    assert cfg.select_profile(p2.id)
+    e_all = eng.BrasletEngine(cfg)
+    assert e_all.route_all_apps is True
+    # Arbitrary foreign domain goes to 127.0.0.4 (TCP-only bridge) without adding to manual list
+    r_any = e_all._build_dns_reply_if_boosted(_make_dns_query("any-blocked-site.example.org", 1))
+    assert r_any is not None and r_any[-4:] == socket.inet_aton(eng.LOCAL_TCP_ONLY_IP)
+    # Unicast googlevideo goes to 127.0.0.3 (QUIC-Braslet!) + h3
+    r_gv = e_all._build_dns_reply_if_boosted(_make_dns_query("rr1---sn-test.googlevideo.com", 1))
+    assert r_gv is not None and r_gv[-4:] == socket.inet_aton(eng.LOCAL_LOOPBACK_IP)
+    assert b"\x02h3" in (e_all._build_dns_reply_if_boosted(_make_dns_query("rr1---sn-test.googlevideo.com", 65)) or b"")
+    # Loop prevention (helper's own hostname!), RU, Twitch, OS connectivity check, and game CDN stay 100% direct!
+    for direct_host in ("my2.example.net", "sberbank.ru", "ya.ru", "www.twitch.tv", "msftconnecttest.com", "cdn.steamcontent.com", "printer.local"):
+        assert e_all._build_dns_reply_if_boosted(_make_dns_query(direct_host, 1)) is None, f"{direct_host} must stay direct!"
+    print("[PASS] 14/16 Per-profile Services (builtin read-only, independent profiles, All sites & apps + loop guard)")
+
+
+def test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix() -> None:
+    from src.quic_proxy import QuicBoosterProxy, QuicFlow
+
+    # 1) Public EU Online mode now routes unicast QUIC (googlevideo, x.com) to 127.0.0.3 + h3,
+    #    and AI/Turnstile/youtubei to 127.0.0.4 (TCP-only -> instant Alt-Svc h3 fallback),
+    #    while i.ytimg.com (Google Anycast without MSK) never hits 127.0.0.3!
+    cfg_pub = AppConfig(mode="online")
+    e_pub = eng.BrasletEngine(cfg_pub)
+    assert e_pub.public_hybrid is True
+    r_gv = e_pub._build_dns_reply_if_boosted(_make_dns_query("rr3---sn-abc.googlevideo.com", 1))
+    assert r_gv is not None and r_gv[-4:] == socket.inet_aton("127.0.0.3")
+    r_x = e_pub._build_dns_reply_if_boosted(_make_dns_query("x.com", 1))
+    assert r_x is not None and r_x[-4:] == socket.inet_aton("127.0.0.3")
+    r_cf = e_pub._build_dns_reply_if_boosted(_make_dns_query("challenges.cloudflare.com", 1))
+    assert r_cf is not None and r_cf[-4:] == socket.inet_aton("127.0.0.4")
+    r_yti = e_pub._build_dns_reply_if_boosted(_make_dns_query("youtubei.googleapis.com", 1))
+    assert r_yti is not None and r_yti[-4:] == socket.inet_aton("127.0.0.4")
+    assert e_pub._build_dns_reply_if_boosted(_make_dns_query("i.ytimg.com", 1)) is None
+
+    # 2) Dynamic HTTP/3 promotion + incompatible cache demotion
+    assert e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1)) is None
+    assert e_pub._register_dynamic_quic_domain("h3news.example.org") is True
+    r_dyn = e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1))
+    assert r_dyn is not None and r_dyn[-4:] == socket.inet_aton("127.0.0.3")
+    e_pub._mark_quic_incompatible("h3news.example.org")
+    assert e_pub._build_dns_reply_if_boosted(_make_dns_query("h3news.example.org", 1)) is None
+
+    # 3) QuicBoosterProxy fallback marks domain incompatible, closes flow cleanly, and notifies engine callback
+    notified: list[str] = []
+    proxy = QuicBoosterProxy(
+        listen_ip="127.0.0.1",
+        listen_port=0,
+        bind_ip="127.0.0.1",
+        bind_if_index=0,
+        on_domain_incompatible=notified.append,
+    )
+    class _StubRelay:
+        name = "EU"
+        def __init__(self) -> None:
+            self.closed: list[str] = []
+        def close_flow(self, fid: str) -> None:
+            self.closed.append(fid)
+
+    r_stub = _StubRelay()
+    addr = ("127.0.0.1", 55444)
+    fl = QuicFlow(fid="f9", client_addr=addr, sni="rr2---sn-dead.googlevideo.com", target_ip="1.2.3.4", target_port=443, relay=r_stub)
+    proxy._flows[addr] = fl
+    proxy._fallback_to_relay_only(fl, "таймаут прямого пути 1.0с")
+    assert addr not in proxy._flows
+    assert "f9" in r_stub.closed
+    assert proxy.is_domain_incompatible("rr2---sn-dead.googlevideo.com")
+    assert notified == ["rr2---sn-dead.googlevideo.com"]
+    proxy.stop()
+    print("[PASS] 15/16 Dual-loopback QUIC-Braslet (public EU + private), YouTube Anycast fix & dynamic HTTP/3 fallback")
+
+
+def test_windows_autostart_xml_and_command() -> None:
+    import xml.etree.ElementTree as ET
+    from src import autostart
+
+    cmd_f, args_f, cwd_f = autostart.resolve_autostart_command(frozen=True, executable=r"C:\Apps\Quic & Braslet\QuicBraslet.exe")
+    assert cmd_f.endswith("QuicBraslet.exe") and args_f == "--autostart" and "Quic & Braslet" in cwd_f
+
+    cmd_d, args_d, _ = autostart.resolve_autostart_command(frozen=False, project_root=ROOT)
+    assert "--autostart" in args_d and "main.py" in args_d and cmd_d
+
+    xml_text = autostart.build_task_xml(cmd_f, args_f, cwd_f, user_id=r"PC\User")
+    root = ET.fromstring(xml_text.encode("utf-16"))
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.findtext(".//t:RunLevel", namespaces=ns) == "HighestAvailable"
+    assert root.findtext(".//t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
+    assert root.findtext(".//t:StopIfGoingOnBatteries", namespaces=ns) == "false"
+    assert root.findtext(".//t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
+    assert root.findtext(".//t:Arguments", namespaces=ns) == "--autostart"
+    assert root.findtext(".//t:Command", namespaces=ns) == cmd_f
+    print("[PASS] 16/16 Windows Task Scheduler UAC-free autostart XML & command resolution")
 
 
 if __name__ == "__main__":
@@ -731,4 +880,7 @@ if __name__ == "__main__":
     test_windows_telegram_ws_bridge_and_reflection()
     test_v142_security_and_regression_fixes()
     test_rfc9000_handshake_and_initial_ack_dcid_switch()
-    print("\nALL 13 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_per_profile_services_and_route_all_apps()
+    test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix()
+    test_windows_autostart_xml_and_command()
+    print("\nALL 16 QUICBRASLET OPEN-SOURCE TESTS PASSED!")

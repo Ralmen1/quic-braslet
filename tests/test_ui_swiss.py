@@ -765,7 +765,60 @@ def test_telegram_ws_ipv6_first_candidate_order() -> None:
     finally:
         for s in (a1, a2, b1, b2):
             s.close()
-    print("[PASS] 10/10 TelegramWsServer IPv6-first WS state & direct pipe byte accounting")
+    print("[PASS] 10/11 TelegramWsServer IPv6-first WS state & direct pipe byte accounting")
+
+
+def test_per_profile_services_panel_and_display_autostart() -> None:
+    app = _setup_qt_offscreen()
+    from src.gui_panels import DisplaySettingsPanel, ServicesPanel
+    from src.gui_widgets import get_palette
+
+    pal = get_palette("dark", "emerald")
+    cfg = AppConfig(mode="online")
+
+    # 1) Builtin EU -> read-only view (save button hidden, switches disabled, no unsaved changes)
+    saved_calls: list[dict[str, Any]] = []
+    sp_pub = ServicesPanel(cfg, pal, on_saved=saved_calls.append)
+    assert sp_pub._is_readonly is True
+    assert sp_pub._btn_save.isHidden() is True
+    assert sp_pub._all_wrap.isHidden() is True
+    assert all(not sw.isEnabled() for sw in sp_pub._switches.values())
+    assert sp_pub.has_unsaved_changes() is False
+    sp_pub._save()
+    assert saved_calls == []
+
+    # 2) Custom profile -> route_all_apps ON by default (manual box hidden), toggling OFF reveals manual domains & saves
+    p_custom = cfg.upsert_profile(ServerProfile(id="", name="Личный EU", eu_endpoint="priv.example.net:9443", token="dummy_priv_token_123"))
+    cfg.select_profile(p_custom.id)
+    sp_priv = ServicesPanel(cfg, pal, on_saved=saved_calls.append)
+    assert sp_priv._is_readonly is False
+    assert sp_priv.sw_all_apps.isChecked() is True
+    assert sp_priv._manual_box.isHidden() is True
+    sp_priv.sw_all_apps.setChecked(False)
+    app.processEvents()
+    assert sp_priv._manual_box.isHidden() is False
+    assert sp_priv.has_unsaved_changes() is True
+    sp_priv.in_extra.setText("custom-site.org")
+    sp_priv._save()
+    assert len(saved_calls) == 1
+    assert saved_calls[0]["route_all_apps"] is False
+    assert saved_calls[0]["extra_tcp_domains"] == ["custom-site.org"]
+
+    # 3) DisplaySettingsPanel exposes Windows autostart switch cleanly
+    disp_patches: list[dict[str, Any]] = []
+    dp = DisplaySettingsPanel(cfg, pal, on_changed=disp_patches.append)
+    assert "autostart" in dp._sw_by_key
+    dp._sw_by_key["autostart"].setChecked(True)
+    app.processEvents()
+    assert {"autostart": True} in disp_patches
+    dp.set_autostart_checked_silent(False)
+    assert dp._sw_by_key["autostart"].isChecked() is False
+
+    sp_pub.deleteLater()
+    sp_priv.deleteLater()
+    dp.deleteLater()
+    app.processEvents()
+    print("[PASS] 11/11 Per-profile ServicesPanel (builtin read-only vs custom All sites) & Display autostart toggle")
 
 
 if __name__ == "__main__":
@@ -779,4 +832,5 @@ if __name__ == "__main__":
     test_long_name_elide_and_esc_unsaved_guard()
     test_probe_live_local_server_and_cancel()
     test_telegram_ws_ipv6_first_candidate_order()
-    print("\nALL 10 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")
+    test_per_profile_services_panel_and_display_autostart()
+    print("\nALL 11 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")

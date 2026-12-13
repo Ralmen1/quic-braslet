@@ -19,6 +19,14 @@ data class ServerProfile(
     val token: String = "",
     val useTls: Boolean = true,
     val builtin: Boolean = false,
+    val routeAllApps: Boolean = true,
+    val enableChatGpt: Boolean = true,
+    val enableClaude: Boolean = true,
+    val enableInstagram: Boolean = true,
+    val enableTelegram: Boolean = true,
+    val enableDiscordTcp: Boolean = true,
+    val enableBooksForums: Boolean = true,
+    val extraDomains: List<String> = emptyList(),
 ) {
     fun isValid(): Boolean {
         val eu = DomainRouter.parseEndpoint(euEndpoint) ?: return false
@@ -41,6 +49,18 @@ data class ServerProfile(
     fun effectiveUseTls(): Boolean {
         return if (builtin || effectiveSpkiPins().isNotEmpty()) true else useTls
     }
+
+    fun enabledServiceCount(): Int {
+        if (builtin) return 6
+        var c = 0
+        if (enableChatGpt) c++
+        if (enableClaude) c++
+        if (enableInstagram) c++
+        if (enableTelegram) c++
+        if (enableDiscordTcp) c++
+        if (enableBooksForums) c++
+        return c
+    }
 }
 
 data class BrasletConfig(
@@ -56,6 +76,7 @@ data class BrasletConfig(
     val enableDiscordTcp: Boolean = true,
     val enableBooksForums: Boolean = true,
     val extraDomains: List<String> = emptyList(),
+    val routeAllApps: Boolean = false,
     val debugMode: Boolean = false,
     val theme: String = THEME_DARK,
     // v2 multi-profile & Swiss Minimal 2.0 UI settings
@@ -81,13 +102,75 @@ data class BrasletConfig(
 
     fun withSelectedProfile(id: String): BrasletConfig {
         val p = getProfile(id) ?: return this
-        return copy(
-            activeProfileId = p.id,
-            euEndpoint = p.euEndpoint,
-            mskEndpoint = p.mskEndpoint,
-            token = p.token,
-            useTls = p.effectiveUseTls(),
+        return if (p.builtin) {
+            copy(
+                activeProfileId = p.id,
+                euEndpoint = p.euEndpoint,
+                mskEndpoint = p.mskEndpoint,
+                token = p.token,
+                useTls = p.effectiveUseTls(),
+                routeAllApps = false,
+                enableChatGpt = true,
+                enableClaude = true,
+                enableInstagram = true,
+                enableTelegram = true,
+                enableDiscordTcp = true,
+                enableBooksForums = true,
+                extraDomains = emptyList(),
+            )
+        } else {
+            copy(
+                activeProfileId = p.id,
+                euEndpoint = p.euEndpoint,
+                mskEndpoint = p.mskEndpoint,
+                token = p.token,
+                useTls = p.effectiveUseTls(),
+                routeAllApps = p.routeAllApps,
+                enableChatGpt = p.enableChatGpt,
+                enableClaude = p.enableClaude,
+                enableInstagram = p.enableInstagram,
+                enableTelegram = p.enableTelegram,
+                enableDiscordTcp = p.enableDiscordTcp,
+                enableBooksForums = p.enableBooksForums,
+                extraDomains = p.extraDomains,
+            )
+        }
+    }
+
+    fun withUpdatedActiveProfileServices(
+        routeAllApps: Boolean,
+        enableChatGpt: Boolean,
+        enableClaude: Boolean,
+        enableInstagram: Boolean,
+        enableTelegram: Boolean,
+        enableDiscordTcp: Boolean,
+        enableBooksForums: Boolean,
+        extraDomains: List<String>,
+    ): BrasletConfig {
+        val p = activeProfile()
+        if (p.builtin || isUsingPublicHelper()) return this
+        val updatedProf = p.copy(
+            routeAllApps = routeAllApps,
+            enableChatGpt = enableChatGpt,
+            enableClaude = enableClaude,
+            enableInstagram = enableInstagram,
+            enableTelegram = enableTelegram,
+            enableDiscordTcp = enableDiscordTcp,
+            enableBooksForums = enableBooksForums,
+            extraDomains = extraDomains,
         )
+        return withUpsertedProfile(updatedProf)
+    }
+
+    fun servicesSummaryText(): String {
+        val p = activeProfile()
+        if (p.builtin || isUsingPublicHelper()) {
+            return "${p.name} · фиксированный список"
+        }
+        if (p.routeAllApps) {
+            return "${p.name} · Все сайты и приложения"
+        }
+        return "${p.name} · Группы ${p.enabledServiceCount()} из 6 · Домены ${p.extraDomains.size}"
     }
 
     fun withUpsertedProfile(prof: ServerProfile): BrasletConfig {
@@ -173,17 +256,15 @@ data class BrasletConfig(
         return out
     }
 
-    /** Domains allowed through the built-in public helper (respecting user service toggles). */
+    /** Fixed domain allowlist served by the built-in public helper (read-only). */
     fun activePublicAiDomains(): Set<String> {
         val out = LinkedHashSet<String>()
-        if (enableChatGpt) out.addAll(SERVICE_CHATGPT)
-        if (enableClaude) out.addAll(SERVICE_CLAUDE)
-        if (enableChatGpt || enableClaude) out.addAll(SERVICE_AI_EXTRA)
-        if (enableBooksForums) {
-            out.addAll(SERVICE_BOOKS_FORUMS)
-            out.add("challenges.cloudflare.com")
-        }
-        if (enableTelegram) out.add("telegra.ph")
+        out.addAll(SERVICE_CHATGPT)
+        out.addAll(SERVICE_CLAUDE)
+        out.addAll(SERVICE_AI_EXTRA)
+        out.addAll(SERVICE_BOOKS_FORUMS)
+        out.add("challenges.cloudflare.com")
+        out.add("telegra.ph")
         out.add("youtubei.googleapis.com")
         out.addAll(SERVICE_GEO_UNBLOCK)
         return out
@@ -228,6 +309,14 @@ data class BrasletConfig(
             token = PUBLIC_QUIC_TOKEN,
             useTls = true,
             builtin = true,
+            routeAllApps = false,
+            enableChatGpt = true,
+            enableClaude = true,
+            enableInstagram = true,
+            enableTelegram = true,
+            enableDiscordTcp = true,
+            enableBooksForums = true,
+            extraDomains = emptyList(),
         )
 
         fun isPublicEndpointAndToken(euEndpoint: String, token: String): Boolean {
@@ -378,7 +467,15 @@ data class BrasletConfig(
                 sb.append("\"eu\":\"").append(jsonEsc(p.euEndpoint)).append("\",")
                 sb.append("\"msk\":\"").append(jsonEsc(p.mskEndpoint)).append("\",")
                 sb.append("\"tok\":\"").append(jsonEsc(encryptToken(p.token))).append("\",")
-                sb.append("\"tls\":").append(if (p.useTls) "true" else "false")
+                sb.append("\"tls\":").append(if (p.useTls) "true" else "false").append(',')
+                sb.append("\"all\":").append(if (p.routeAllApps) "true" else "false").append(',')
+                sb.append("\"gpt\":").append(if (p.enableChatGpt) "true" else "false").append(',')
+                sb.append("\"cld\":").append(if (p.enableClaude) "true" else "false").append(',')
+                sb.append("\"ig\":").append(if (p.enableInstagram) "true" else "false").append(',')
+                sb.append("\"tg\":").append(if (p.enableTelegram) "true" else "false").append(',')
+                sb.append("\"disc\":").append(if (p.enableDiscordTcp) "true" else "false").append(',')
+                sb.append("\"bk\":").append(if (p.enableBooksForums) "true" else "false").append(',')
+                sb.append("\"doms\":\"").append(jsonEsc(p.extraDomains.joinToString(","))).append('"')
                 sb.append('}')
             }
             sb.append(']')
@@ -408,8 +505,35 @@ data class BrasletConfig(
                 val msk = extractJsonStr(obj, "msk") ?: ""
                 val tok = decryptToken(extractJsonStr(obj, "tok") ?: "")
                 val tls = extractJsonBool(obj, "tls") ?: true
+                val allApps = extractJsonBool(obj, "all") ?: true
+                val gpt = extractJsonBool(obj, "gpt") ?: true
+                val cld = extractJsonBool(obj, "cld") ?: true
+                val ig = extractJsonBool(obj, "ig") ?: true
+                val tg = extractJsonBool(obj, "tg") ?: true
+                val disc = extractJsonBool(obj, "disc") ?: true
+                val bk = extractJsonBool(obj, "bk") ?: true
+                val domsRaw = extractJsonStr(obj, "doms") ?: ""
+                val doms = domsRaw.split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
                 if (id != BUILTIN_EU_PROFILE_ID && seen.add(id)) {
-                    out.add(ServerProfile(id = id, name = name, euEndpoint = eu, mskEndpoint = msk, token = tok, useTls = tls, builtin = false))
+                    out.add(
+                        ServerProfile(
+                            id = id,
+                            name = name,
+                            euEndpoint = eu,
+                            mskEndpoint = msk,
+                            token = tok,
+                            useTls = tls,
+                            builtin = false,
+                            routeAllApps = allApps,
+                            enableChatGpt = gpt,
+                            enableClaude = cld,
+                            enableInstagram = ig,
+                            enableTelegram = tg,
+                            enableDiscordTcp = disc,
+                            enableBooksForums = bk,
+                            extraDomains = doms,
+                        )
+                    )
                 }
                 i = end + 1
             }
@@ -680,6 +804,14 @@ object DomainRouter {
     // Unblocked streaming/CDN domains (Twitch video/chat/CDN) that run fastest 100% natively without DPI split
     val DIRECT_PASSTHROUGH_SUFFIXES = listOf(
         "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "live-video.net"
+    )
+
+    // OS connectivity checks, NTP, and local network suffixes kept direct even in 'All sites & apps' mode
+    val LOCAL_INFRA_SKIP = listOf(
+        ".local", ".lan", ".home", ".internal", ".arpa", ".localhost",
+        "msftconnecttest.com", "msftncsi.com", "captive.apple.com",
+        "connectivitycheck.gstatic.com", "connectivitycheck.android.com",
+        "pool.ntp.org", "time.windows.com"
     )
 
     // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB

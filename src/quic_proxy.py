@@ -261,6 +261,8 @@ class QuicFlow:
 
 
 class QuicBoosterProxy:
+    INCOMPATIBLE_TTL_S = 600.0
+
     def __init__(
         self,
         listen_ip: str = "127.0.0.3",
@@ -270,11 +272,13 @@ class QuicBoosterProxy:
         switch_delay_ms: int = 220,
         log_cb: Any = None,
         public_quic_only: bool = False,
+        on_domain_incompatible: Any = None,
     ) -> None:
         self.listen_ip = listen_ip
         self.listen_port = listen_port
         self._log_cb = log_cb
         self.public_quic_only = public_quic_only
+        self._on_domain_incompatible = on_domain_incompatible
         if not bind_ip and not bind_if_index:
             bind_ip, bind_if_index = detect_physical_interface()
         self.bind_ip = bind_ip
@@ -296,6 +300,7 @@ class QuicBoosterProxy:
         self._flows: dict[tuple[str, int], QuicFlow] = {}
         self._pending: dict[tuple[str, int], tuple[list[bytes], q.StreamReassembler, float]] = {}
         self._dns_cache: dict[str, tuple[str, float]] = {}
+        self._incompatible_domains: dict[str, float] = {}
         self._next_fid = 1
         self._running = False
         self.totals = FlowStats()
@@ -305,6 +310,30 @@ class QuicBoosterProxy:
         self.total_resets_intercepted = 0
         self.relay_eu: Any = None
         self.relay_msk: Any = None
+
+    def is_domain_incompatible(self, sni: str, now: float | None = None) -> bool:
+        h = sni.lower().rstrip(".")
+        ts = self._incompatible_domains.get(h)
+        if ts is None:
+            return False
+        t = time.perf_counter() if now is None else now
+        if t - ts < self.INCOMPATIBLE_TTL_S:
+            return True
+        self._incompatible_domains.pop(h, None)
+        return False
+
+    def mark_domain_incompatible(self, sni: str) -> None:
+        h = sni.lower().rstrip(".")
+        if not h:
+            return
+        if len(self._incompatible_domains) >= 512:
+            self._incompatible_domains.clear()
+        self._incompatible_domains[h] = time.perf_counter()
+        if self._on_domain_incompatible is not None:
+            try:
+                self._on_domain_incompatible(h)
+            except Exception:
+                pass
 
     def _choose_relay(self, sni: str) -> Any:
         if self.relay_msk and _match_suffix(sni, GOOGLE_ANYCAST_SUFFIXES) and "googlevideo.com" not in sni:
@@ -450,10 +479,14 @@ class QuicBoosterProxy:
                 and _match_suffix(sni, GOOGLE_ANYCAST_SUFFIXES)
                 and "googlevideo.com" not in sni
             )
-            if self.public_quic_only and (force_relay_only or is_google_anycast_no_msk):
-                # Drop QUIC on 64KB/15s public helper so browser switches cleanly to TCP 443 local TLS-split+OOB
+            # Drop QUIC for domains cached as incompatible, Google Anycast without MSK PoP match
+            # (fixes YouTube thumbnails i.ytimg.com stalling on EU->RU Anycast mismatch + helper QUIC cap),
+            # and geo-locked TCP-bridge domains so browser switches instantaneously to TCP 443.
+            if self.is_domain_incompatible(sni, now) or is_google_anycast_no_msk or force_relay_only:
                 return
-            use_ping_pong = is_geo and not self.public_quic_only
+            # Single clean migration per flow (close relay once direct RX >= 4KB) so long video streams
+            # on googlevideo.com never re-enter IGNITION and hit server --max-quic-kb / --max-quic-sec caps.
+            use_ping_pong = False
             evicted: QuicFlow | None = None
             with self._lock:
                 if len(self._flows) >= 512:
@@ -472,13 +505,13 @@ class QuicBoosterProxy:
                     initial_dcid=c_dcid,
                     post_header_mode=use_ping_pong,
                     ping_pong_enabled=use_ping_pong,
-                    stage="RELAY_ONLY" if force_relay_only else "IGNITION",
+                    stage="IGNITION",
                 )
                 self._flows[client_addr] = flow
             if evicted is not None:
                 self._close_flow_resources(evicted)
             relay.open_flow(fid, ip, 443, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
-            mode_tag = "RELAY-ONLY" if force_relay_only else ("POST-HEADER+PP" if is_geo else "POST-HS")
+            mode_tag = "VIDEO-DIRECT" if is_geo else "POST-HS"
             safe_log(f"[БРАСЛЕТ] {fid} {sni} ({ip}) через {relay.name} [{mode_tag}]", self._log_cb)
             for b_pkt in buffered[:-1]:
                 flow.relay.send(flow.fid, b_pkt)
@@ -572,17 +605,15 @@ class QuicBoosterProxy:
         flow.stage = "RELAY_ONLY"
         flow.ping_pong_enabled = False
         self.total_fallbacks += 1
-        ds = flow.direct_sock
-        flow.direct_sock = None
-        if ds is not None:
-            try:
-                ds.close()
-            except Exception:
-                pass
-        if flow.relay_closed:
-            flow.relay.open_flow(flow.fid, flow.target_ip, flow.target_port, lambda pkt, fl=flow: self._on_relay_rx(fl, pkt))
-            flow.relay_closed = False
-        safe_log(f"[АВТООТКАТ->РЕЛЕЙ] {flow.fid} {flow.sni}: {reason}", self._log_cb)
+        # Mark domain as incompatible with QUIC migration on current network and drop the stalled UDP flow
+        # instead of lingering in capped RELAY_ONLY (64-128KB server cap freezes video/thumbnails forever).
+        # Browser seamlessly falls back to TCP 443 (Zero-MITM bridge on private server or local split on public EU).
+        self.mark_domain_incompatible(flow.sni)
+        with self._lock:
+            if self._flows.get(flow.client_addr) is flow:
+                self._flows.pop(flow.client_addr, None)
+        self._close_flow_resources(flow)
+        safe_log(f"[АВТООТКАТ->TCP] {flow.fid} {flow.sni}: {reason}", self._log_cb)
 
     def _direct_rx_loop(self, flow: QuicFlow, ds: socket.socket) -> None:
         # Never self-exit on idle timeout while flow stays in self._flows (prevents zombie RX sockets on i.ytimg.com!)

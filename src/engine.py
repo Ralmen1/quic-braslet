@@ -21,6 +21,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from . import quic_core as q
 from .config import AppConfig, parse_endpoint
 from .quic_proxy import (
+    GEO_FORCE_RELAY_ONLY_SUFFIXES,
+    GOOGLE_ANYCAST_SUFFIXES,
     QuicBoosterProxy,
     extract_crypto_from_quic_initial,
     extract_sni_from_reasm,
@@ -29,8 +31,21 @@ from .relay_client import TokenRelayClient, TokenSniBridge, parse_sni_from_clien
 from .tg_ws_bridge import TG_PROXY_PORT, TelegramWsServer, is_telegram_dc_ipv4
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-LOCAL_LOOPBACK_IP = "127.0.0.3"
+LOCAL_LOOPBACK_IP = "127.0.0.3"      # UDP QUIC-Braslet + TCP fallback
+LOCAL_TCP_ONLY_IP = "127.0.0.4"      # Zero-MITM TCP-only bridge (UDP:443 closed -> instant Alt-Svc h3 fallback)
 DISCORD_VOICE_DEC_REPEATS = 6
+
+# Unicast QUIC-Braslet domains that migrate cleanly even with a single EU helper (no MSK helper needed)
+UNICAST_BRASLET_QUIC_SUFFIXES = (
+    "googlevideo.com",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+)
 
 # Heavy QUIC-Braslet domains (Dual TCP bootstrap + UDP 127.0.0.3:443 -> 95-98% Direct Home IP)
 BRASLET_QUIC_SUFFIXES = (
@@ -119,6 +134,39 @@ DIRECT_PASSTHROUGH_SUFFIXES = (
     "live-video.net",
 )
 
+# Local network & OS connectivity/time endpoints always kept 100% direct even in 'All sites & apps' mode
+LOCAL_INFRA_SKIP_SUFFIXES = (
+    ".local",
+    ".lan",
+    ".home",
+    ".internal",
+    ".arpa",
+    ".localhost",
+    "msftconnecttest.com",
+    "msftncsi.com",
+    "captive.apple.com",
+    "connectivitycheck.gstatic.com",
+    "connectivitycheck.android.com",
+    "pool.ntp.org",
+    "time.windows.com",
+    "windowsupdate.com",
+    "update.microsoft.com",
+)
+
+# High-bandwidth gaming & non-HTTP-port platforms kept direct in Windows DNS-based 'All sites & apps' mode
+ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES = (
+    "steamcontent.com",
+    "steamserver.net",
+    "valve.net",
+    "riotgames.com",
+    "pvp.net",
+    "battle.net",
+    "blizzard.com",
+    "xboxlive.com",
+    "playstation.net",
+    "nintendo.net",
+)
+
 
 def resolve_windivert_dll() -> Path:
     candidates: list[Path] = []
@@ -178,9 +226,20 @@ def is_managed_domain(
     return is_braslet_domain(host) or is_tcp_bridge_domain(host, extra_domains, active_domains)
 
 
+def is_local_infra_or_direct(host: str) -> bool:
+    h = host.lower().rstrip(".")
+    if not h or "." not in h:
+        return True
+    return (
+        is_ru_excluded(h)
+        or domain_matches(h, DIRECT_PASSTHROUGH_SUFFIXES)
+        or domain_matches(h, LOCAL_INFRA_SKIP_SUFFIXES)
+    )
+
+
 def is_local_tcp_bypass(sni: str) -> bool:
     h = sni.lower().rstrip(".")
-    if not h or is_ru_excluded(h) or h in GOOGLE_SEARCH_BYPASS_SKIP or domain_matches(h, DIRECT_PASSTHROUGH_SUFFIXES):
+    if not h or is_local_infra_or_direct(h) or h in GOOGLE_SEARCH_BYPASS_SKIP:
         return False
     return True
 
@@ -625,7 +684,13 @@ class BrasletEngine:
         self.extra_domains = tuple(config.extra_tcp_domains)
         self.active_tcp_domains = config.active_tcp_bridge_domains()
         self.public_hybrid = self.mode == "online" and config.is_using_public_helper()
+        self.route_all_apps = self.mode == "online" and (not self.public_hybrid) and bool(config.route_all_apps)
         self.public_eu_domains = config.active_public_ai_domains()
+        self._helper_hosts: set[str] = set()
+        for raw_ep in (config.eu_endpoint, config.msk_endpoint):
+            ep = parse_endpoint(raw_ep)
+            if ep is not None and ep[0]:
+                self._helper_hosts.add(ep[0].lower().rstrip("."))
         self._log_cb = log_cb
         self.dll = load_windivert()
         self.handle: int | None = None
@@ -649,6 +714,8 @@ class BrasletEngine:
         self._doh_warned: set[str] = set()
         self._local_quic_pending: dict[tuple[str, int, str, int], tuple[q.StreamReassembler, float]] = {}
         self._local_quic_drop_flows: dict[tuple[str, int, str, int], float] = {}
+        self._dynamic_quic_domains: dict[str, float] = {}
+        self._quic_incompatible_domains: dict[str, float] = {}
         self._tg_orig_port: dict[tuple[str, int], int] = {}
 
         self.total_dns_h3 = 0
@@ -658,6 +725,95 @@ class BrasletEngine:
         self.total_voice_bypassed = 0
         self.total_local_tcp_splits = 0
         self.total_local_quic_drops = 0
+
+    def _is_helper_host(self, host: str) -> bool:
+        h = host.lower().rstrip(".")
+        return h in self._helper_hosts
+
+    def _is_quic_incompatible(self, host: str, now: float | None = None) -> bool:
+        h = host.lower().rstrip(".")
+        ts = self._quic_incompatible_domains.get(h)
+        if ts is None:
+            return False
+        t = time.perf_counter() if now is None else now
+        if t - ts < QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+            return True
+        self._quic_incompatible_domains.pop(h, None)
+        return False
+
+    def _mark_quic_incompatible(self, host: str) -> None:
+        h = host.lower().rstrip(".")
+        if not h:
+            return
+        if len(self._quic_incompatible_domains) >= 512:
+            self._quic_incompatible_domains.clear()
+        self._quic_incompatible_domains[h] = time.perf_counter()
+        self._dynamic_quic_domains.pop(h, None)
+
+    def _register_dynamic_quic_domain(self, host: str) -> bool:
+        h = host.lower().rstrip(".")
+        if not h or h in self._dynamic_quic_domains or self._is_quic_incompatible(h):
+            return False
+        if len(self._dynamic_quic_domains) >= 256:
+            self._dynamic_quic_domains.pop(next(iter(self._dynamic_quic_domains)), None)
+        self._dynamic_quic_domains[h] = time.perf_counter()
+        self._log(f"[ДИНАМ-QUIC] {h} -> подключён к QUIC-Браслету (RFC 9000)")
+        return True
+
+    def _is_google_anycast_without_msk(self, host: str) -> bool:
+        if self.relay_msk is not None:
+            return False
+        h = host.lower().rstrip(".")
+        return domain_matches(h, GOOGLE_ANYCAST_SUFFIXES) and "googlevideo.com" not in h
+
+    def _is_eligible_dynamic_quic(self, host: str) -> bool:
+        h = host.lower().rstrip(".")
+        if not h or "." not in h or self._is_helper_host(h) or is_local_infra_or_direct(h):
+            return False
+        if h in GOOGLE_SEARCH_BYPASS_SKIP or domain_matches(h, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES):
+            return False
+        if domain_matches(h, GEO_FORCE_RELAY_ONLY_SUFFIXES) or self._is_google_anycast_without_msk(h):
+            return False
+        if self.public_hybrid and domain_matches(h, self.public_eu_domains):
+            return False
+        if self._is_quic_incompatible(h):
+            return False
+        return True
+
+    def _should_use_quic_braslet_dns(self, host: str) -> bool:
+        if self.mode != "online":
+            return False
+        h = host.lower().rstrip(".")
+        if not h or self._is_helper_host(h) or is_local_infra_or_direct(h):
+            return False
+        if self._is_quic_incompatible(h) or domain_matches(h, GEO_FORCE_RELAY_ONLY_SUFFIXES):
+            return False
+        if self._is_google_anycast_without_msk(h):
+            return False
+        if self.public_hybrid and domain_matches(h, self.public_eu_domains):
+            return False
+        if domain_matches(h, UNICAST_BRASLET_QUIC_SUFFIXES):
+            return True
+        if self.relay_msk is not None and is_braslet_domain(h):
+            return True
+        ts = self._dynamic_quic_domains.get(h)
+        if ts is not None:
+            if (time.perf_counter() - ts) < 1800.0:
+                return True
+            self._dynamic_quic_domains.pop(h, None)
+        return False
+
+    def _should_use_tcp_only_dns(self, host: str) -> bool:
+        if self.mode != "online":
+            return False
+        h = host.lower().rstrip(".")
+        if not h or self._is_helper_host(h) or is_local_infra_or_direct(h):
+            return False
+        if self.public_hybrid:
+            return bool(self.public_eu_domains) and domain_matches(h, self.public_eu_domains)
+        if self.route_all_apps:
+            return not domain_matches(h, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES)
+        return is_managed_domain(h, self.extra_domains, active_domains=self.active_tcp_domains)
 
     def _log(self, msg: str) -> None:
         safe_log(msg, self._log_cb)
@@ -789,18 +945,27 @@ class BrasletEngine:
         if self._cancel_event.is_set():
             return
         if self.public_hybrid:
-            # In built-in hybrid Online mode, only EU-bridged TCP domains resolve to 127.0.0.3.
-            # Keep UDP 127.0.0.3:443 unbound so Chrome Alt-Svc: h3 (e.g. challenges.cloudflare.com,
-            # claude.ai, chatgpt.com) receives instant ICMP Port Unreachable and stays on TCP 443.
-            self._log("[3/4] Запускаю движок 127.0.0.3:443 (TCP Zero-MITM EU + локальный PAWS+SNI)...")
-            self.quic_proxy = None
+            # Dual-loopback hybrid Online mode:
+            # - 127.0.0.3:443 UDP+TCP -> full RFC 9000 QUIC-Braslet (googlevideo, X, Discord CDN, dynamic HTTP/3)
+            # - 127.0.0.4:443 TCP-only -> EU Zero-MITM bridge (AI, Turnstile, RuTracker, youtubei; UDP closed -> instant TCP)
+            self._log("[3/4] Запускаю движок 127.0.0.3 (QUIC-Браслет) + 127.0.0.4 (TCP-мост EU)...")
+            self.quic_proxy = QuicBoosterProxy(
+                listen_ip=LOCAL_LOOPBACK_IP,
+                listen_port=443,
+                log_cb=self._log_cb,
+                public_quic_only=True,
+                on_domain_incompatible=self._mark_quic_incompatible,
+            )
+            self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
         else:
-            self._log("[3/4] Запускаю движок 127.0.0.3:443 (UDP QUIC-Браслет + TCP Zero-MITM IPv4)...")
+            all_tag = " · Все сайты" if self.route_all_apps else ""
+            self._log(f"[3/4] Запускаю движок 127.0.0.3 (QUIC-Браслет) + 127.0.0.4 (TCP-мост IPv4{all_tag})...")
             self.quic_proxy = QuicBoosterProxy(
                 listen_ip=LOCAL_LOOPBACK_IP,
                 listen_port=443,
                 log_cb=self._log_cb,
                 public_quic_only=False,
+                on_domain_incompatible=self._mark_quic_incompatible,
             )
             self.quic_proxy.start_with_relays(self.relay_eu, self.relay_msk, background=True)
         if self._cancel_event.is_set():
@@ -816,6 +981,7 @@ class BrasletEngine:
             tcp_bridge_disabled=False,
             bridge_domains=self.config.active_public_ai_domains() if self.config.is_using_public_helper() else None,
             spki_pins=spki_pins,
+            extra_listen_ips=(LOCAL_TCP_ONLY_IP,),
         )
         self.sni_bridge.start()
         iface = (self.quic_proxy.bind_ip if self.quic_proxy else "") or "auto"
@@ -1023,11 +1189,9 @@ class BrasletEngine:
             self._pass_outbound(raw_buf, n, addr)
 
     def _is_online_loopback_domain(self, host: str) -> bool:
-        if self.mode != "online" or is_ru_excluded(host):
+        if self.mode != "online" or is_local_infra_or_direct(host) or self._is_helper_host(host):
             return False
-        if self.public_hybrid:
-            return bool(self.public_eu_domains) and domain_matches(host, self.public_eu_domains)
-        return is_managed_domain(host, self.extra_domains, active_domains=self.active_tcp_domains)
+        return self._should_use_quic_braslet_dns(host) or self._should_use_tcp_only_dns(host)
 
     def _build_dns_reply_if_boosted(self, payload: bytes) -> bytes | None:
         qinfo = parse_dns_question(payload)
@@ -1036,6 +1200,8 @@ class BrasletEngine:
         _txid, qname, qtype, qclass, q_end, arcount = qinfo
         if qclass != 1:
             return None
+        if self._is_helper_host(qname) or is_local_infra_or_direct(qname):
+            return None
 
         if self.mode == "local":
             if is_local_tcp_bypass(qname) and qtype in (28, 65):
@@ -1043,21 +1209,9 @@ class BrasletEngine:
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
 
-        if self.public_hybrid:
-            if self._is_online_loopback_domain(qname):
-                if qtype == 1:
-                    self.total_dns_a += 1
-                    return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
-                if qtype in (28, 65):
-                    self.total_dns_aaaa_drop += 1
-                    return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
-                return None
-            if is_local_tcp_bypass(qname) and qtype in (28, 65):
-                self.total_dns_aaaa_drop += 1
-                return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
-            return None
-
-        if is_braslet_domain(qname):
+        # Online mode:
+        # 1) QUIC-Braslet domains (unicast googlevideo/X/Discord CDN + dynamic HTTP/3) -> 127.0.0.3 + HTTPS(h3)
+        if self._should_use_quic_braslet_dns(qname):
             if qtype == 1:
                 self.total_dns_a += 1
                 return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
@@ -1069,15 +1223,17 @@ class BrasletEngine:
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
 
-        if is_tcp_bridge_domain(qname, active_domains=self.active_tcp_domains):
+        # 2) TCP-only Zero-MITM bridge domains (AI, Turnstile, YouTube Anycast on private server, or All sites) -> 127.0.0.4
+        if self._should_use_tcp_only_dns(qname):
             if qtype == 1:
                 self.total_dns_a += 1
-                return build_dns_a_response(payload, q_end, LOCAL_LOOPBACK_IP, ttl=15, has_edns=(arcount > 0))
+                return build_dns_a_response(payload, q_end, LOCAL_TCP_ONLY_IP, ttl=15, has_edns=(arcount > 0))
             if qtype in (28, 65):
                 self.total_dns_aaaa_drop += 1
                 return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
             return None
 
+        # 3) Remaining foreign domains on public EU / manual custom list -> suppress AAAA/HTTPS for clean IPv4 TCP
         if is_local_tcp_bypass(qname) and qtype in (28, 65):
             self.total_dns_aaaa_drop += 1
             return build_dns_empty_noerror(payload, q_end, has_edns=(arcount > 0))
@@ -1129,6 +1285,13 @@ class BrasletEngine:
             self._local_quic_pending[key] = (reasm, now)
             return False
         self._local_quic_pending.pop(key, None)
+        if self.mode == "online" and self._is_eligible_dynamic_quic(sni):
+            # Dynamically promote newly discovered foreign HTTP/3 domains to QUIC-Braslet (127.0.0.3)
+            # and drop this direct Initial so next connection / DNS lookup routes through RFC 9000 migration.
+            self._register_dynamic_quic_domain(sni)
+            self._local_quic_drop_flows[key] = now
+            self.total_local_quic_drops += 1
+            return True
         should_drop = is_local_tcp_bypass(sni) and (
             self.mode == "local" or not self._is_online_loopback_domain(sni)
         )
@@ -1243,3 +1406,9 @@ class BrasletEngine:
             for k, ts in list(self._local_quic_drop_flows.items()):
                 if now - ts > 30.0:
                     self._local_quic_drop_flows.pop(k, None)
+            for k, ts in list(self._quic_incompatible_domains.items()):
+                if now - ts > QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+                    self._quic_incompatible_domains.pop(k, None)
+            for k, ts in list(self._dynamic_quic_domains.items()):
+                if now - ts > 1800.0:
+                    self._dynamic_quic_domains.pop(k, None)

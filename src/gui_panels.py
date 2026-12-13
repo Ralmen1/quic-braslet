@@ -374,9 +374,9 @@ class SettingsMenuPanel(BaseSheetPage):
         tls_lbl = "TLS" if prof.effective_use_tls() else "TCP"
         items = [
             ("servers", "server", "Серверы", f"{prof.name} · {tls_lbl}"),
-            ("services", "services", "Сервисы и домены", f"Группы {cfg.enabled_service_count()} из 6 · Домены {len(cfg.extra_tcp_domains)}"),
+            ("services", "services", "Сервисы и домены", cfg.services_summary_text()),
             ("ring", "ring", "Кольцо", "Цвет, толщина, скорость"),
-            ("display", "display", "Главный экран", "Тема, таймер, показатели"),
+            ("display", "display", "Главный экран", "Тема, таймер, запуск"),
             ("alerts", "bell", "Уведомления", "Сеанс и смена режима"),
             ("about", "info", "О приложении", f"v{APP_VERSION} · Проверка обновлений"),
         ]
@@ -953,6 +953,14 @@ class ProfileEditorPanel(BaseSheetPage):
             use_tls=True if is_pub else self.sw_tls.isChecked(),
             server_spki_pin=self._editing.server_spki_pin if self._editing else "",
             builtin=False,
+            route_all_apps=self._editing.route_all_apps if self._editing else True,
+            enable_chatgpt=self._editing.enable_chatgpt if self._editing else True,
+            enable_claude=self._editing.enable_claude if self._editing else True,
+            enable_instagram=self._editing.enable_instagram if self._editing else True,
+            enable_telegram=self._editing.enable_telegram if self._editing else True,
+            enable_discord_tcp=self._editing.enable_discord_tcp if self._editing else True,
+            enable_books_forums=self._editing.enable_books_forums if self._editing else True,
+            extra_tcp_domains=list(self._editing.extra_tcp_domains) if self._editing else [],
         )
         self._saved_clean = True
         self._cancel_probe()
@@ -978,7 +986,7 @@ class ProfileEditorPanel(BaseSheetPage):
 
 
 class ServicesPanel(BaseSheetPage):
-    """Services & custom domains matching windows-services.png."""
+    """Per-profile Services & custom domains panel (builtin EU read-only; custom server has 'All sites & apps')."""
 
     title = "Сервисы"
     show_back = True
@@ -991,58 +999,118 @@ class ServicesPanel(BaseSheetPage):
     ) -> None:
         super().__init__()
         self._cfg = cfg
+        self._prof = cfg.active_profile()
+        self._is_readonly = bool(self._prof.builtin or cfg.is_using_public_helper())
         self._pal = pal
         self._on_saved = on_saved
         self._saved_clean = False
         self._rows: list[tuple[QLabel, SwissToggleSwitch]] = []
         self._dividers: list[QFrame] = []
-        self._init_extra = ", ".join(cfg.extra_tcp_domains)
+        self._init_route_all = False if self._is_readonly else bool(self._prof.route_all_apps)
+        self._init_extra = "" if self._is_readonly else ", ".join(self._prof.extra_tcp_domains)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 2)
-        lay.setSpacing(4)
+        lay.setSpacing(6)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
+        # Active profile banner
+        self._prof_banner = QFrame()
+        pb_lay = QVBoxLayout(self._prof_banner)
+        pb_lay.setContentsMargins(10, 8, 10, 8)
+        pb_lay.setSpacing(2)
+        self._lbl_prof_name = QLabel(f"Профиль: {self._prof.name}")
+        self._lbl_prof_sub = QLabel(
+            "Встроенный сервер · только просмотр"
+            if self._is_readonly
+            else "Личный сервер · отдельные настройки"
+        )
+        pb_lay.addWidget(self._lbl_prof_name)
+        pb_lay.addWidget(self._lbl_prof_sub)
+        lay.addWidget(self._prof_banner)
+
+        # Custom profile master toggle: All sites & apps
+        self._all_wrap = QWidget()
+        all_lay = QVBoxLayout(self._all_wrap)
+        all_lay.setContentsMargins(0, 2, 0, 2)
+        all_lay.setSpacing(3)
+        all_row = QHBoxLayout()
+        all_row.setContentsMargins(0, 4, 0, 2)
+        self._lbl_all = QLabel("Все сайты и приложения")
+        self.sw_all_apps = SwissToggleSwitch(self._init_route_all)
+        self.sw_all_apps.toggled.connect(self._on_all_apps_toggled)
+        all_row.addWidget(self._lbl_all, 1)
+        all_row.addWidget(self.sw_all_apps)
+        all_lay.addLayout(all_row)
+        self._lbl_all_sub = QLabel(
+            "Зарубежные сайты и приложения идут через ваш сервер автоматически. "
+            "РФ-сайты, банки и игры работают напрямую."
+        )
+        self._lbl_all_sub.setWordWrap(True)
+        all_lay.addWidget(self._lbl_all_sub)
+        self._div_all = _make_divider(pal)
+        all_lay.addWidget(self._div_all)
+        if self._is_readonly:
+            self._all_wrap.hide()
+        lay.addWidget(self._all_wrap)
+
+        # Service groups & custom domains container
+        self._manual_box = QWidget()
+        m_lay = QVBoxLayout(self._manual_box)
+        m_lay.setContentsMargins(0, 0, 0, 0)
+        m_lay.setSpacing(4)
+
         specs = [
-            ("enable_chatgpt", "ChatGPT / OpenAI", cfg.enable_chatgpt),
-            ("enable_claude", "Claude / Anthropic", cfg.enable_claude),
-            ("enable_instagram", "Instagram", cfg.enable_instagram),
-            ("enable_telegram", "Telegram", cfg.enable_telegram),
-            ("enable_discord_tcp", "Discord", cfg.enable_discord_tcp),
-            ("enable_books_forums", "Книги и форумы", cfg.enable_books_forums),
+            ("enable_chatgpt", "ChatGPT / OpenAI", True if self._is_readonly else self._prof.enable_chatgpt),
+            ("enable_claude", "Claude / Anthropic", True if self._is_readonly else self._prof.enable_claude),
+            ("enable_instagram", "Instagram", True if self._is_readonly else self._prof.enable_instagram),
+            ("enable_telegram", "Telegram", True if self._is_readonly else self._prof.enable_telegram),
+            ("enable_discord_tcp", "Discord", True if self._is_readonly else self._prof.enable_discord_tcp),
+            ("enable_books_forums", "Книги и форумы", True if self._is_readonly else self._prof.enable_books_forums),
         ]
         self._switches: dict[str, SwissToggleSwitch] = {}
         for idx, (attr, label_txt, val) in enumerate(specs):
             if idx > 0:
                 div = _make_divider(pal)
                 self._dividers.append(div)
-                lay.addWidget(div)
+                m_lay.addWidget(div)
             row = QHBoxLayout()
             row.setContentsMargins(0, 5, 0, 5)
             lbl = QLabel(label_txt)
             sw = SwissToggleSwitch(val)
+            if self._is_readonly:
+                sw.setEnabled(False)
+                sw.setCursor(Qt.CursorShape.ArrowCursor)
             self._switches[attr] = sw
             self._rows.append((lbl, sw))
             row.addWidget(lbl, 1)
             row.addWidget(sw)
-            lay.addLayout(row)
+            m_lay.addLayout(row)
 
         self._lbl_dom = QLabel("Свои домены через запятую")
-        lay.addWidget(self._lbl_dom)
+        m_lay.addWidget(self._lbl_dom)
         self.in_extra = QLineEdit(self._init_extra)
         self.in_extra.setPlaceholderText("example.org, news.example.org")
-        lay.addWidget(self.in_extra)
+        m_lay.addWidget(self.in_extra)
 
         self._lbl_err = QLabel("")
         self._lbl_err.setWordWrap(True)
         self._lbl_err.hide()
-        lay.addWidget(self._lbl_err)
+        m_lay.addWidget(self._lbl_err)
+
+        if self._is_readonly:
+            self._lbl_dom.hide()
+            self.in_extra.hide()
+        lay.addWidget(self._manual_box)
+
+        if not self._is_readonly and self._init_route_all:
+            self._manual_box.hide()
 
         hint_txt = (
-            "Встроенный EU-профиль обслуживает только разрешённый список лёгких доменов; "
-            "свои домены работают на собственном сервере."
-            if cfg.is_using_public_helper()
-            else "Правила применяются в режиме «Онлайн» на выбранном сервере."
+            "Настройки встроенного EU-сервера фиксированы (только просмотр). "
+            "Чтобы включить режим «Все сайты» или добавить свои домены, выберите свой сервер."
+            if self._is_readonly
+            else "Настройки сохраняются отдельно для этого сервера и применяются в режиме «Онлайн»."
         )
         self._lbl_hint = QLabel(hint_txt)
         self._lbl_hint.setWordWrap(True)
@@ -1051,26 +1119,44 @@ class ServicesPanel(BaseSheetPage):
         self._btn_save = QPushButton("Сохранить")
         self._btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_save.clicked.connect(self._save)
+        if self._is_readonly:
+            self._btn_save.hide()
         lay.addWidget(self._btn_save)
 
         self.refresh_palette(pal)
 
+    def _on_all_apps_toggled(self, on: bool) -> None:
+        if not self._is_readonly:
+            self._manual_box.setVisible(not on)
+
     def has_unsaved_changes(self) -> bool:
-        if self._saved_clean:
+        if self._saved_clean or self._is_readonly:
             return False
+        if self.sw_all_apps.isChecked() != self._init_route_all:
+            return True
         if self.in_extra.text().strip() != self._init_extra:
             return True
         for attr, sw in self._switches.items():
-            if sw.isChecked() != bool(getattr(self._cfg, attr)):
+            if sw.isChecked() != bool(getattr(self._prof, attr)):
                 return True
         return False
 
     def refresh_palette(self, pal: ThemePalette) -> None:
         self._pal = pal
+        self._prof_banner.setStyleSheet(
+            f"QFrame {{ background-color: {pal.surface_alt}; border: 1px solid {pal.border}; border-radius: 10px; }}"
+        )
+        self._lbl_prof_name.setStyleSheet(f"color: {pal.text}; font-size: 13px; font-weight: 700; background: transparent;")
+        self._lbl_prof_sub.setStyleSheet(f"color: {pal.muted}; font-size: 11px; background: transparent;")
+        self._lbl_all.setStyleSheet(f"color: {pal.text}; font-size: 13.5px; font-weight: 700; background: transparent;")
+        self._lbl_all_sub.setStyleSheet(f"color: {pal.muted}; font-size: 11px; background: transparent;")
+        self._div_all.setStyleSheet(f"background-color: {pal.divider}; border: none;")
+        self.sw_all_apps.set_palette(pal)
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {pal.divider}; border: none;")
         for lbl, sw in self._rows:
-            lbl.setStyleSheet(f"color: {pal.text}; font-size: 13px; font-weight: 500; background: transparent;")
+            col = pal.muted if self._is_readonly else pal.text
+            lbl.setStyleSheet(f"color: {col}; font-size: 13px; font-weight: 500; background: transparent;")
             sw.set_palette(pal)
         self._lbl_dom.setStyleSheet(f"color: {pal.muted}; font-size: 11.5px; font-weight: 600; background: transparent; margin-top: 6px;")
         self.in_extra.setStyleSheet(_input_style(pal, self._lbl_err.isVisible()))
@@ -1079,16 +1165,22 @@ class ServicesPanel(BaseSheetPage):
         self._btn_save.setStyleSheet(_btn_primary_style(pal))
 
     def _save(self) -> None:
+        if self._is_readonly:
+            return
+        all_apps = self.sw_all_apps.isChecked()
         valid, invalid = normalize_custom_domains(self.in_extra.text())
-        if invalid:
+        if not all_apps and invalid:
             self._lbl_err.setText(f"Некорректные домены: {', '.join(invalid[:4])}")
             self._lbl_err.show()
             self.in_extra.setStyleSheet(_input_style(self._pal, True))
             return
         self._lbl_err.hide()
-        self.in_extra.setText(", ".join(valid))
-        payload = {attr: sw.isChecked() for attr, sw in self._switches.items()}
-        payload["extra_tcp_domains"] = valid
+        if not invalid:
+            self.in_extra.setText(", ".join(valid))
+        payload: dict[str, Any] = {attr: sw.isChecked() for attr, sw in self._switches.items()}
+        payload["route_all_apps"] = all_apps
+        if not invalid:
+            payload["extra_tcp_domains"] = valid
         self._saved_clean = True
         self._on_saved(payload)
 
@@ -1246,7 +1338,7 @@ class RingSettingsPanel(BaseSheetPage):
 
 
 class DisplaySettingsPanel(BaseSheetPage):
-    """Home screen display settings matching windows-display.png."""
+    """Home screen & Windows startup settings matching windows-display.png."""
 
     title = "Главный экран"
     show_back = True
@@ -1256,6 +1348,7 @@ class DisplaySettingsPanel(BaseSheetPage):
         self._on_changed = on_changed
         self._rows: list[tuple[QLabel, SwissToggleSwitch]] = []
         self._dividers: list[QFrame] = []
+        self._sw_by_key: dict[str, SwissToggleSwitch] = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
@@ -1263,11 +1356,12 @@ class DisplaySettingsPanel(BaseSheetPage):
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         specs = [
-            ("Светлая тема", cfg.theme == "light", lambda v: self._on_changed({"theme": "light" if v else "dark"})),
-            ("Таймер сеанса", cfg.show_timer, lambda v: self._on_changed({"show_timer": v})),
-            ("Скорость и задержка", cfg.show_metrics, lambda v: self._on_changed({"show_metrics": v})),
+            ("theme", "Светлая тема", cfg.theme == "light", lambda v: self._on_changed({"theme": "light" if v else "dark"})),
+            ("show_timer", "Таймер сеанса", cfg.show_timer, lambda v: self._on_changed({"show_timer": v})),
+            ("show_metrics", "Скорость и задержка", cfg.show_metrics, lambda v: self._on_changed({"show_metrics": v})),
+            ("autostart", "Запускать с Windows (в трей)", cfg.autostart, lambda v: self._on_changed({"autostart": v})),
         ]
-        for idx, (label_txt, checked, cb) in enumerate(specs):
+        for idx, (key, label_txt, checked, cb) in enumerate(specs):
             if idx > 0:
                 div = _make_divider(pal)
                 self._dividers.append(div)
@@ -1278,11 +1372,23 @@ class DisplaySettingsPanel(BaseSheetPage):
             sw = SwissToggleSwitch(checked)
             sw.toggled.connect(cb)
             self._rows.append((lbl, sw))
+            self._sw_by_key[key] = sw
             row.addWidget(lbl, 1)
             row.addWidget(sw)
             lay.addLayout(row)
 
+        self._lbl_auto_hint = QLabel(
+            "Запускает приложение в трее при входе в Windows через Планировщик задач без окна UAC."
+        )
+        self._lbl_auto_hint.setWordWrap(True)
+        lay.addWidget(self._lbl_auto_hint)
+
         self.refresh_palette(pal)
+
+    def set_autostart_checked_silent(self, on: bool) -> None:
+        sw = self._sw_by_key.get("autostart")
+        if sw is not None:
+            sw.set_checked_instant(on)
 
     def refresh_palette(self, pal: ThemePalette) -> None:
         for div in self._dividers:
@@ -1290,6 +1396,7 @@ class DisplaySettingsPanel(BaseSheetPage):
         for lbl, sw in self._rows:
             lbl.setStyleSheet(f"color: {pal.text}; font-size: 13px; background: transparent;")
             sw.set_palette(pal)
+        self._lbl_auto_hint.setStyleSheet(f"color: {pal.muted}; font-size: 11px; background: transparent; margin-top: 2px;")
 
 
 class NotificationsSettingsPanel(BaseSheetPage):

@@ -482,7 +482,7 @@ def test_helper_connection(
 
 
 class TokenSniBridge:
-    """Zero-MITM local TCP SNI bridge (127.0.0.3:443 & :80) -> helper_server.py TCP_BRIDGE."""
+    """Zero-MITM local TCP SNI bridge (127.0.0.3 & 127.0.0.4 :443 & :80) -> helper_server.py TCP_BRIDGE."""
 
     def __init__(
         self,
@@ -496,8 +496,10 @@ class TokenSniBridge:
         tcp_bridge_disabled: bool = False,
         bridge_domains: tuple[str, ...] | None = None,
         spki_pins: tuple[str, ...] = (),
+        extra_listen_ips: tuple[str, ...] = (),
     ) -> None:
         self.listen_ip = listen_ip
+        self.extra_listen_ips = tuple(ip for ip in extra_listen_ips if ip and ip != listen_ip)
         self.helper_host = helper_host
         self.helper_port = helper_port
         self.token = token
@@ -523,19 +525,21 @@ class TokenSniBridge:
 
     def start(self, ports: tuple[int, ...] = (443, 80)) -> None:
         self._running = True
-        for port in ports:
-            try:
-                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                srv.bind((self.listen_ip, port))
-                srv.listen(128)
-                srv.settimeout(0.5)
-                self._socks_list.append(srv)
-                threading.Thread(target=self._accept_loop, args=(srv, port), daemon=True, name=f"sni-{port}").start()
-            except OSError:
-                if port == ports[0]:
-                    self.stop()
-                    raise
+        listen_ips = (self.listen_ip,) + self.extra_listen_ips
+        for ip in listen_ips:
+            for port in ports:
+                try:
+                    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    srv.bind((ip, port))
+                    srv.listen(128)
+                    srv.settimeout(0.5)
+                    self._socks_list.append(srv)
+                    threading.Thread(target=self._accept_loop, args=(srv, port), daemon=True, name=f"sni-{ip}-{port}").start()
+                except OSError:
+                    if ip == self.listen_ip and port == ports[0]:
+                        self.stop()
+                        raise
 
     def stop(self) -> None:
         self._running = False

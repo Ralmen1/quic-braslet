@@ -135,6 +135,15 @@ class ServerProfile:
     use_tls: bool = True
     server_spki_pin: str = ""
     builtin: bool = False
+    # Per-profile service & domain routing (builtin_eu is fixed read-only; custom profiles default to route_all_apps=True)
+    route_all_apps: bool = True
+    enable_chatgpt: bool = True
+    enable_claude: bool = True
+    enable_instagram: bool = True
+    enable_telegram: bool = True
+    enable_discord_tcp: bool = True
+    enable_books_forums: bool = True
+    extra_tcp_domains: list[str] = field(default_factory=list)
 
     def is_valid(self) -> bool:
         tok = self.token.strip()
@@ -159,6 +168,22 @@ class ServerProfile:
             return True
         return bool(self.use_tls)
 
+    def enabled_service_count(self) -> int:
+        if self.builtin:
+            return 6
+        return sum(
+            1
+            for flag in (
+                self.enable_chatgpt,
+                self.enable_claude,
+                self.enable_instagram,
+                self.enable_telegram,
+                self.enable_discord_tcp,
+                self.enable_books_forums,
+            )
+            if flag
+        )
+
 
 def make_builtin_eu_profile() -> ServerProfile:
     return ServerProfile(
@@ -170,6 +195,14 @@ def make_builtin_eu_profile() -> ServerProfile:
         use_tls=True,
         server_spki_pin="",
         builtin=True,
+        route_all_apps=False,
+        enable_chatgpt=True,
+        enable_claude=True,
+        enable_instagram=True,
+        enable_telegram=True,
+        enable_discord_tcp=True,
+        enable_books_forums=True,
+        extra_tcp_domains=[],
     )
 
 
@@ -194,6 +227,7 @@ class AppConfig:
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
     extra_tcp_domains: list[str] = field(default_factory=list)
+    route_all_apps: bool = False
     theme: str = "dark"  # "dark" (Swiss Minimal 2.0) or "light"
     # v2 multi-profile & Swiss Minimal 2.0 UI preferences
     config_version: int = CONFIG_VERSION
@@ -209,6 +243,7 @@ class AppConfig:
     notify_connect: bool = True
     notify_disconnect: bool = True
     notify_mode_change: bool = True
+    autostart: bool = False
     debug_mode: bool = False
 
     def __post_init__(self) -> None:
@@ -243,6 +278,14 @@ class AppConfig:
                     use_tls=bool(p.use_tls),
                     server_spki_pin=p.server_spki_pin.strip(),
                     builtin=False,
+                    route_all_apps=bool(p.route_all_apps),
+                    enable_chatgpt=bool(p.enable_chatgpt),
+                    enable_claude=bool(p.enable_claude),
+                    enable_instagram=bool(p.enable_instagram),
+                    enable_telegram=bool(p.enable_telegram),
+                    enable_discord_tcp=bool(p.enable_discord_tcp),
+                    enable_books_forums=bool(p.enable_books_forums),
+                    extra_tcp_domains=[str(d).strip().lower() for d in p.extra_tcp_domains if str(d).strip()],
                 )
             )
 
@@ -261,6 +304,14 @@ class AppConfig:
                         use_tls=bool(self.use_tls),
                         server_spki_pin=self.server_spki_pin.strip(),
                         builtin=False,
+                        route_all_apps=bool(self.route_all_apps) if self.extra_tcp_domains else True,
+                        enable_chatgpt=bool(self.enable_chatgpt),
+                        enable_claude=bool(self.enable_claude),
+                        enable_instagram=bool(self.enable_instagram),
+                        enable_telegram=bool(self.enable_telegram),
+                        enable_discord_tcp=bool(self.enable_discord_tcp),
+                        enable_books_forums=bool(self.enable_books_forums),
+                        extra_tcp_domains=[str(d).strip().lower() for d in self.extra_tcp_domains if str(d).strip()],
                     )
                 )
                 if self.active_profile_id == BUILTIN_EU_PROFILE_ID:
@@ -290,6 +341,24 @@ class AppConfig:
         self.token = p.token
         self.use_tls = p.effective_use_tls()
         self.server_spki_pin = p.server_spki_pin
+        if p.builtin:
+            self.route_all_apps = False
+            self.enable_chatgpt = True
+            self.enable_claude = True
+            self.enable_instagram = True
+            self.enable_telegram = True
+            self.enable_discord_tcp = True
+            self.enable_books_forums = True
+            self.extra_tcp_domains = []
+        else:
+            self.route_all_apps = bool(p.route_all_apps)
+            self.enable_chatgpt = bool(p.enable_chatgpt)
+            self.enable_claude = bool(p.enable_claude)
+            self.enable_instagram = bool(p.enable_instagram)
+            self.enable_telegram = bool(p.enable_telegram)
+            self.enable_discord_tcp = bool(p.enable_discord_tcp)
+            self.enable_books_forums = bool(p.enable_books_forums)
+            self.extra_tcp_domains = list(p.extra_tcp_domains)
 
     def select_profile(self, profile_id: str) -> bool:
         if self.get_profile(profile_id) is None:
@@ -311,6 +380,14 @@ class AppConfig:
             use_tls=bool(profile.use_tls),
             server_spki_pin=profile.server_spki_pin.strip(),
             builtin=False,
+            route_all_apps=bool(profile.route_all_apps),
+            enable_chatgpt=bool(profile.enable_chatgpt),
+            enable_claude=bool(profile.enable_claude),
+            enable_instagram=bool(profile.enable_instagram),
+            enable_telegram=bool(profile.enable_telegram),
+            enable_discord_tcp=bool(profile.enable_discord_tcp),
+            enable_books_forums=bool(profile.enable_books_forums),
+            extra_tcp_domains=[str(d).strip().lower() for d in profile.extra_tcp_domains if str(d).strip()],
         )
         for i, existing in enumerate(self.profiles):
             if existing.id == pid:
@@ -320,6 +397,30 @@ class AppConfig:
         self.profiles.append(clean)
         self.sync_active_fields()
         return clean
+
+    def update_active_profile_services(self, patch: dict[str, Any]) -> bool:
+        """Update per-profile service/domain settings on the active profile. Builtin EU is strictly read-only."""
+        p = self.active_profile()
+        if p.builtin or self.is_using_public_helper():
+            return False
+        if "route_all_apps" in patch:
+            p.route_all_apps = bool(patch["route_all_apps"])
+        for attr in (
+            "enable_chatgpt",
+            "enable_claude",
+            "enable_instagram",
+            "enable_telegram",
+            "enable_discord_tcp",
+            "enable_books_forums",
+        ):
+            if attr in patch:
+                setattr(p, attr, bool(patch[attr]))
+        if "extra_tcp_domains" in patch:
+            raw = patch["extra_tcp_domains"]
+            if isinstance(raw, list):
+                p.extra_tcp_domains = [str(d).strip().lower() for d in raw if str(d).strip()]
+        self.sync_active_fields()
+        return True
 
     def delete_profile(self, profile_id: str, fallback_profile_id: str = BUILTIN_EU_PROFILE_ID) -> bool:
         if profile_id == BUILTIN_EU_PROFILE_ID:
@@ -400,21 +501,25 @@ class AppConfig:
         return tuple(dict.fromkeys(out))
 
     def active_public_ai_domains(self) -> tuple[str, ...]:
-        """Domains served by the built-in community EU bridge (respecting service toggles)."""
+        """Fixed domain allowlist served by the built-in community EU bridge (read-only)."""
         out: list[str] = []
-        if self.enable_chatgpt:
-            out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
-        if self.enable_claude:
-            out.extend(SERVICE_DOMAIN_GROUPS["claude"])
-        if self.enable_chatgpt or self.enable_claude:
-            out.extend(SERVICE_DOMAIN_GROUPS["ai_extra"])
-        if self.enable_books_forums:
-            out.extend(SERVICE_DOMAIN_GROUPS["books_forums"])
-            out.append("challenges.cloudflare.com")
-        if self.enable_telegram:
-            out.append("telegra.ph")
+        out.extend(SERVICE_DOMAIN_GROUPS["chatgpt"])
+        out.extend(SERVICE_DOMAIN_GROUPS["claude"])
+        out.extend(SERVICE_DOMAIN_GROUPS["ai_extra"])
+        out.extend(SERVICE_DOMAIN_GROUPS["books_forums"])
+        out.append("challenges.cloudflare.com")
+        out.append("telegra.ph")
+        out.append("youtubei.googleapis.com")
         out.extend(SERVICE_DOMAIN_GROUPS["geo_unblock"])
         return tuple(dict.fromkeys(out))
+
+    def services_summary_text(self) -> str:
+        p = self.active_profile()
+        if p.builtin or self.is_using_public_helper():
+            return f"{p.name} · фиксированный список"
+        if p.route_all_apps:
+            return f"{p.name} · Все сайты и приложения"
+        return f"{p.name} · Группы {p.enabled_service_count()} из 6 · Домены {len(p.extra_tcp_domains)}"
 
 
 def parse_endpoint(raw: str, default_port: int = 8443) -> tuple[str, int] | None:
@@ -652,6 +757,13 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
     profiles: list[ServerProfile] = [make_builtin_eu_profile()]
     active_id = BUILTIN_EU_PROFILE_ID
 
+    legacy_chatgpt = bool(data.get("enable_chatgpt", True))
+    legacy_claude = bool(data.get("enable_claude", True))
+    legacy_ig = bool(data.get("enable_instagram", True))
+    legacy_tg = bool(data.get("enable_telegram", True))
+    legacy_disc = bool(data.get("enable_discord_tcp", True))
+    legacy_books = bool(data.get("enable_books_forums", True))
+
     raw_profiles = data.get("profiles")
     if isinstance(raw_profiles, list) and ver >= 2:
         seen_ids = {BUILTIN_EU_PROFILE_ID}
@@ -664,6 +776,8 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
             if not pid or pid in seen_ids:
                 pid = f"srv_{uuid.uuid4().hex[:8]}"
             seen_ids.add(pid)
+            p_extra_raw = item.get("extra_tcp_domains", extra)
+            p_extra = [str(d).strip().lower() for d in p_extra_raw if str(d).strip()] if isinstance(p_extra_raw, list) else list(extra)
             profiles.append(
                 ServerProfile(
                     id=pid,
@@ -674,6 +788,14 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
                     use_tls=bool(item.get("use_tls", True)),
                     server_spki_pin=str(item.get("server_spki_pin", "")).strip(),
                     builtin=False,
+                    route_all_apps=bool(item.get("route_all_apps", True)),
+                    enable_chatgpt=bool(item.get("enable_chatgpt", legacy_chatgpt)),
+                    enable_claude=bool(item.get("enable_claude", legacy_claude)),
+                    enable_instagram=bool(item.get("enable_instagram", legacy_ig)),
+                    enable_telegram=bool(item.get("enable_telegram", legacy_tg)),
+                    enable_discord_tcp=bool(item.get("enable_discord_tcp", legacy_disc)),
+                    enable_books_forums=bool(item.get("enable_books_forums", legacy_books)),
+                    extra_tcp_domains=p_extra,
                 )
             )
         cand_id = str(data.get("active_profile_id", BUILTIN_EU_PROFILE_ID)).strip()
@@ -696,6 +818,14 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
                 use_tls=saved_tls,
                 server_spki_pin=saved_pin,
                 builtin=False,
+                route_all_apps=bool(data.get("route_all_apps", True)),
+                enable_chatgpt=legacy_chatgpt,
+                enable_claude=legacy_claude,
+                enable_instagram=legacy_ig,
+                enable_telegram=legacy_tg,
+                enable_discord_tcp=legacy_disc,
+                enable_books_forums=legacy_books,
+                extra_tcp_domains=list(extra),
             )
             profiles.append(migrated)
             active_id = migrated.id
@@ -704,12 +834,12 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
 
     cfg = AppConfig(
         mode=mode,
-        enable_chatgpt=bool(data.get("enable_chatgpt", True)),
-        enable_claude=bool(data.get("enable_claude", True)),
-        enable_instagram=bool(data.get("enable_instagram", True)),
-        enable_telegram=bool(data.get("enable_telegram", True)),
-        enable_discord_tcp=bool(data.get("enable_discord_tcp", True)),
-        enable_books_forums=bool(data.get("enable_books_forums", True)),
+        enable_chatgpt=legacy_chatgpt,
+        enable_claude=legacy_claude,
+        enable_instagram=legacy_ig,
+        enable_telegram=legacy_tg,
+        enable_discord_tcp=legacy_disc,
+        enable_books_forums=legacy_books,
         extra_tcp_domains=extra,
         theme=theme,
         config_version=CONFIG_VERSION,
@@ -725,6 +855,7 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
         notify_connect=bool(data.get("notify_connect", True)),
         notify_disconnect=bool(data.get("notify_disconnect", True)),
         notify_mode_change=bool(data.get("notify_mode_change", True)),
+        autostart=bool(data.get("autostart", False)),
         debug_mode=bool(data.get("debug_mode", False)),
     )
     return cfg, did_migrate

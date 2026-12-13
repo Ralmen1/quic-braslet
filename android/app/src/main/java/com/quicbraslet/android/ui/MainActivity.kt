@@ -951,8 +951,15 @@ class MainActivity : AppCompatActivity() {
             "services" -> sheetHost.pushPage(
                 SwissSheetFactory.buildServicesPage(this, cfg, pal) { updated ->
                     saveCfg(updated)
-                    showToast("Настройки сервисов сохранены")
+                    showToast("Настройки профиля «${cfg.activeProfile().name}» сохранены")
                     sheetHost.requestBack()
+                    if (sheetHost.currentPage()?.title == "Настройки") {
+                        sheetHost.replaceTop(
+                            SwissSheetFactory.buildSettingsMenu(this, cfg, pal, currentVersion) { k ->
+                                openSettingsSection(k)
+                            }
+                        )
+                    }
                     refreshUi()
                     if (RuntimeStats.state == RuntimeStats.STATE_ONLINE) {
                         AlertDialog.Builder(this)
