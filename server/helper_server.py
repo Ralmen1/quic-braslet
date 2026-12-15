@@ -126,7 +126,7 @@ class BrasletHelperServer:
         max_quic_sec: float = 15.0,
         quic_ports: tuple[int, ...] = (443,),
         enable_tcp_bridge: bool = True,
-        tcp_ports: tuple[int, ...] = (80, 443),
+        tcp_ports: tuple[int, ...] = (80, 443, 9339),
         allow_domains: tuple[str, ...] = (),
         allow_private_targets: bool = False,
         max_conns: int = 512,
@@ -188,6 +188,15 @@ class BrasletHelperServer:
                 return ip
         return None
 
+    @staticmethod
+    def _enable_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
@@ -206,6 +215,7 @@ class BrasletHelperServer:
 
         self._active_conns += 1
         self._conns_by_ip[peer_ip] = self._conns_by_ip.get(peer_ip, 0) + 1
+        self._enable_tcp_nodelay(writer)
         try:
             raw_line = await asyncio.wait_for(reader.readline(), timeout=8.0)
             if not raw_line:
@@ -297,6 +307,7 @@ class BrasletHelperServer:
 
         try:
             up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, target_port), timeout=8.0)
+            self._enable_tcp_nodelay(up_w)
         except Exception:
             writer.write(b"ERR CONNECT_FAILED\n")
             await asyncio.wait_for(writer.drain(), timeout=3.0)
@@ -526,15 +537,68 @@ def main() -> int:
     ap.add_argument("--max-quic-sec", type=float, default=15.0, help="Max lifetime per QUIC Ignition flow in sec (0 = unlimited)")
     ap.add_argument("--quic-ports", default="443", help="Allowed UDP target ports for QUIC Ignition (default: 443)")
     ap.add_argument("--disable-tcp-bridge", action="store_true", help="Disable TCP SNI bridge (QUIC-Braslet Ignition only)")
-    ap.add_argument("--tcp-ports", default="80,443", help="Allowed TCP target ports for bridge (default: 80,443)")
+    ap.add_argument("--tcp-ports", default="80,443,9339", help="Allowed TCP target ports for bridge (default: 80,443,9339)")
     ap.add_argument("--allow-domains", default="", help="Optional comma-separated domain allowlist for TCP bridge")
     ap.add_argument("--max-conns", type=int, default=512, help="Global max concurrent connections (default: 512)")
     ap.add_argument("--max-conns-per-ip", type=int, default=64, help="Max concurrent connections per client IP (default: 64)")
+    ap.add_argument("--print-uri", default="", metavar="PUBLIC_HOST", help="Print a quicbraslet://v1 subscription link for PUBLIC_HOST (with SPKI pin) and exit")
+    ap.add_argument("--uri-name", default="My Server", help="Profile display name for --print-uri")
+    ap.add_argument("--qr", action="store_true", help="Also print a scannable Unicode QR code alongside --print-uri")
     args = ap.parse_args()
 
     if not args.token or len(args.token) < 8:
         print("ERROR: Provide a strong --token (at least 8 chars) or set BRASLET_TOKEN.", file=sys.stderr)
         return 2
+
+    if args.print_uri:
+        import hashlib
+        import urllib.parse
+        pin_hex = ""
+        if not args.no_tls:
+            cert_path, _ = ensure_self_signed_cert(Path(args.cert), Path(args.key))
+            try:
+                from cryptography import x509 as _x509
+                from cryptography.hazmat.primitives import serialization as _ser
+                cert_obj = _x509.load_pem_x509_certificate(cert_path.read_bytes())
+                spki = cert_obj.public_key().public_bytes(
+                    _ser.Encoding.DER, _ser.PublicFormat.SubjectPublicKeyInfo
+                )
+                pin_hex = hashlib.sha256(spki).hexdigest()
+            except Exception:
+                pin_hex = ""
+        pub_host = args.print_uri.strip()
+        ep = pub_host if ":" in pub_host else f"{pub_host}:{args.port}"
+        q_items = [("eu", ep), ("token", args.token.strip())]
+        if args.uri_name.strip():
+            q_items.append(("name", args.uri_name.strip()[:40]))
+        q_items.append(("tls", "0" if args.no_tls else "1"))
+        if pin_hex:
+            q_items.append(("pin", pin_hex))
+        uri = f"quicbraslet://v1?{urllib.parse.urlencode(q_items, quote_via=urllib.parse.quote)}"
+        print(uri)
+        if args.qr:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+                from src.qr_code import encode_qr_matrix
+                mat = encode_qr_matrix(uri)
+                q = 2
+                n = len(mat)
+                grid = [[False] * (n + 2 * q) for _ in range(n + 2 * q)]
+                for r in range(n):
+                    for c in range(n):
+                        grid[r + q][c + q] = mat[r][c]
+                print()
+                for r in range(0, len(grid), 2):
+                    top = grid[r]
+                    bot = grid[r + 1] if r + 1 < len(grid) else [False] * len(top)
+                    line = []
+                    for a, b in zip(top, bot):
+                        # Inverted half-blocks on dark terminals: light module = white block, dark module = space
+                        line.append(" " if (a and b) else ("▄" if a else ("▀" if b else "█")))
+                    print("".join(line))
+            except Exception as exc:
+                print(f"(QR render skipped: {exc})", file=sys.stderr)
+        return 0
 
     try:
         asyncio.run(run_server(args))

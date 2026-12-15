@@ -1,30 +1,40 @@
 package com.quicbraslet.android.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.DomainRouter
 import com.quicbraslet.android.core.HelperRelayClient
 import com.quicbraslet.android.core.LogCategory
+import com.quicbraslet.android.core.QrCodeEncoder
 import com.quicbraslet.android.core.RingPhaseController
 import com.quicbraslet.android.core.RuntimeStats
 import com.quicbraslet.android.core.ServerProfile
@@ -46,16 +56,29 @@ interface SheetPage {
 class SheetHostController(
     private val context: Context,
     private val onClosed: () -> Unit,
+    private val onOpenStateChanged: ((Boolean) -> Unit)? = null,
 ) {
+    private enum class NavDir { OPEN, FORWARD, BACK, REPLACE }
+
     val overlayRoot: FrameLayout
     private val backdrop: View
     private val card: LinearLayout
     private val btnBack: SwissIconView
     private val lblTitle: TextView
     private val btnClose: SwissIconView
-    private val scroll: ScrollView
+    private val pageStage: FrameLayout
+    private var activeScroll: ScrollView? = null
+    private val outgoingViews = ArrayList<View>()
     private val stack = ArrayList<SheetPage>()
     private var pal: UiPalette = uiPaletteFor(BrasletConfig.THEME_DARK, "emerald")
+    private var maxScrollPx: Int = (context.resources.displayMetrics.heightPixels * 0.72f).toInt().coerceAtLeast(context.dp(220))
+    private var sheetAnimGen: Int = 0
+    private var pageAnimGen: Int = 0
+    private var backAnimGen: Int = 0
+    private var isClosing: Boolean = false
+    private var heightAnim: ValueAnimator? = null
+    private var lastNavDir: NavDir = NavDir.OPEN
+    private var lastNavTimeMs: Long = 0L
 
     init {
         overlayRoot = FrameLayout(context).apply {
@@ -74,14 +97,19 @@ class SheetHostController(
         }
         overlayRoot.addView(backdrop)
 
+        val isWideScreen = context.resources.configuration.smallestScreenWidthDp >= 600 ||
+            context.resources.configuration.screenWidthDp >= 640
+        val cardWidthPx = if (isWideScreen) context.dp(540) else FrameLayout.LayoutParams.MATCH_PARENT
         card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(context.dp(16), context.dp(14), context.dp(16), context.dp(16))
             isClickable = true
+            clipChildren = true
+            clipToPadding = true
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
+                cardWidthPx,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             )
         }
 
@@ -97,6 +125,7 @@ class SheetHostController(
             layoutParams = LinearLayout.LayoutParams(context.dp(34), context.dp(34)).apply { marginEnd = context.dp(10) }
             contentDescription = "Назад"
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.88f)
             setOnClickListener { requestBack() }
         }
@@ -111,6 +140,7 @@ class SheetHostController(
             layoutParams = LinearLayout.LayoutParams(context.dp(34), context.dp(34))
             contentDescription = "Закрыть"
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.88f)
             setOnClickListener { requestClose() }
         }
@@ -119,36 +149,28 @@ class SheetHostController(
         hdr.addView(btnClose)
         card.addView(hdr)
 
-        scroll = ScrollView(context).apply {
-            isFillViewport = false
+        pageStage = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        card.addView(scroll)
+        card.addView(pageStage)
         overlayRoot.addView(card)
         applyPalette(pal)
     }
 
-    fun isOpen(): Boolean = overlayRoot.visibility == View.VISIBLE && stack.isNotEmpty()
+    fun isOpen(): Boolean = overlayRoot.visibility == View.VISIBLE && !isClosing && stack.isNotEmpty()
 
     fun currentPage(): SheetPage? = stack.lastOrNull()
 
     fun applyBottomInset(bottomPx: Int, maxHeightPx: Int) {
         card.setPadding(context.dp(16), context.dp(14), context.dp(16), context.dp(16) + bottomPx)
-        val lp = scroll.layoutParams
-        val maxScroll = (maxHeightPx * 0.72f).toInt().coerceAtLeast(context.dp(220))
-        if (lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
-            scroll.layoutParams = lp
-        }
-        scroll.post {
-            if (scroll.height > maxScroll) {
-                scroll.layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, maxScroll
-                )
-            }
+        maxScrollPx = (maxHeightPx * 0.72f).toInt().coerceAtLeast(context.dp(220))
+        if (isOpen() && heightAnim?.isRunning != true) {
+            settleStageHeight(animate = false)
         }
     }
 
@@ -167,18 +189,55 @@ class SheetHostController(
     }
 
     fun openRoot(page: SheetPage) {
-        clearStack()
-        pushPage(page)
-        overlayRoot.visibility = View.VISIBLE
-        card.translationY = context.dp(40).toFloat()
-        card.alpha = 0f
-        card.animate().translationY(0f).alpha(1f).setDuration(190L).start()
+        val wasVisible = overlayRoot.visibility == View.VISIBLE
+        val wasClosing = isClosing
+        sheetAnimGen++
+        isClosing = false
+        backdrop.animate().cancel()
+        card.animate().cancel()
+        clearStackViewsOnly()
+        stack.add(page)
+        onOpenStateChanged?.invoke(true)
+        mountTop(if (wasVisible && !wasClosing) NavDir.REPLACE else NavDir.OPEN)
+
+        if (isReducedMotionEnabled(context)) {
+            overlayRoot.visibility = View.VISIBLE
+            backdrop.alpha = 1f
+            card.alpha = 1f
+            card.translationY = 0f
+            return
+        }
+
+        if (!wasVisible) {
+            backdrop.alpha = 0f
+            card.alpha = 0f
+            card.translationY = context.dp(92).toFloat()
+            overlayRoot.visibility = View.VISIBLE
+        }
+        val myGen = sheetAnimGen
+        card.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        backdrop.animate()
+            .alpha(1f)
+            .setDuration(240L)
+            .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+            .start()
+        card.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(280L)
+            .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+            .withEndAction {
+                if (sheetAnimGen == myGen) {
+                    card.setLayerType(View.LAYER_TYPE_NONE, null)
+                }
+            }
+            .start()
     }
 
     fun pushPage(page: SheetPage) {
         currentPage()?.onLeaving()
         stack.add(page)
-        mountTop()
+        mountTop(NavDir.FORWARD)
     }
 
     fun replaceTop(page: SheetPage) {
@@ -186,24 +245,232 @@ class SheetHostController(
             stack.removeAt(stack.size - 1).onLeaving()
         }
         stack.add(page)
-        mountTop()
+        val now = SystemClock.uptimeMillis()
+        val dir = if (lastNavDir == NavDir.BACK && now - lastNavTimeMs < 90L) NavDir.BACK else NavDir.REPLACE
+        mountTop(dir)
     }
 
-    private fun mountTop() {
-        val top = currentPage()
-        if (top == null) {
-            forceClose()
+    private fun cleanupOutgoing() {
+        for (v in outgoingViews) {
+            v.animate().cancel()
+            v.setLayerType(View.LAYER_TYPE_NONE, null)
+            pageStage.removeView(v)
+        }
+        outgoingViews.clear()
+    }
+
+    private fun updateBackButton(show: Boolean, animate: Boolean) {
+        backAnimGen++
+        val myGen = backAnimGen
+        btnBack.animate().cancel()
+        if (!animate || isReducedMotionEnabled(context)) {
+            btnBack.alpha = 1f
+            btnBack.scaleX = 1f
+            btnBack.scaleY = 1f
+            btnBack.translationX = 0f
+            btnBack.visibility = if (show) View.VISIBLE else View.GONE
             return
         }
-        lblTitle.text = top.title
-        btnBack.visibility = if (stack.size > 1 || top.showBack) View.VISIBLE else View.GONE
-        scroll.removeAllViews()
-        scroll.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        scroll.addView(top.view)
-        scroll.scrollTo(0, 0)
+        if (show) {
+            if (btnBack.visibility != View.VISIBLE) {
+                btnBack.alpha = 0f
+                btnBack.scaleX = 0.82f
+                btnBack.scaleY = 0.82f
+                btnBack.translationX = -context.dp(8).toFloat()
+                btnBack.visibility = View.VISIBLE
+            }
+            btnBack.animate()
+                .alpha(1f).scaleX(1f).scaleY(1f).translationX(0f)
+                .setDuration(200L)
+                .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+                .start()
+        } else if (btnBack.visibility == View.VISIBLE) {
+            btnBack.animate()
+                .alpha(0f).scaleX(0.82f).scaleY(0.82f).translationX(-context.dp(6).toFloat())
+                .setDuration(140L)
+                .setInterpolator(SwissMotion.EASE_IN_OUT)
+                .withEndAction {
+                    if (backAnimGen == myGen) {
+                        btnBack.visibility = View.GONE
+                        btnBack.alpha = 1f
+                        btnBack.scaleX = 1f
+                        btnBack.scaleY = 1f
+                        btnBack.translationX = 0f
+                    }
+                }
+                .start()
+        }
+    }
+
+    private fun updateTitleText(newTitle: String, dir: NavDir) {
+        val prevTitle = lblTitle.text?.toString() ?: ""
+        lblTitle.text = newTitle
+        if (dir == NavDir.OPEN || prevTitle == newTitle || isReducedMotionEnabled(context)) {
+            lblTitle.animate().cancel()
+            lblTitle.alpha = 1f
+            lblTitle.translationX = 0f
+            return
+        }
+        lblTitle.animate().cancel()
+        val dx = when (dir) {
+            NavDir.FORWARD -> context.dp(12).toFloat()
+            NavDir.BACK -> -context.dp(12).toFloat()
+            else -> 0f
+        }
+        lblTitle.alpha = 0.25f
+        lblTitle.translationX = dx
+        lblTitle.animate()
+            .alpha(1f).translationX(0f)
+            .setDuration(200L)
+            .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+            .start()
+    }
+
+    private fun settleStageHeight(animate: Boolean) {
+        val sv = activeScroll ?: return
+        val fallbackW = card.layoutParams.width.takeIf { it > 0 }
+            ?: context.resources.displayMetrics.widthPixels
+        val innerW = (card.width - card.paddingLeft - card.paddingRight)
+            .takeIf { it > 0 }
+            ?: (fallbackW - context.dp(32)).coerceAtLeast(context.dp(240))
+        val wSpec = View.MeasureSpec.makeMeasureSpec(innerW, View.MeasureSpec.EXACTLY)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        val child = sv.getChildAt(0)
+        child?.measure(wSpec, hSpec)
+        val desired = (child?.measuredHeight ?: 0).coerceAtLeast(context.dp(60))
+        val targetH = desired.coerceAtMost(maxScrollPx)
+        val clamped = desired > maxScrollPx
+
+        heightAnim?.cancel()
+        val startH = pageStage.height
+        if (!animate || startH <= 0 || startH == targetH || isReducedMotionEnabled(context)) {
+            val lp = pageStage.layoutParams
+            lp.height = if (clamped) maxScrollPx else ViewGroup.LayoutParams.WRAP_CONTENT
+            pageStage.layoutParams = lp
+            return
+        }
+        val myGen = pageAnimGen
+        pageStage.layoutParams = pageStage.layoutParams.apply { height = startH }
+        heightAnim = ValueAnimator.ofInt(startH, targetH).apply {
+            duration = 230L
+            interpolator = SwissMotion.EASE_OUT_EXPO
+            addUpdateListener { a ->
+                val lp = pageStage.layoutParams
+                lp.height = a.animatedValue as Int
+                pageStage.layoutParams = lp
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (pageAnimGen == myGen && heightAnim === animation) {
+                        val lp = pageStage.layoutParams
+                        lp.height = if (clamped) maxScrollPx else ViewGroup.LayoutParams.WRAP_CONTENT
+                        pageStage.layoutParams = lp
+                        heightAnim = null
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    private fun mountTop(dir: NavDir) {
+        val top = currentPage()
+        if (top == null) {
+            forceClose(animate = true)
+            return
+        }
+        lastNavDir = dir
+        lastNavTimeMs = SystemClock.uptimeMillis()
+        pageAnimGen++
+        val myGen = pageAnimGen
+
+        val wantBack = stack.size > 1 || top.showBack
+        updateBackButton(wantBack, animate = dir != NavDir.OPEN)
+        updateTitleText(top.title, dir)
+
+        cleanupOutgoing()
+        val prevScroll = activeScroll
+
+        // Detach top.view safely if it was previously mounted (e.g. popping back to an existing stack page)
+        (top.view.parent as? ViewGroup)?.removeView(top.view)
+        val newScroll = ScrollView(context).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(top.view)
+        }
+        activeScroll = newScroll
+        pageStage.addView(newScroll)
+        newScroll.scrollTo(0, 0)
+
+        val reduced = isReducedMotionEnabled(context)
+        if (dir == NavDir.OPEN || prevScroll == null || reduced) {
+            if (prevScroll != null) {
+                prevScroll.animate().cancel()
+                pageStage.removeView(prevScroll)
+            }
+            settleStageHeight(animate = false)
+            return
+        }
+
+        outgoingViews.add(prevScroll)
+        val slideInX = when (dir) {
+            NavDir.FORWARD -> context.dp(34).toFloat()
+            NavDir.BACK -> -context.dp(28).toFloat()
+            else -> 0f
+        }
+        val slideOutX = when (dir) {
+            NavDir.FORWARD -> -context.dp(22).toFloat()
+            NavDir.BACK -> context.dp(34).toFloat()
+            else -> 0f
+        }
+
+        prevScroll.animate().cancel()
+        prevScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        prevScroll.animate()
+            .translationX(slideOutX)
+            .alpha(0f)
+            .setDuration(170L)
+            .setInterpolator(SwissMotion.EASE_IN_OUT)
+            .withEndAction {
+                prevScroll.setLayerType(View.LAYER_TYPE_NONE, null)
+                pageStage.removeView(prevScroll)
+                outgoingViews.remove(prevScroll)
+            }
+            .start()
+
+        newScroll.translationX = slideInX
+        newScroll.alpha = if (dir == NavDir.REPLACE) 0.35f else 0f
+        if (dir == NavDir.REPLACE) {
+            newScroll.scaleX = 0.985f
+            newScroll.scaleY = 0.985f
+        }
+        newScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        newScroll.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(if (dir == NavDir.REPLACE) 185L else 240L)
+            .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+            .withEndAction {
+                if (pageAnimGen == myGen) {
+                    newScroll.setLayerType(View.LAYER_TYPE_NONE, null)
+                }
+            }
+            .start()
+
+        settleStageHeight(animate = true)
+        if (!card.isInTouchMode) {
+            newScroll.post {
+                if (activeScroll === newScroll) {
+                    if (!newScroll.requestFocus()) btnClose.requestFocus()
+                }
+            }
+        }
     }
 
     private fun confirmDiscardIfDirty(onProceed: () -> Unit) {
@@ -212,37 +479,91 @@ class SheetHostController(
             onProceed()
             return
         }
-        AlertDialog.Builder(context)
-            .setTitle("Несохранённые изменения")
-            .setMessage("Есть несохранённые изменения. Закрыть без сохранения?")
-            .setNegativeButton("Остаться", null)
-            .setPositiveButton("Закрыть") { _, _ -> onProceed() }
-            .show()
+        SwissMotion.showAnimated(
+            AlertDialog.Builder(context)
+                .setTitle("Несохранённые изменения")
+                .setMessage("Есть несохранённые изменения. Закрыть без сохранения?")
+                .setNegativeButton("Остаться", null)
+                .setPositiveButton("Закрыть") { _, _ -> onProceed() }
+        )
     }
 
     fun requestBack() {
         confirmDiscardIfDirty {
             if (stack.size > 1) {
                 stack.removeAt(stack.size - 1).onLeaving()
-                mountTop()
+                mountTop(NavDir.BACK)
             } else {
-                forceClose()
+                forceClose(animate = true)
             }
         }
     }
 
     fun requestClose() {
-        confirmDiscardIfDirty { forceClose() }
+        confirmDiscardIfDirty { forceClose(animate = true) }
     }
 
-    fun forceClose() {
-        clearStack()
-        overlayRoot.visibility = View.GONE
-        onClosed()
+    fun forceClose(animate: Boolean = true) {
+        if (overlayRoot.visibility != View.VISIBLE) {
+            clearStackViewsOnly()
+            return
+        }
+        if (!animate || isReducedMotionEnabled(context)) {
+            sheetAnimGen++
+            isClosing = false
+            backdrop.animate().cancel()
+            card.animate().cancel()
+            card.setLayerType(View.LAYER_TYPE_NONE, null)
+            clearStackViewsOnly()
+            overlayRoot.visibility = View.GONE
+            backdrop.alpha = 1f
+            card.alpha = 1f
+            card.translationY = 0f
+            onOpenStateChanged?.invoke(false)
+            onClosed()
+            return
+        }
+        if (isClosing) return
+        isClosing = true
+        onOpenStateChanged?.invoke(false)
+        sheetAnimGen++
+        val myGen = sheetAnimGen
+        backdrop.animate().cancel()
+        card.animate().cancel()
+        heightAnim?.cancel()
+        card.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        backdrop.animate()
+            .alpha(0f)
+            .setDuration(190L)
+            .setInterpolator(SwissMotion.EASE_IN_OUT)
+            .start()
+        card.animate()
+            .translationY(context.dp(76).toFloat())
+            .alpha(0f)
+            .setDuration(195L)
+            .setInterpolator(SwissMotion.EASE_IN_OUT)
+            .withEndAction {
+                if (sheetAnimGen == myGen) {
+                    card.setLayerType(View.LAYER_TYPE_NONE, null)
+                    clearStackViewsOnly()
+                    overlayRoot.visibility = View.GONE
+                    backdrop.alpha = 1f
+                    card.alpha = 1f
+                    card.translationY = 0f
+                    isClosing = false
+                    onClosed()
+                }
+            }
+            .start()
     }
 
-    private fun clearStack() {
-        scroll.removeAllViews()
+    private fun clearStackViewsOnly() {
+        heightAnim?.cancel()
+        heightAnim = null
+        cleanupOutgoing()
+        activeScroll?.animate()?.cancel()
+        activeScroll = null
+        pageStage.removeAllViews()
         while (stack.isNotEmpty()) {
             stack.removeAt(stack.size - 1).onLeaving()
         }
@@ -264,6 +585,8 @@ object SwissSheetFactory {
         setTextColor(Color.parseColor(pal.primaryText))
         background = ctx.roundedBg(pal.primaryBg, null, 11, 0)
         setPadding(ctx.dp(12), ctx.dp(11), ctx.dp(12), ctx.dp(11))
+        isClickable = true
+        isFocusable = true
         attachPressAnimation(this, 0.95f)
     }
 
@@ -275,6 +598,8 @@ object SwissSheetFactory {
         setTextColor(Color.parseColor(pal.text))
         background = ctx.roundedBg(pal.surfaceAlt, pal.border, 11)
         setPadding(ctx.dp(12), ctx.dp(11), ctx.dp(12), ctx.dp(11))
+        isClickable = true
+        isFocusable = true
         attachPressAnimation(this, 0.95f)
     }
 
@@ -300,6 +625,8 @@ object SwissSheetFactory {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, ctx.dp(11), 0, ctx.dp(11))
             isClickable = true
+            isFocusable = true
+            attachPressAnimation(this, 0.985f)
         }
         val tv = TextView(ctx).apply {
             text = title
@@ -331,7 +658,7 @@ object SwissSheetFactory {
             Triple("servers", "server", "Серверы" to "${prof.name} · $tlsLbl"),
             Triple("services", "services", "Сервисы и домены" to cfg.servicesSummaryText()),
             Triple("ring", "ring", "Кольцо" to "Цвет, толщина, скорость"),
-            Triple("display", "display", "Главный экран" to "Тема, таймер, показатели"),
+            Triple("display", "display", "Главный экран" to "Тема, таймер, плитка"),
             Triple("alerts", "bell", "Уведомления" to "Сеанс и смена режима"),
             Triple("about", "info", "О приложении" to "v$currentVersion · Проверка обновлений"),
         )
@@ -342,6 +669,7 @@ object SwissSheetFactory {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(ctx.dp(4), ctx.dp(11), ctx.dp(4), ctx.dp(11))
                 isClickable = true
+                isFocusable = true
                 attachPressAnimation(this, 0.98f)
                 setOnClickListener { onOpenSection(key) }
             }
@@ -382,6 +710,78 @@ object SwissSheetFactory {
         }
     }
 
+    fun renderQrBitmap(text: String, targetPx: Int = 640): Bitmap {
+        val mat = QrCodeEncoder.encode(text)
+        val n = mat.size
+        val quiet = 4
+        val total = n + quiet * 2
+        val scale = (targetPx / total).coerceAtLeast(4)
+        val bmpSize = total * scale
+        val pixels = IntArray(bmpSize * bmpSize) { Color.WHITE }
+        for (r in 0 until n) {
+            val row = mat[r]
+            for (c in 0 until n) {
+                if (!row[c]) continue
+                val y0 = (r + quiet) * scale
+                val x0 = (c + quiet) * scale
+                for (dy in 0 until scale) {
+                    val off = (y0 + dy) * bmpSize + x0
+                    for (dx in 0 until scale) {
+                        pixels[off + dx] = Color.BLACK
+                    }
+                }
+            }
+        }
+        return Bitmap.createBitmap(pixels, bmpSize, bmpSize, Bitmap.Config.ARGB_8888)
+    }
+
+    fun showProfileQrDialog(ctx: Context, pal: UiPalette, profile: ServerProfile) {
+        val uri = try {
+            profile.toShareUri()
+        } catch (e: Exception) {
+            Toast.makeText(ctx, e.message ?: "Не удалось собрать ссылку", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(ctx.dp(20), ctx.dp(16), ctx.dp(20), ctx.dp(8))
+        }
+        val qrBmp = try {
+            renderQrBitmap(uri, ctx.dp(230))
+        } catch (_: Exception) {
+            null
+        }
+        if (qrBmp != null) {
+            val iv = ImageView(ctx).apply {
+                setImageBitmap(qrBmp)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(ctx.dp(228), ctx.dp(228)).apply {
+                    bottomMargin = ctx.dp(12)
+                }
+            }
+            box.addView(iv)
+        }
+        val hint = TextView(ctx).apply {
+            text = "Отсканируй камерой телефона или скопируй ссылку для вставки на ПК / другом устройстве."
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 12f
+            gravity = Gravity.CENTER
+        }
+        box.addView(hint)
+        SwissMotion.showAnimated(
+            AlertDialog.Builder(ctx)
+                .setTitle("QR-код · ${profile.name}")
+                .setView(box)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Копировать ссылку") { _, _ ->
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("QuicBraslet Profile", uri))
+                    Toast.makeText(ctx, "Ссылка quicbraslet:// скопирована", Toast.LENGTH_SHORT).show()
+                }
+        )
+    }
+
     fun buildServersPage(
         ctx: Context,
         handler: Handler,
@@ -392,6 +792,7 @@ object SwissSheetFactory {
         onAdd: () -> Unit,
         onEdit: (String) -> Unit,
         onApply: (String) -> Unit,
+        onQuickPaste: ((ServerProfile) -> Unit)? = null,
     ): SheetPage {
         var selectedId = cfg.activeProfileId
         val probeReqId = AtomicInteger(0)
@@ -412,14 +813,30 @@ object SwissSheetFactory {
             setTypeface(null, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val btnPasteSub = TextView(ctx).apply {
+            text = "Вставить"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(pal.text))
+            background = ctx.roundedBg(pal.surfaceAlt, pal.border, 10)
+            setPadding(ctx.dp(10), ctx.dp(7), ctx.dp(10), ctx.dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = ctx.dp(6) }
+            visibility = if (onQuickPaste != null) View.VISIBLE else View.GONE
+            isClickable = true
+            isFocusable = true
+            attachPressAnimation(this, 0.92f)
+        }
         val btnAdd = SwissIconView(ctx, "plus").apply {
             layoutParams = LinearLayout.LayoutParams(ctx.dp(34), ctx.dp(34))
-            contentDescription = "Добавить профиль"
+            contentDescription = "Добавить сервер по ссылке"
             isClickable = true
+            isFocusable = true
             setIconStyle(ctx.roundedBg(pal.surfaceAlt, pal.border, 10), pal.text, "plus")
             attachPressAnimation(this, 0.88f)
         }
-        topRow.addView(lblHdr); topRow.addView(btnAdd)
+        topRow.addView(lblHdr); topRow.addView(btnPasteSub); topRow.addView(btnAdd)
         root.addView(topRow)
 
         val listWrap = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -457,7 +874,7 @@ object SwissSheetFactory {
 
         val cardViews = ArrayList<Triple<String, LinearLayout, View>>()
 
-        fun updateSelectionUi() {
+        fun updateSelectionUi(animate: Boolean = false) {
             for ((pid, card, dot) in cardViews) {
                 val sel = pid == selectedId
                 card.background = ctx.roundedBg(if (sel) pal.surfaceAlt else pal.inputBg, if (sel) pal.accent else pal.border, 13)
@@ -466,13 +883,24 @@ object SwissSheetFactory {
                     setColor(if (sel) Color.parseColor(pal.accent) else Color.TRANSPARENT)
                     setStroke(ctx.dp(2), Color.parseColor(if (sel) pal.accent else pal.muted))
                 }
+                if (animate && sel && !isReducedMotionEnabled(ctx)) {
+                    dot.scaleX = 0.72f
+                    dot.scaleY = 0.72f
+                    SwissMotion.animateScale(dot, 1f, 220L, SwissMotion.EASE_OUT_BACK)
+                }
             }
             val prof = cfg.getProfile(selectedId)
             val sameSaved = selectedId == cfg.activeProfileId
             val sameRunning = runningProfileId == null || runningProfileId == selectedId
             val canApply = prof != null && prof.isValid() && !(sameSaved && sameRunning)
             btnApply.isEnabled = canApply
-            btnApply.alpha = if (canApply) 1f else 0.45f
+            val targetAlpha = if (canApply) 1f else 0.45f
+            if (animate && !isReducedMotionEnabled(ctx)) {
+                btnApply.animate().cancel()
+                btnApply.animate().alpha(targetAlpha).setDuration(170L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
+            } else {
+                btnApply.alpha = targetAlpha
+            }
             btnApply.text = if (sameSaved && sameRunning) "Выбран" else "Применить"
         }
 
@@ -482,6 +910,8 @@ object SwissSheetFactory {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(ctx.dp(12), ctx.dp(11), ctx.dp(10), ctx.dp(11))
                 isClickable = true
+                isFocusable = true
+                attachPressAnimation(this, 0.975f)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = ctx.dp(8) }
@@ -521,6 +951,7 @@ object SwissSheetFactory {
                     layoutParams = LinearLayout.LayoutParams(ctx.dp(32), ctx.dp(32))
                     contentDescription = "Редактировать ${prof.name}"
                     isClickable = true
+                    isFocusable = true
                     setIconStyle(ctx.roundedBg(pal.surface, pal.border, 9), pal.muted, "edit")
                     attachPressAnimation(this, 0.88f)
                     setOnClickListener {
@@ -536,7 +967,7 @@ object SwissSheetFactory {
                     selectedId = prof.id
                     lblStatus.text = if (prof.builtin) "Встроенный EU-профиль защищён SPKI-пиннингом TLS." else ""
                     lblStatus.setTextColor(Color.parseColor(pal.muted))
-                    updateSelectionUi()
+                    updateSelectionUi(animate = true)
                 }
             }
             listWrap.addView(card)
@@ -544,6 +975,28 @@ object SwissSheetFactory {
         }
         updateSelectionUi()
 
+        btnPasteSub.setOnClickListener {
+            cancelProbe()
+            val cb = onQuickPaste ?: return@setOnClickListener
+            val clipTxt = try {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            if (clipTxt.isEmpty()) {
+                lblStatus.setTextColor(Color.parseColor(pal.warn))
+                lblStatus.text = "Буфер обмена пуст. Скопируй ссылку quicbraslet:// или нажми +."
+                return@setOnClickListener
+            }
+            val (prof, err) = BrasletConfig.parseProfileUri(clipTxt)
+            if (prof == null) {
+                lblStatus.setTextColor(Color.parseColor(pal.danger))
+                lblStatus.text = err
+                return@setOnClickListener
+            }
+            cb(prof)
+        }
         btnAdd.setOnClickListener {
             cancelProbe()
             onAdd()
@@ -563,7 +1016,7 @@ object SwissSheetFactory {
             val ep = DomainRouter.parseEndpoint(prof.euEndpoint)
             if (ep == null || !prof.isValid()) {
                 lblStatus.setTextColor(Color.parseColor(pal.danger))
-                lblStatus.text = "Профиль заполнен некорректно — открой редактирование."
+                lblStatus.text = "Профиль заполнен некорректно: открой редактирование."
                 return@setOnClickListener
             }
             val myId = probeReqId.incrementAndGet()
@@ -605,14 +1058,21 @@ object SwissSheetFactory {
         onDeleted: (String) -> Unit,
     ): SheetPage {
         val initName = editing?.name ?: ""
-        val initEu = editing?.euEndpoint ?: ""
-        val initMsk = editing?.mskEndpoint ?: ""
-        val initTls = editing?.useTls ?: true
-        val existingTok = editing?.token ?: ""
-        var tokenVisible = false
+        var uriVisible = false
         var savedClean = false
         val probeReqId = AtomicInteger(0)
         var activeCancel: AtomicBoolean? = null
+
+        var clipInitial = ""
+        if (editing == null) {
+            try {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipTxt = cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+                if (clipTxt.startsWith("${BrasletConfig.PROFILE_URI_SCHEME}://", ignoreCase = true)) {
+                    clipInitial = clipTxt
+                }
+            } catch (_: Throwable) {}
+        }
 
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val errViews = LinkedHashMap<String, TextView>()
@@ -634,39 +1094,81 @@ object SwissSheetFactory {
             root.addView(lbl); root.addView(inputView); root.addView(err)
         }
 
-        val inName = makeInput(ctx, pal, initName, "Например, Дом или Берлин")
-        val inEu = makeInput(ctx, pal, initEu, "helper.example.org:8443")
-        val inMsk = makeInput(ctx, pal, initMsk, "anycast.example.org:8443 (опционально)")
-        val inTok = makeInput(
-            ctx, pal, "",
-            if (editing != null) "Оставь пустым, чтобы сохранить текущий" else "От 8 символов без пробелов",
+        val lblSummary = TextView(ctx).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor(pal.muted))
+            background = ctx.roundedBg(pal.inputBg, pal.border, 11)
+            setPadding(ctx.dp(12), ctx.dp(10), ctx.dp(12), ctx.dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(4) }
+        }
+        fun formatSummary(p: ServerProfile): String {
+            val sec = buildString {
+                append(if (p.effectiveUseTls()) "TLS" else "TCP")
+                if (p.serverSpkiPin.isNotEmpty()) append(" + SPKI-пин")
+            }
+            val mskPart = if (p.mskEndpoint.isNotBlank()) "\nДоп. сервер: ${p.mskEndpoint}" else ""
+            return "Адрес: ${p.euEndpoint}$mskPart\nЗащита: $sec"
+        }
+        if (editing != null) {
+            lblSummary.text = formatSummary(editing)
+            lblSummary.visibility = View.VISIBLE
+        } else {
+            lblSummary.visibility = View.GONE
+        }
+        root.addView(lblSummary)
+
+        val inUri = makeInput(
+            ctx, pal, clipInitial,
+            if (editing != null) "Оставь пустым, чтобы сохранить текущую" else "quicbraslet://v1?eu=...&token=...",
             password = true
         ).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ctx.dp(6) }
         }
+        val btnPaste = TextView(ctx).apply {
+            text = "Вставить"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(pal.text))
+            background = ctx.roundedBg(pal.surfaceAlt, pal.border, 10)
+            setPadding(ctx.dp(9), ctx.dp(9), ctx.dp(9), ctx.dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = ctx.dp(6) }
+            isClickable = true
+            isFocusable = true
+            attachPressAnimation(this, 0.92f)
+        }
         val btnEye = SwissIconView(ctx, "eye").apply {
             layoutParams = LinearLayout.LayoutParams(ctx.dp(38), ctx.dp(38))
-            contentDescription = "Показать или скрыть токен"
+            contentDescription = "Показать или скрыть ссылку"
             isClickable = true
+            isFocusable = true
             setIconStyle(ctx.roundedBg(pal.surfaceAlt, pal.border, 10), pal.muted, "eye")
             attachPressAnimation(this, 0.90f)
         }
-        val tokWrap = LinearLayout(ctx).apply {
+        val uriWrap = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(inTok); addView(btnEye)
+            addView(inUri); addView(btnPaste); addView(btnEye)
         }
 
-        addField("Название профиля", "name", inName)
-        addField("Основной сервер", "euEndpoint", inEu)
-        addField("Доп. сервер (Google Anycast, опционально)", "mskEndpoint", inMsk)
-        addField("Токен доступа", "token", tokWrap)
+        val inName = makeInput(
+            ctx, pal, initName,
+            if (editing != null) "Название сервера" else "Из ссылки (можно изменить)"
+        )
 
-        root.addView(divider(ctx, pal).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(8)
-        })
-        val (tlsRow, swTls) = makeSwitchRow(ctx, pal, "Шифрование TLS", initTls)
-        root.addView(tlsRow)
+        addField(if (editing != null) "Обновить ссылку-подписку" else "Ссылка-подписка от сервера", "uri", uriWrap)
+        addField("Название профиля", "name", inName)
+
+        val lblHint = TextView(ctx).apply {
+            text = "Ссылку выдаёт сервер (helper_server.py --print-uri). Можно также отсканировать QR-код камерой телефона."
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(ctx.dp(2), ctx.dp(6), ctx.dp(2), ctx.dp(4))
+        }
+        root.addView(lblHint)
 
         val lblProbe = TextView(ctx).apply {
             textSize = 12f
@@ -683,21 +1185,23 @@ object SwissSheetFactory {
                 layoutParams = LinearLayout.LayoutParams(ctx.dp(42), ctx.dp(42)).apply { marginEnd = ctx.dp(8) }
                 contentDescription = "Удалить профиль"
                 isClickable = true
+                isFocusable = true
                 setIconStyle(ctx.roundedBg(pal.surfaceAlt, pal.border, 11), pal.danger, "trash")
                 attachPressAnimation(this, 0.90f)
                 setOnClickListener {
                     val extra = if (cfg.activeProfileId == editing.id) "\nАктивный профиль переключится на «Встроенный EU»." else ""
-                    AlertDialog.Builder(ctx)
-                        .setTitle("Удалить профиль")
-                        .setMessage("Удалить профиль «${editing.name}»?$extra")
-                        .setNegativeButton("Отмена", null)
-                        .setPositiveButton("Удалить") { _, _ ->
-                            savedClean = true
-                            probeReqId.incrementAndGet()
-                            activeCancel?.set(true)
-                            onDeleted(editing.id)
-                        }
-                        .show()
+                    SwissMotion.showAnimated(
+                        AlertDialog.Builder(ctx)
+                            .setTitle("Удалить профиль")
+                            .setMessage("Удалить профиль «${editing.name}»?$extra")
+                            .setNegativeButton("Отмена", null)
+                            .setPositiveButton("Удалить") { _, _ ->
+                                savedClean = true
+                                probeReqId.incrementAndGet()
+                                activeCancel?.set(true)
+                                onDeleted(editing.id)
+                            }
+                    )
                 }
             }
             btnRow.addView(btnDel)
@@ -711,6 +1215,16 @@ object SwissSheetFactory {
         btnRow.addView(btnProbe); btnRow.addView(btnSave)
         root.addView(btnRow)
 
+        if (editing != null && !editing.builtin && editing.isValid()) {
+            val btnQr = secondaryBtn(ctx, pal, "Поделиться: QR-код / ссылка").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = ctx.dp(8) }
+                setOnClickListener { showProfileQrDialog(ctx, pal, editing) }
+            }
+            root.addView(btnQr)
+        }
+
         fun cancelProbe() {
             probeReqId.incrementAndGet()
             activeCancel?.set(true)
@@ -718,51 +1232,126 @@ object SwissSheetFactory {
             btnProbe.text = "Проверить"
         }
 
+        fun refreshPreviewFromUri() {
+            val raw = inUri.text.toString().trim()
+            if (raw.isEmpty()) {
+                if (editing != null) {
+                    lblSummary.text = formatSummary(editing)
+                    lblSummary.visibility = View.VISIBLE
+                } else {
+                    lblSummary.visibility = View.GONE
+                }
+                return
+            }
+            val (parsed, _) = BrasletConfig.parseProfileUri(raw)
+            if (parsed != null) {
+                lblSummary.text = formatSummary(parsed)
+                lblSummary.visibility = View.VISIBLE
+                if (inName.text.toString().trim().isEmpty()) {
+                    inName.setText(parsed.name)
+                }
+            } else if (editing == null) {
+                lblSummary.visibility = View.GONE
+            }
+        }
+        refreshPreviewFromUri()
+
         val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                cancelProbe()
+                lblProbe.text = ""
+                refreshPreviewFromUri()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        }
+        inUri.addTextChangedListener(watcher)
+        inName.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 cancelProbe()
                 lblProbe.text = ""
             }
             override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnPaste.setOnClickListener {
+            try {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipTxt = cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+                if (clipTxt.isNotEmpty()) {
+                    inUri.setText(clipTxt)
+                    inUri.setSelection(clipTxt.length)
+                } else {
+                    Toast.makeText(ctx, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: Throwable) {}
         }
-        inName.addTextChangedListener(watcher)
-        inEu.addTextChangedListener(watcher)
-        inMsk.addTextChangedListener(watcher)
-        inTok.addTextChangedListener(watcher)
 
         btnEye.setOnClickListener {
-            tokenVisible = !tokenVisible
-            inTok.inputType = if (tokenVisible) {
+            uriVisible = !uriVisible
+            inUri.inputType = if (uriVisible) {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             } else {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
-            inTok.setSelection(inTok.text?.length ?: 0)
-            btnEye.setIconStyle(ctx.roundedBg(pal.surfaceAlt, pal.border, 10), pal.muted, if (tokenVisible) "eye_off" else "eye")
+            inUri.setSelection(inUri.text?.length ?: 0)
+            btnEye.setIconStyle(ctx.roundedBg(pal.surfaceAlt, pal.border, 10), pal.muted, if (uriVisible) "eye_off" else "eye")
         }
 
-        fun validate(): Map<String, String> {
-            val errs = BrasletConfig.validateProfileDraft(
-                name = inName.text.toString(),
-                euRaw = inEu.text.toString(),
-                mskRaw = inMsk.text.toString(),
-                tokenInput = inTok.text.toString(),
-                existingProfiles = cfg.profiles,
-                editingId = editing?.id,
-                existingToken = existingTok,
-                builtin = editing?.builtin == true,
-            )
+        fun resolveDraftProfile(): Pair<ServerProfile?, Map<String, String>> {
+            val errs = LinkedHashMap<String, String>()
+            val rawUri = inUri.text.toString().trim()
+            val base: ServerProfile? = if (rawUri.isNotEmpty()) {
+                val (parsed, perr) = BrasletConfig.parseProfileUri(rawUri)
+                if (parsed == null) {
+                    errs["uri"] = perr
+                    null
+                } else {
+                    parsed
+                }
+            } else if (editing != null) {
+                editing
+            } else {
+                errs["uri"] = "Вставь ссылку-подписку вида quicbraslet://v1?..."
+                null
+            }
+
+            val finalName = inName.text.toString().trim().ifEmpty { base?.name ?: "" }
+            if (finalName.isEmpty()) {
+                errs["name"] = "Укажи название профиля."
+            } else if (finalName.length > 40) {
+                errs["name"] = "Максимум 40 символов."
+            } else if (finalName.equals(BrasletConfig.BUILTIN_EU_PROFILE_NAME, ignoreCase = true)) {
+                errs["name"] = "Имя «${BrasletConfig.BUILTIN_EU_PROFILE_NAME}» зарезервировано."
+            } else if (cfg.profiles.any { it.id != editing?.id && it.name.equals(finalName, ignoreCase = true) }) {
+                errs["name"] = "Профиль с таким названием уже есть."
+            }
+
             for ((k, tv) in errViews) {
                 val msg = errs[k]
                 tv.text = msg ?: ""
                 tv.visibility = if (msg != null) View.VISIBLE else View.GONE
             }
+            inUri.background = ctx.roundedBg(pal.inputBg, if ("uri" in errs) pal.danger else pal.border, 11)
             inName.background = ctx.roundedBg(pal.inputBg, if ("name" in errs) pal.danger else pal.border, 11)
-            inEu.background = ctx.roundedBg(pal.inputBg, if ("euEndpoint" in errs) pal.danger else pal.border, 11)
-            inMsk.background = ctx.roundedBg(pal.inputBg, if ("mskEndpoint" in errs) pal.danger else pal.border, 11)
-            inTok.background = ctx.roundedBg(pal.inputBg, if ("token" in errs) pal.danger else pal.border, 11)
-            return errs
+
+            if (errs.isNotEmpty() || base == null) return null to errs
+            val merged = base.copy(
+                id = editing?.id ?: base.id,
+                name = finalName,
+                builtin = false,
+                routeAllApps = if (rawUri.isNotEmpty()) base.routeAllApps else (editing?.routeAllApps ?: true),
+                enableChatGpt = editing?.enableChatGpt ?: true,
+                enableClaude = editing?.enableClaude ?: true,
+                enableInstagram = editing?.enableInstagram ?: true,
+                enableTelegram = editing?.enableTelegram ?: true,
+                enableDiscordTcp = editing?.enableDiscordTcp ?: true,
+                enableBooksForums = editing?.enableBooksForums ?: true,
+                enableSupercell = editing?.enableSupercell ?: true,
+                extraDomains = editing?.extraDomains ?: emptyList(),
+            )
+            return merged to errs
         }
 
         btnProbe.setOnClickListener {
@@ -772,13 +1361,9 @@ object SwissSheetFactory {
                 lblProbe.text = "Проверка отменена."
                 return@setOnClickListener
             }
-            val errs = validate()
-            if ("euEndpoint" in errs || "token" in errs) return@setOnClickListener
-            val ep = DomainRouter.parseEndpoint(inEu.text.toString()) ?: return@setOnClickListener
-            val tok = inTok.text.toString().trim().ifEmpty { existingTok }
-            val isPub = BrasletConfig.isPublicEndpointAndToken(inEu.text.toString(), tok)
-            val useTls = if (isPub) true else swTls.checked
-            val pins = if (isPub) BrasletConfig.PUBLIC_EU_SPKI_PINS else emptyList()
+            val (draft, errs) = resolveDraftProfile()
+            if (draft == null || "uri" in errs) return@setOnClickListener
+            val ep = DomainRouter.parseEndpoint(draft.euEndpoint) ?: return@setOnClickListener
             val myId = probeReqId.incrementAndGet()
             val cf = AtomicBoolean(false)
             activeCancel = cf
@@ -787,7 +1372,8 @@ object SwissSheetFactory {
             lblProbe.text = "Проверяю соединение..."
             Thread {
                 val res = HelperRelayClient.testConnectionDetailed(
-                    ep.first, ep.second, tok, useTls, spkiPins = pins, cancelFlag = cf
+                    ep.first, ep.second, draft.token.trim(), draft.effectiveUseTls(),
+                    spkiPins = draft.effectiveSpkiPins(), cancelFlag = cf
                 )
                 handler.post {
                     if (probeReqId.get() != myId) return@post
@@ -800,48 +1386,25 @@ object SwissSheetFactory {
         }
 
         btnSave.setOnClickListener {
-            if (validate().isNotEmpty()) return@setOnClickListener
-            val tok = inTok.text.toString().trim().ifEmpty { existingTok }
-            val euRaw = inEu.text.toString().trim()
-            val isPub = BrasletConfig.isPublicEndpointAndToken(euRaw, tok)
-            val prof = ServerProfile(
-                id = editing?.id ?: "srv_${UUID.randomUUID().toString().take(8)}",
-                name = inName.text.toString().trim(),
-                euEndpoint = euRaw,
-                mskEndpoint = inMsk.text.toString().trim(),
-                token = tok,
-                useTls = if (isPub) true else swTls.checked,
-                builtin = false,
-                routeAllApps = editing?.routeAllApps ?: true,
-                enableChatGpt = editing?.enableChatGpt ?: true,
-                enableClaude = editing?.enableClaude ?: true,
-                enableInstagram = editing?.enableInstagram ?: true,
-                enableTelegram = editing?.enableTelegram ?: true,
-                enableDiscordTcp = editing?.enableDiscordTcp ?: true,
-                enableBooksForums = editing?.enableBooksForums ?: true,
-                extraDomains = editing?.extraDomains ?: emptyList(),
-            )
+            val (prof, errs) = resolveDraftProfile()
+            if (prof == null || errs.isNotEmpty()) return@setOnClickListener
             savedClean = true
             cancelProbe()
             onSaved(prof)
         }
 
         return object : SheetPage {
-            override val title = "Профиль"
+            override val title = if (editing == null) "Добавить сервер" else "Профиль"
             override val showBack = true
             override val view = root
             override fun hasUnsavedChanges(): Boolean {
                 if (savedClean) return false
-                return inName.text.toString().trim() != initName ||
-                    inEu.text.toString().trim() != initEu ||
-                    inMsk.text.toString().trim() != initMsk ||
-                    inTok.text.toString().isNotEmpty() ||
-                    swTls.checked != initTls
+                return inName.text.toString().trim() != initName || inUri.text.toString().trim() != clipInitial
             }
             override fun onLeaving() {
                 cancelProbe()
-                tokenVisible = false
-                inTok.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                uriVisible = false
+                inUri.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
         }
     }
@@ -887,6 +1450,15 @@ object SwissSheetFactory {
         var swAllApps: SwissSwitchView? = null
         if (!isReadOnly) {
             val (rAll, swAll) = makeSwitchRow(ctx, pal, "Все сайты и приложения", initAllApps) { on ->
+                if (!isReducedMotionEnabled(ctx)) {
+                    TransitionManager.beginDelayedTransition(
+                        root,
+                        AutoTransition().apply {
+                            duration = 220L
+                            interpolator = SwissMotion.EASE_OUT_EXPO
+                        }
+                    )
+                }
                 manualBox.visibility = if (on) View.GONE else View.VISIBLE
             }
             swAllApps = swAll
@@ -906,13 +1478,21 @@ object SwissSheetFactory {
         val (rTg, swTg) = makeSwitchRow(ctx, pal, "Telegram", if (isReadOnly) true else prof.enableTelegram)
         val (rDisc, swDisc) = makeSwitchRow(ctx, pal, "Discord", if (isReadOnly) true else prof.enableDiscordTcp)
         val (rBooks, swBooks) = makeSwitchRow(ctx, pal, "Книги и форумы", if (isReadOnly) true else prof.enableBooksForums)
-        val groupRows = listOf(rGpt to swGpt, rClaude to swClaude, rIg to swIg, rTg to swTg, rDisc to swDisc, rBooks to swBooks)
+        var swSupercell: SwissSwitchView? = null
+        val groupRows = mutableListOf(rGpt to swGpt, rClaude to swClaude, rIg to swIg, rTg to swTg, rDisc to swDisc, rBooks to swBooks)
+        if (!isReadOnly) {
+            val (rSc, swSc) = makeSwitchRow(ctx, pal, "Игры Supercell (Brawl Stars)", prof.enableSupercell)
+            swSupercell = swSc
+            groupRows.add(rSc to swSc)
+        }
         groupRows.forEachIndexed { idx, (row, sw) ->
             if (idx > 0) manualBox.addView(divider(ctx, pal))
             if (isReadOnly) {
                 sw.isEnabled = false
                 sw.alpha = 0.55f
+                row.isEnabled = false
                 row.isClickable = false
+                row.isFocusable = false
                 row.setOnClickListener(null)
             }
             manualBox.addView(row)
@@ -976,6 +1556,7 @@ object SwissSheetFactory {
                             enableTelegram = swTg.checked,
                             enableDiscordTcp = swDisc.checked,
                             enableBooksForums = swBooks.checked,
+                            enableSupercell = swSupercell?.checked ?: prof.enableSupercell,
                             extraDomains = if (invalid.isEmpty()) valid else prof.extraDomains,
                         )
                     )
@@ -997,7 +1578,8 @@ object SwissSheetFactory {
                     swIg.checked != prof.enableInstagram ||
                     swTg.checked != prof.enableTelegram ||
                     swDisc.checked != prof.enableDiscordTcp ||
-                    swBooks.checked != prof.enableBooksForums
+                    swBooks.checked != prof.enableBooksForums ||
+                    (swSupercell != null && swSupercell.checked != prof.enableSupercell)
             }
         }
     }
@@ -1047,18 +1629,26 @@ object SwissSheetFactory {
         }
         val swatchViews = ArrayList<Pair<String, View>>()
 
-        fun syncPreview() {
+        fun syncPreview(animate: Boolean = false) {
             val c = cfgProvider()
             val p = palProvider()
             lblColorName.text = p.accentName
-            preview.applyAppearance(RuntimeStats.STATE_ONLINE, p, c.ringWidth, c.ringGlow, animateColor = false)
+            preview.applyAppearance(RuntimeStats.STATE_ONLINE, p, c.ringWidth, c.ringGlow, animateColor = animate)
             for ((k, v) in swatchViews) {
                 val spec = BrasletConfig.paletteFor(k)
                 val hex = if (p.dark) spec.darkHex else spec.lightHex
+                val isSel = k == c.ringColor
                 v.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor(hex))
-                    if (k == c.ringColor) setStroke(ctx.dp(3), Color.parseColor(p.text))
+                    if (isSel) setStroke(ctx.dp(3), Color.parseColor(p.text))
+                }
+                val targetScale = if (isSel) 1.12f else 1.0f
+                if (animate && !isReducedMotionEnabled(ctx)) {
+                    SwissMotion.animateScale(v, targetScale, 210L, SwissMotion.EASE_OUT_BACK)
+                } else {
+                    v.scaleX = targetScale
+                    v.scaleY = targetScale
                 }
             }
         }
@@ -1070,10 +1660,11 @@ object SwissSheetFactory {
                 }
                 contentDescription = "Цвет ${spec.labelRu}"
                 isClickable = true
+                isFocusable = true
                 attachPressAnimation(this, 0.88f)
                 setOnClickListener {
                     onConfigPatched { it.copy(ringColor = spec.key) }
-                    syncPreview()
+                    syncPreview(animate = true)
                 }
             }
             swRow.addView(v)
@@ -1167,6 +1758,7 @@ object SwissSheetFactory {
         cfg: BrasletConfig,
         pal: UiPalette,
         onConfigPatched: ((BrasletConfig) -> BrasletConfig) -> Unit,
+        onAddQuickTile: (() -> Unit)? = null,
     ): SheetPage {
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val (rTheme, _) = makeSwitchRow(ctx, pal, "Светлая тема", cfg.theme == BrasletConfig.THEME_LIGHT) { light ->
@@ -1181,6 +1773,27 @@ object SwissSheetFactory {
         root.addView(rTheme); root.addView(divider(ctx, pal))
         root.addView(rTimer); root.addView(divider(ctx, pal))
         root.addView(rMet)
+        if (onAddQuickTile != null) {
+            root.addView(divider(ctx, pal))
+            val btnTile = secondaryBtn(ctx, pal, "Добавить плитку в шторку").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = ctx.dp(12) }
+                setOnClickListener { onAddQuickTile() }
+            }
+            val hintTile = TextView(ctx).apply {
+                text = "Включение и выключение одним нажатием из шторки быстрых настроек"
+                setTextColor(Color.parseColor(pal.muted))
+                textSize = 11.5f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = ctx.dp(6) }
+            }
+            root.addView(btnTile)
+            root.addView(hintTile)
+        }
         return object : SheetPage {
             override val title = "Главный экран"
             override val showBack = true
@@ -1381,11 +1994,21 @@ object SwissSheetFactory {
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 setPadding(ctx.dp(6), ctx.dp(7), ctx.dp(6), ctx.dp(7))
+                isClickable = true
+                isFocusable = true
+                attachPressAnimation(this, 0.92f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
-                    activeCat = k
-                    styleFilters()
-                    reload(preserveScroll = false)
+                    if (activeCat != k) {
+                        activeCat = k
+                        styleFilters()
+                        reload(preserveScroll = false)
+                        if (!isReducedMotionEnabled(ctx)) {
+                            listBox.animate().cancel()
+                            listBox.alpha = 0.45f
+                            listBox.animate().alpha(1f).setDuration(160L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
+                        }
+                    }
                 }
             }
             filterBtns[k] = tv
@@ -1557,6 +2180,10 @@ object SwissSheetFactory {
             setTextColor(Color.parseColor(pal.accent))
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
+            setPadding(ctx.dp(6), ctx.dp(4), ctx.dp(2), ctx.dp(4))
+            isClickable = true
+            isFocusable = true
+            attachPressAnimation(this, 0.94f)
             setOnClickListener { onCheckUpdates() }
         }
         vRow.addView(lblVer); vRow.addView(btnUpd)

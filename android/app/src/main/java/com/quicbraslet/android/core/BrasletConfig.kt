@@ -18,6 +18,7 @@ data class ServerProfile(
     val mskEndpoint: String = "",
     val token: String = "",
     val useTls: Boolean = true,
+    val serverSpkiPin: String = "",
     val builtin: Boolean = false,
     val routeAllApps: Boolean = true,
     val enableChatGpt: Boolean = true,
@@ -26,6 +27,7 @@ data class ServerProfile(
     val enableTelegram: Boolean = true,
     val enableDiscordTcp: Boolean = true,
     val enableBooksForums: Boolean = true,
+    val enableSupercell: Boolean = true,
     val extraDomains: List<String> = emptyList(),
 ) {
     fun isValid(): Boolean {
@@ -39,15 +41,43 @@ data class ServerProfile(
     }
 
     fun effectiveSpkiPins(): List<String> {
-        return if (builtin || BrasletConfig.isPublicEndpointAndToken(euEndpoint, token)) {
-            BrasletConfig.PUBLIC_EU_SPKI_PINS
-        } else {
-            emptyList()
+        if (builtin || BrasletConfig.isPublicEndpointAndToken(euEndpoint, token)) {
+            return BrasletConfig.PUBLIC_EU_SPKI_PINS
         }
+        val clean = serverSpkiPin.trim().lowercase().replace(":", "")
+        return if (BrasletConfig.isValidSpkiPin(clean)) listOf(clean) else emptyList()
     }
 
     fun effectiveUseTls(): Boolean {
         return if (builtin || effectiveSpkiPins().isNotEmpty()) true else useTls
+    }
+
+    fun toShareUri(): String {
+        require(!builtin) { "Встроенный EU-профиль нельзя экспортировать ссылкой." }
+        val eu = euEndpoint.trim()
+        val tok = token.trim()
+        val ep = DomainRouter.parseEndpoint(eu)
+            ?: throw IllegalArgumentException("Некорректный адрес сервера.")
+        require(tok.length >= 8 && tok.none { it.isWhitespace() }) { "Токен должен быть не короче 8 символов без пробелов." }
+        val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20") }
+        val parts = ArrayList<String>(7)
+        parts.add("eu=${enc("${ep.first}:${ep.second}")}")
+        parts.add("token=${enc(tok)}")
+        val cleanName = name.trim().take(40)
+        if (cleanName.isNotEmpty()) parts.add("name=${enc(cleanName)}")
+        parts.add("tls=${if (effectiveUseTls()) "1" else "0"}")
+        val pin = serverSpkiPin.trim().lowercase().replace(":", "")
+        if (pin.isNotEmpty()) {
+            require(BrasletConfig.isValidSpkiPin(pin)) { "Некорректный SPKI-пин (64 hex-символа)." }
+            parts.add("pin=$pin")
+        }
+        val msk = mskEndpoint.trim()
+        val mep = if (msk.isNotEmpty()) DomainRouter.parseEndpoint(msk) else null
+        if (mep != null && mep != ep) {
+            parts.add("msk=${enc("${mep.first}:${mep.second}")}")
+        }
+        if (!routeAllApps) parts.add("all=0")
+        return "${BrasletConfig.PROFILE_URI_SCHEME}://v1?${parts.joinToString("&")}"
     }
 
     fun enabledServiceCount(): Int {
@@ -59,6 +89,7 @@ data class ServerProfile(
         if (enableTelegram) c++
         if (enableDiscordTcp) c++
         if (enableBooksForums) c++
+        if (enableSupercell) c++
         return c
     }
 }
@@ -69,12 +100,14 @@ data class BrasletConfig(
     val mskEndpoint: String = "",
     val token: String = PUBLIC_QUIC_TOKEN,
     val useTls: Boolean = true,
+    val serverSpkiPin: String = "",
     val enableChatGpt: Boolean = true,
     val enableClaude: Boolean = true,
     val enableInstagram: Boolean = true,
     val enableTelegram: Boolean = true,
     val enableDiscordTcp: Boolean = true,
     val enableBooksForums: Boolean = true,
+    val enableSupercell: Boolean = false,
     val extraDomains: List<String> = emptyList(),
     val routeAllApps: Boolean = false,
     val debugMode: Boolean = false,
@@ -109,6 +142,7 @@ data class BrasletConfig(
                 mskEndpoint = p.mskEndpoint,
                 token = p.token,
                 useTls = p.effectiveUseTls(),
+                serverSpkiPin = "",
                 routeAllApps = false,
                 enableChatGpt = true,
                 enableClaude = true,
@@ -116,6 +150,7 @@ data class BrasletConfig(
                 enableTelegram = true,
                 enableDiscordTcp = true,
                 enableBooksForums = true,
+                enableSupercell = false,
                 extraDomains = emptyList(),
             )
         } else {
@@ -125,6 +160,7 @@ data class BrasletConfig(
                 mskEndpoint = p.mskEndpoint,
                 token = p.token,
                 useTls = p.effectiveUseTls(),
+                serverSpkiPin = p.serverSpkiPin,
                 routeAllApps = p.routeAllApps,
                 enableChatGpt = p.enableChatGpt,
                 enableClaude = p.enableClaude,
@@ -132,6 +168,7 @@ data class BrasletConfig(
                 enableTelegram = p.enableTelegram,
                 enableDiscordTcp = p.enableDiscordTcp,
                 enableBooksForums = p.enableBooksForums,
+                enableSupercell = p.enableSupercell,
                 extraDomains = p.extraDomains,
             )
         }
@@ -146,6 +183,7 @@ data class BrasletConfig(
         enableDiscordTcp: Boolean,
         enableBooksForums: Boolean,
         extraDomains: List<String>,
+        enableSupercell: Boolean = activeProfile().enableSupercell,
     ): BrasletConfig {
         val p = activeProfile()
         if (p.builtin || isUsingPublicHelper()) return this
@@ -157,6 +195,7 @@ data class BrasletConfig(
             enableTelegram = enableTelegram,
             enableDiscordTcp = enableDiscordTcp,
             enableBooksForums = enableBooksForums,
+            enableSupercell = enableSupercell,
             extraDomains = extraDomains,
         )
         return withUpsertedProfile(updatedProf)
@@ -170,7 +209,7 @@ data class BrasletConfig(
         if (p.routeAllApps) {
             return "${p.name} · Все сайты и приложения"
         }
-        return "${p.name} · Группы ${p.enabledServiceCount()} из 6 · Домены ${p.extraDomains.size}"
+        return "${p.name} · Группы ${p.enabledServiceCount()} из 7 · Домены ${p.extraDomains.size}"
     }
 
     fun withUpsertedProfile(prof: ServerProfile): BrasletConfig {
@@ -181,6 +220,7 @@ data class BrasletConfig(
             euEndpoint = prof.euEndpoint.trim(),
             mskEndpoint = prof.mskEndpoint.trim(),
             token = prof.token.trim(),
+            serverSpkiPin = prof.serverSpkiPin.trim().lowercase().replace(":", ""),
             builtin = false,
         )
         val list = ensureBuiltinFirst(profiles).toMutableList()
@@ -220,6 +260,7 @@ data class BrasletConfig(
         if (enableTelegram) c++
         if (enableDiscordTcp) c++
         if (enableBooksForums) c++
+        if (enableSupercell) c++
         return c
     }
 
@@ -233,7 +274,9 @@ data class BrasletConfig(
     }
 
     fun effectiveSpkiPins(): List<String> {
-        return if (isUsingPublicHelper()) PUBLIC_EU_SPKI_PINS else emptyList()
+        if (isUsingPublicHelper()) return PUBLIC_EU_SPKI_PINS
+        val clean = serverSpkiPin.trim().lowercase().replace(":", "")
+        return if (isValidSpkiPin(clean)) listOf(clean) else emptyList()
     }
 
     fun activeTcpBridgeDomains(): Set<String> {
@@ -248,6 +291,7 @@ data class BrasletConfig(
             out.addAll(SERVICE_BOOKS_FORUMS)
             out.add("challenges.cloudflare.com")
         }
+        if (enableSupercell) out.addAll(SERVICE_SUPERCELL)
         out.addAll(SERVICE_GEO_UNBLOCK)
         for (raw in extraDomains) {
             val clean = raw.trim().lowercase().trimStart('.').trimEnd('.')
@@ -295,6 +339,14 @@ data class BrasletConfig(
         private val DOMAIN_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
         private val AUTH_SECRET_REGEX = Regex("(AUTH\\s+)(\\S+)", RegexOption.IGNORE_CASE)
         private val KSGCM_SECRET_REGEX = Regex("ksgcm:[A-Za-z0-9+/=_-]+")
+        private val URI_TOKEN_REGEX = Regex("([?&]token=)([^&\\s]+)", RegexOption.IGNORE_CASE)
+        private val SPKI_PIN_REGEX = Regex("^[0-9a-f]{64}$")
+        const val PROFILE_URI_SCHEME = "quicbraslet"
+
+        fun isValidSpkiPin(raw: String): Boolean {
+            val clean = raw.trim().lowercase().replace(":", "")
+            return SPKI_PIN_REGEX.matches(clean)
+        }
 
         val RING_PALETTES = listOf(
             RingPaletteSpec("emerald", "Изумруд", "#00DF9A", "#00845E"),
@@ -322,6 +374,7 @@ data class BrasletConfig(
             enableTelegram = true,
             enableDiscordTcp = true,
             enableBooksForums = true,
+            enableSupercell = false,
             extraDomains = emptyList(),
         )
 
@@ -421,6 +474,7 @@ data class BrasletConfig(
         fun redactSecrets(text: String, extraSecrets: Collection<String> = emptyList()): String {
             var out = AUTH_SECRET_REGEX.replace(text, "$1[СКРЫТО]")
             out = KSGCM_SECRET_REGEX.replace(out, "ksgcm:[СКРЫТО]")
+            out = URI_TOKEN_REGEX.replace(out, "$1[СКРЫТО]")
             for (sec in extraSecrets) {
                 val s = sec.trim()
                 if (s.length >= 6 && s != PUBLIC_QUIC_TOKEN && out.contains(s)) {
@@ -428,6 +482,84 @@ data class BrasletConfig(
                 }
             }
             return out
+        }
+
+        /**
+         * Parse and validate a portable `quicbraslet://v1?...` profile invite URI (JVM-safe, no android.net.Uri needed).
+         */
+        fun parseProfileUri(raw: String): Pair<ServerProfile?, String> {
+            val text = raw.trim()
+            if (text.isEmpty()) return null to "Вставь ссылку вида quicbraslet://v1?eu=...&token=..."
+            if (text.length > 2048) return null to "Ссылка слишком длинная."
+            val schemeSep = text.indexOf("://")
+            if (schemeSep <= 0 || !text.substring(0, schemeSep).equals(PROFILE_URI_SCHEME, ignoreCase = true)) {
+                return null to "Неверный формат ссылки (должна начинаться с quicbraslet://)."
+            }
+            val afterScheme = text.substring(schemeSep + 3)
+            val qIdx = afterScheme.indexOf('?')
+            if (qIdx < 0) return null to "В ссылке отсутствуют параметры подключения."
+            val hostVer = afterScheme.substring(0, qIdx).substringBefore('/').trim().lowercase()
+            if (hostVer !in setOf("v1", "import", "profile", "")) {
+                return null to "Неподдерживаемая версия ссылки: $hostVer"
+            }
+            val queryStr = afterScheme.substring(qIdx + 1).substringBefore('#')
+            val params = LinkedHashMap<String, String>()
+            for (pair in queryStr.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val k = pair.substring(0, eq).trim().lowercase()
+                val rawV = pair.substring(eq + 1)
+                val v = try {
+                    java.net.URLDecoder.decode(rawV, "UTF-8")
+                } catch (_: Exception) {
+                    return null to "Некорректная кодировка параметров ссылки."
+                }
+                if (k !in params) params[k] = v
+            }
+            val eu = (params["eu"] ?: "").trim()
+            val tok = (params["token"] ?: "").trim()
+            val name = (params["name"] ?: "").trim().take(40)
+            val tlsRaw = (params["tls"] ?: "1").trim().lowercase()
+            val pin = (params["pin"] ?: "").trim().lowercase().replace(":", "")
+            val msk = (params["msk"] ?: "").trim()
+            val allRaw = (params["all"] ?: "1").trim().lowercase()
+
+            val ep = DomainRouter.parseEndpoint(eu)
+                ?: return null to "В ссылке некорректный адрес сервера (eu)."
+            if (tok.length < 8 || tok.any { it.isWhitespace() }) {
+                return null to "В ссылке некорректный токен (минимум 8 символов без пробелов)."
+            }
+            if (pin.isNotEmpty() && !isValidSpkiPin(pin)) {
+                return null to "В ссылке некорректный SPKI-пин (должно быть 64 hex-символа)."
+            }
+            val mep = if (msk.isNotEmpty()) {
+                val parsedMsk = DomainRouter.parseEndpoint(msk)
+                if (parsedMsk == null || parsedMsk == ep) {
+                    return null to "В ссылке некорректный резервный адрес (msk)."
+                }
+                parsedMsk
+            } else {
+                null
+            }
+            if (isPublicEndpointAndToken(eu, tok)) {
+                return null to "Это встроенный публичный EU-сервер, он уже есть в списке."
+            }
+            val useTls = if (pin.isNotEmpty()) true else tlsRaw !in setOf("0", "false", "no", "off")
+            val routeAll = allRaw !in setOf("0", "false", "no", "off")
+            val id = "srv_${java.util.UUID.randomUUID().toString().replace("-", "").take(8)}"
+            val prof = ServerProfile(
+                id = id,
+                name = name.ifEmpty { ep.first },
+                euEndpoint = "${ep.first}:${ep.second}",
+                mskEndpoint = if (mep != null) "${mep.first}:${mep.second}" else "",
+                token = tok,
+                useTls = useTls,
+                serverSpkiPin = pin,
+                builtin = false,
+                routeAllApps = routeAll,
+            )
+            return prof to ""
         }
 
         /** Pure-Kotlin idempotent v1 -> v2 migration helper (tested directly on JVM!). */
@@ -474,6 +606,9 @@ data class BrasletConfig(
                 sb.append("\"msk\":\"").append(jsonEsc(p.mskEndpoint)).append("\",")
                 sb.append("\"tok\":\"").append(jsonEsc(encryptToken(p.token))).append("\",")
                 sb.append("\"tls\":").append(if (p.useTls) "true" else "false").append(',')
+                if (p.serverSpkiPin.isNotBlank()) {
+                    sb.append("\"pin\":\"").append(jsonEsc(p.serverSpkiPin.trim().lowercase().replace(":", ""))).append("\",")
+                }
                 sb.append("\"all\":").append(if (p.routeAllApps) "true" else "false").append(',')
                 sb.append("\"gpt\":").append(if (p.enableChatGpt) "true" else "false").append(',')
                 sb.append("\"cld\":").append(if (p.enableClaude) "true" else "false").append(',')
@@ -481,6 +616,7 @@ data class BrasletConfig(
                 sb.append("\"tg\":").append(if (p.enableTelegram) "true" else "false").append(',')
                 sb.append("\"disc\":").append(if (p.enableDiscordTcp) "true" else "false").append(',')
                 sb.append("\"bk\":").append(if (p.enableBooksForums) "true" else "false").append(',')
+                sb.append("\"sc\":").append(if (p.enableSupercell) "true" else "false").append(',')
                 sb.append("\"doms\":\"").append(jsonEsc(p.extraDomains.joinToString(","))).append('"')
                 sb.append('}')
             }
@@ -511,6 +647,7 @@ data class BrasletConfig(
                 val msk = extractJsonStr(obj, "msk") ?: ""
                 val tok = decryptToken(extractJsonStr(obj, "tok") ?: "")
                 val tls = extractJsonBool(obj, "tls") ?: true
+                val pin = (extractJsonStr(obj, "pin") ?: "").trim().lowercase().replace(":", "")
                 val allApps = extractJsonBool(obj, "all") ?: true
                 val gpt = extractJsonBool(obj, "gpt") ?: true
                 val cld = extractJsonBool(obj, "cld") ?: true
@@ -518,6 +655,7 @@ data class BrasletConfig(
                 val tg = extractJsonBool(obj, "tg") ?: true
                 val disc = extractJsonBool(obj, "disc") ?: true
                 val bk = extractJsonBool(obj, "bk") ?: true
+                val sc = extractJsonBool(obj, "sc") ?: true
                 val domsRaw = extractJsonStr(obj, "doms") ?: ""
                 val doms = domsRaw.split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
                 if (id != BUILTIN_EU_PROFILE_ID && seen.add(id)) {
@@ -529,6 +667,7 @@ data class BrasletConfig(
                             mskEndpoint = msk,
                             token = tok,
                             useTls = tls,
+                            serverSpkiPin = pin,
                             builtin = false,
                             routeAllApps = allApps,
                             enableChatGpt = gpt,
@@ -537,6 +676,7 @@ data class BrasletConfig(
                             enableTelegram = tg,
                             enableDiscordTcp = disc,
                             enableBooksForums = bk,
+                            enableSupercell = sc,
                             extraDomains = doms,
                         )
                     )
@@ -656,10 +796,15 @@ data class BrasletConfig(
             "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me"
         )
         val SERVICE_DISCORD_TCP = listOf(
-            "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"
+            "discord.com", "discord.gg", "discordapp.com", "discordapp.net"
         )
         val SERVICE_BOOKS_FORUMS = listOf(
             "flibusta.is", "ntc.party", "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si"
+        )
+        val SERVICE_SUPERCELL = listOf(
+            "brawlstarsgame.com", "supercell.com", "supercell.net", "supercellid.com",
+            "clashroyaleapp.com", "clashofclans.com", "boombeach.com",
+            "haydaygame.com", "squadbusters.com", "supercellgames.com"
         )
 
         @Volatile
@@ -711,6 +856,7 @@ data class BrasletConfig(
                 enableTelegram = p.getBoolean("enable_telegram", true),
                 enableDiscordTcp = p.getBoolean("enable_discord_tcp", true),
                 enableBooksForums = p.getBoolean("enable_books_forums", true),
+                enableSupercell = p.getBoolean("enable_supercell", false),
                 extraDomains = extra,
                 debugMode = p.getBoolean("debug_mode", false),
                 theme = theme,
@@ -754,6 +900,7 @@ data class BrasletConfig(
                 .putBoolean("enable_telegram", synced.enableTelegram)
                 .putBoolean("enable_discord_tcp", synced.enableDiscordTcp)
                 .putBoolean("enable_books_forums", synced.enableBooksForums)
+                .putBoolean("enable_supercell", synced.enableSupercell)
                 .putString("extra_domains", synced.extraDomains.joinToString(", "))
                 .putBoolean("debug_mode", synced.debugMode)
                 .putString("theme", synced.theme)
@@ -793,7 +940,11 @@ object DomainRouter {
         "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "cdn.auth0.com",
         "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
         "alkalimakersuite-pa.clients6.google.com", "proactivebackend-pa.googleapis.com",
-        "grok.com", "x.ai", "instagram.com"
+        "grok.com", "x.ai",
+        // Meta apps/CDNs use QUIC (mvfst & RFC 9000 v1), but Russian TSPU blocks direct Meta UDP:443
+        // after QUIC-Braslet migration -> drop QUIC immediately so Reels/CDN use instant local TCP!
+        "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "facebook.net",
+        "fbsbx.com", "threads.net", "whatsapp.com", "whatsapp.net", "meta.com"
     )
 
     val RU_EXCLUDE_SUFFIXES = listOf(
@@ -827,8 +978,8 @@ object DomainRouter {
 
     // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB
     val META_NO_OOB_SUFFIXES = listOf(
-        "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com",
-        "threads.net", "whatsapp.com", "meta.com"
+        "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "facebook.net",
+        "fbsbx.com", "threads.net", "whatsapp.com", "whatsapp.net", "meta.com"
     )
 
     // Russian bank, government & marketplace apps excluded from VpnService automatically
@@ -906,7 +1057,33 @@ object DomainRouter {
         }
     }
 
-    fun isPostHeaderVideo(host: String): Boolean = domainMatches(host, listOf("googlevideo.com"))
+    fun isInstagramEdgeHost(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        return h == "instagram.com" || h.endsWith(".instagram.com")
+    }
+
+    /** Match Meta/Instagram IPv4 edge subnets (used for SYN-blackhole failover in Local mode). */
+    fun isMetaIpv4(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        val c = parts[2].toIntOrNull() ?: return false
+        return when {
+            a == 157 && b == 240 -> true
+            a == 31 && b == 13 && c in 64..127 -> true
+            a == 57 && b in 144..147 -> true
+            a == 185 && b == 60 && c in 216..219 -> true
+            a == 163 && b == 70 && c >= 128 -> true
+            else -> false
+        }
+    }
+
+    fun isPostHeaderVideo(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        return h != "redirector.googlevideo.com" &&
+            domainMatches(h, listOf("googlevideo.com", "xn--ngstr-lra8j.com"))
+    }
 
     fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
 

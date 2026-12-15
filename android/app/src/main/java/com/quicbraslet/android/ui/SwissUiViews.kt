@@ -1,6 +1,10 @@
 package com.quicbraslet.android.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ArgbEvaluator
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -17,8 +21,11 @@ import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
+import android.view.ViewConfiguration
+import android.view.animation.Interpolator
+import android.view.animation.PathInterpolator
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import com.quicbraslet.android.core.BrasletConfig
 import com.quicbraslet.android.core.RingPhaseController
 import com.quicbraslet.android.core.RuntimeStats
@@ -121,18 +128,179 @@ fun Context.roundedBg(fillHex: String, strokeHex: String?, radiusDp: Int, stroke
     }
 }
 
-fun attachPressAnimation(view: View, downScale: Float = 0.94f) {
+/**
+ * Unified Swiss Minimal 2.0 motion tokens and interrupt-safe helpers.
+ * Uses dedicated property animators stored per-view so press feedback NEVER cancels
+ * concurrent page/sheet alpha or translation transitions.
+ */
+object SwissMotion {
+    const val TAG_PRESS_ANIM = 0x51420001
+    const val TAG_TEXT_COLOR_ANIM = 0x51420002
+    const val TAG_DETACH_ATTACHED = 0x51420003
+    const val TAG_VIS_GEN = 0x51420004
+
+    val EASE_OUT_EXPO: Interpolator = PathInterpolator(0.16f, 1f, 0.30f, 1f)
+    val EASE_IN_OUT: Interpolator = PathInterpolator(0.40f, 0f, 0.20f, 1f)
+    val EASE_OUT_BACK: Interpolator = PathInterpolator(0.34f, 1.32f, 0.64f, 1f)
+
+    fun animateScale(view: View, target: Float, durationMs: Long, interp: Interpolator) {
+        (view.getTag(TAG_PRESS_ANIM) as? ObjectAnimator)?.cancel()
+        if (isReducedMotionEnabled(view.context) || !view.isAttachedToWindow) {
+            view.scaleX = target
+            view.scaleY = target
+            view.setTag(TAG_PRESS_ANIM, null)
+            return
+        }
+        val anim = ObjectAnimator.ofPropertyValuesHolder(
+            view,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, view.scaleX, target),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, view.scaleY, target),
+        ).apply {
+            duration = durationMs
+            interpolator = interp
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (view.getTag(TAG_PRESS_ANIM) === animation) {
+                        view.setTag(TAG_PRESS_ANIM, null)
+                    }
+                }
+            })
+        }
+        view.setTag(TAG_PRESS_ANIM, anim)
+        anim.start()
+    }
+
+    fun animateTextColor(tv: TextView, targetColor: Int, durationMs: Long = 200L) {
+        val current = tv.currentTextColor
+        if (current == targetColor) return
+        (tv.getTag(TAG_TEXT_COLOR_ANIM) as? ValueAnimator)?.cancel()
+        if (isReducedMotionEnabled(tv.context) || !tv.isAttachedToWindow) {
+            tv.setTextColor(targetColor)
+            tv.setTag(TAG_TEXT_COLOR_ANIM, null)
+            return
+        }
+        val eval = ArgbEvaluator()
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = EASE_OUT_EXPO
+            addUpdateListener { a ->
+                val t = a.animatedValue as Float
+                tv.setTextColor(eval.evaluate(t, current, targetColor) as Int)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (tv.getTag(TAG_TEXT_COLOR_ANIM) === animation) {
+                        tv.setTag(TAG_TEXT_COLOR_ANIM, null)
+                    }
+                }
+            })
+        }
+        tv.setTag(TAG_TEXT_COLOR_ANIM, anim)
+        anim.start()
+    }
+
+    fun animateDialogEntrance(dialog: AlertDialog) {
+        val decor = dialog.window?.decorView ?: return
+        if (isReducedMotionEnabled(dialog.context)) return
+        decor.alpha = 0f
+        decor.scaleX = 0.94f
+        decor.scaleY = 0.94f
+        decor.translationY = dialog.context.dp(10).toFloat()
+        decor.animate().cancel()
+        decor.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(220L)
+            .setInterpolator(EASE_OUT_EXPO)
+            .start()
+        for (which in intArrayOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL)) {
+            dialog.getButton(which)?.let { btn ->
+                attachPressAnimation(btn, 0.94f)
+            }
+        }
+    }
+
+    fun showAnimated(builder: AlertDialog.Builder): AlertDialog {
+        val dlg = builder.create()
+        dlg.setOnShowListener { animateDialogEntrance(dlg) }
+        dlg.show()
+        return dlg
+    }
+}
+
+fun attachPressAnimation(view: View, downScale: Float = 0.95f) {
+    val slop = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat()
+    var pressed = false
+    if (view.getTag(SwissMotion.TAG_DETACH_ATTACHED) != true) {
+        view.setTag(SwissMotion.TAG_DETACH_ATTACHED, true)
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                (v.getTag(SwissMotion.TAG_PRESS_ANIM) as? ObjectAnimator)?.cancel()
+                v.setTag(SwissMotion.TAG_PRESS_ANIM, null)
+                v.scaleX = 1f
+                v.scaleY = 1f
+                v.foreground = null
+                pressed = false
+            }
+        })
+        // Visible D-pad / TV remote focus highlight (never shown in normal touch mode on phones)
+        view.setOnFocusChangeListener { v, hasFocus ->
+            if (hasFocus && !v.isInTouchMode) {
+                if (v !is SwissRingButtonView) {
+                    v.foreground = GradientDrawable().apply {
+                        setColor(Color.TRANSPARENT)
+                        setStroke(v.context.dp(2), Color.parseColor("#00DF9A"))
+                        cornerRadius = v.context.dp(12).toFloat()
+                    }
+                }
+                if (!pressed) {
+                    SwissMotion.animateScale(v, 1.035f, 170L, SwissMotion.EASE_OUT_EXPO)
+                }
+            } else {
+                if (v.foreground != null) v.foreground = null
+                if (!pressed) {
+                    SwissMotion.animateScale(v, 1f, 180L, SwissMotion.EASE_OUT_EXPO)
+                }
+            }
+            if (v is SwissRingButtonView) v.invalidate()
+        }
+    }
     view.setOnTouchListener { v, ev ->
+        if (!v.isEnabled) {
+            if (pressed) {
+                pressed = false
+                SwissMotion.animateScale(v, 1f, 160L, SwissMotion.EASE_OUT_EXPO)
+            }
+            return@setOnTouchListener false
+        }
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                v.animate().cancel()
-                v.animate().scaleX(downScale).scaleY(downScale).setDuration(80L)
-                    .setInterpolator(DecelerateInterpolator()).start()
+                pressed = true
+                SwissMotion.animateScale(v, downScale, 90L, SwissMotion.EASE_OUT_EXPO)
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                v.animate().cancel()
-                v.animate().scaleX(1f).scaleY(1f).setDuration(190L)
-                    .setInterpolator(OvershootInterpolator(1.4f)).start()
+            MotionEvent.ACTION_MOVE -> {
+                if (pressed) {
+                    val inside = ev.x >= -slop && ev.x <= v.width + slop && ev.y >= -slop && ev.y <= v.height + slop
+                    if (!inside) {
+                        pressed = false
+                        SwissMotion.animateScale(v, 1f, 200L, SwissMotion.EASE_OUT_EXPO)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (pressed) {
+                    pressed = false
+                    SwissMotion.animateScale(v, 1f, 230L, SwissMotion.EASE_OUT_BACK)
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (pressed || v.scaleX != 1f || v.scaleY != 1f) {
+                    pressed = false
+                    SwissMotion.animateScale(v, 1f, 180L, SwissMotion.EASE_OUT_EXPO)
+                }
             }
         }
         false
@@ -178,6 +346,7 @@ class SwissRingButtonView(
         style = Paint.Style.FILL
         color = Color.WHITE
     }
+    private val focusDashEffect = DashPathEffect(floatArrayOf(6f * density, 4f * density), 0f)
     private val arcRect = RectF()
 
     init {
@@ -219,8 +388,8 @@ class SwissRingButtonView(
             val srcA = curGlowAlpha
             colorAnim?.cancel()
             colorAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 280L
-                interpolator = DecelerateInterpolator(1.5f)
+                duration = 320L
+                interpolator = SwissMotion.EASE_OUT_EXPO
                 addUpdateListener { a ->
                     val t = a.animatedValue as Float
                     curRingCol = argbEval.evaluate(t, srcR, dstRing) as Int
@@ -254,9 +423,11 @@ class SwissRingButtonView(
         val innerR = outerR * 0.855f
 
         if (ringGlow && curGlowAlpha > 1f) {
+            val isConnecting = state == RuntimeStats.STATE_CONNECTING || state == RuntimeStats.STATE_RECONNECTING
+            val breath = if (isConnecting) (0.76f + 0.24f * sin(Math.toRadians(phaseCtrl.angle * 3.0)).toFloat()) else 1f
             val glowR = outerR + (if (interactive) 16f else 8f) * density
             val cMid = Color.argb(
-                (curGlowAlpha * 0.55f).toInt().coerceIn(0, 255),
+                (curGlowAlpha * 0.55f * breath).toInt().coerceIn(0, 255),
                 Color.red(curRingCol), Color.green(curRingCol), Color.blue(curRingCol)
             )
             glowPaint.shader = RadialGradient(
@@ -278,6 +449,15 @@ class SwissRingButtonView(
         ringPaint.strokeWidth = strokePx
         ringPaint.color = curRingCol
         canvas.drawCircle(cx, cy, outerR, ringPaint)
+
+        // Crisp focus halo for TV remote / D-pad / keyboard navigation
+        if (interactive && isFocused && !isInTouchMode) {
+            ringPaint.strokeWidth = 2.2f * density
+            ringPaint.color = Color.parseColor(pal.accent)
+            ringPaint.pathEffect = focusDashEffect
+            canvas.drawCircle(cx, cy, outerR + 7f * density, ringPaint)
+            ringPaint.pathEffect = null
+        }
 
         val showDot = (state != RuntimeStats.STATE_OFF || !interactive)
         if (showDot) {
@@ -516,8 +696,8 @@ class SwissSwitchView(
         slideAnim?.cancel()
         if (animate && isAttachedToWindow && !isReducedMotionEnabled(context)) {
             slideAnim = ValueAnimator.ofFloat(thumbProgress, target).apply {
-                duration = 180L
-                interpolator = DecelerateInterpolator(1.5f)
+                duration = 210L
+                interpolator = SwissMotion.EASE_OUT_EXPO
                 addUpdateListener {
                     thumbProgress = it.animatedValue as Float
                     invalidate()

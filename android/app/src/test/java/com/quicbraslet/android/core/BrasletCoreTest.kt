@@ -236,6 +236,31 @@ class BrasletCoreTest {
         assertTrue(upd.apkUrl.endsWith("QuicBraslet-android.apk"))
         assertTrue(upd.notes.contains("Line 1\nLine 2"))
         assertNull(UpdateManager.parseReleaseJson(ghJson, "1.3.0"))
+
+        // Mandatory SHA-256: downloadApk must fail closed when sha256Url is blank (no unverified APK install)
+        val tmpDir = kotlin.io.path.createTempDirectory("qb_upd_test").toFile()
+        try {
+            var threw = false
+            try {
+                UpdateManager.downloadApk(
+                    UpdateInfo(
+                        version = "9.9.9",
+                        tagName = "v9.9.9",
+                        apkUrl = "http://127.0.0.1:1/never.apk",
+                        apkSize = 100L,
+                        notes = "",
+                        htmlUrl = "https://example.com",
+                        sha256Url = "",
+                    ),
+                    tmpDir,
+                ) { _, _ -> }
+            } catch (_: IllegalStateException) {
+                threw = true
+            }
+            assertTrue("downloadApk must fail closed without SHA256SUMS.txt", threw)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -662,7 +687,247 @@ class BrasletCoreTest {
         assertEquals(listOf("custom.example.org"), restoredOne.extraDomains)
         assertTrue(restoredTwo.routeAllApps)
         assertTrue(restoredTwo.enableClaude)
+        assertTrue(restoredTwo.enableSupercell)
         assertTrue(DomainRouter.domainMatches("msftconnecttest.com", DomainRouter.LOCAL_INFRA_SKIP))
+
+        // Supercell group parity & builtin EU isolation
+        val builtinOnly = BrasletConfig().activeProfile()
+        assertFalse(builtinOnly.enableSupercell)
+        assertFalse(BrasletConfig().activePublicAiDomains().contains("brawlstarsgame.com"))
+        assertTrue(onTwo.activeTcpBridgeDomains().contains("brawlstarsgame.com"))
+        assertFalse(BrasletConfig.SERVICE_DISCORD_TCP.contains("discord.media"))
+    }
+
+    @Test
+    fun testMegaFonGgcStrategyCacheAndClusterKey() {
+        // 1) redirector.googlevideo.com must NOT share "*.googlevideo.com" cache key with GGC media nodes
+        assertEquals(
+            "redirector.googlevideo.com",
+            com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("redirector.googlevideo.com")
+        )
+        assertEquals(
+            "*.googlevideo.com",
+            com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("rr1---sn-hxb54vo-304d.googlevideo.com")
+        )
+        assertEquals(
+            "*.googlevideo.com",
+            com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("r2---sn-2o25g5-5v.googlevideo.com")
+        )
+
+        // 2) Sibling Russian ISP GGC nodes share cluster key while unrelated clusters stay isolated
+        assertEquals(
+            "ggc:sn-hxb54vo",
+            com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("rr1---sn-hxb54vo-304d.googlevideo.com")
+        )
+        assertEquals(
+            "ggc:sn-hxb54vo",
+            com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("rr4---sn-hxb54vo-304s.googlevideo.com")
+        )
+        assertEquals(
+            "ggc:sn-25glene6",
+            com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("rr4---sn-25glene6.googlevideo.com")
+        )
+        assertNull(com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("redirector.googlevideo.com"))
+        assertNull(com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("www.youtube.com"))
+
+        // 3) Per-domain cached DISOOB_MID MUST stay first even when unrelated domains won with TLSREC_OOB,
+        //    while global lastFallbackWinner still avoids pushing TTL=1 disorder onto unrelated domains!
+        val ggcOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
+            noOob = false,
+            cachedStrategy = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID,
+            globalWinner = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_NO_OOB,
+            tlsRecOobWinCount = 5,
+        )
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID, ggcOrder.first())
+
+        val otherDomainOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
+            noOob = false,
+            cachedStrategy = null,
+            globalWinner = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID,
+            tlsRecOobWinCount = 5,
+        )
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB, otherDomainOrder.first())
+
+        // 4) Cold-start YouTube GGC media tries TLSREC_OOB -> DISOOB_MID directly (1.25s mobile discovery)
+        val coldGgcOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
+            noOob = false,
+            cachedStrategy = null,
+            globalWinner = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TCPSPLIT_HDR2,
+            tlsRecOobWinCount = 5,
+            isGgcMedia = true,
+        )
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB, coldGgcOrder[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID, coldGgcOrder[1])
+        assertFalse(DomainRouter.isPostHeaderVideo("redirector.googlevideo.com"))
+        assertTrue(DomainRouter.isPostHeaderVideo("rr1---sn-hxb54vo-304d.googlevideo.com"))
+        assertTrue(DomainRouter.isPostHeaderVideo("rr1---sn-hxb54vo-304d.xn--ngstr-lra8j.com"))
+        assertEquals("*.googlevideo.com", com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("rr1---sn-hxb54vo-304d.xn--ngstr-lra8j.com"))
+        assertEquals("ggc:sn-hxb54vo", com.quicbraslet.android.vpn.LocalSocks5Router.ggcClusterKey("rr1---sn-hxb54vo-304d.xn--ngstr-lra8j.com"))
+
+        // Meta Reels/CDN domains must drop QUIC immediately (TSPU blocks direct Meta UDP), share *.instagram.com strategy cache,
+        // and try DISORDER_MID right after TLSREC_NO_OOB!
+        assertTrue(DomainRouter.isForceRelayOnly("scontent-arn2-1.cdninstagram.com"))
+        assertTrue(DomainRouter.isForceRelayOnly("instagram.fhel5-1.fna.fbcdn.net"))
+        assertTrue(DomainRouter.isForceRelayOnly("connect.facebook.net"))
+        assertTrue(DomainRouter.isNoOobTlsSplit("connect.facebook.net"))
+        assertTrue(DomainRouter.isInstagramEdgeHost("www.instagram.com"))
+        assertTrue(DomainRouter.isInstagramEdgeHost("i.instagram.com"))
+        assertFalse(DomainRouter.isInstagramEdgeHost("scontent-arn2-1.cdninstagram.com"))
+        assertTrue(DomainRouter.isMetaIpv4("157.240.205.174"))
+        assertTrue(DomainRouter.isMetaIpv4("31.13.72.53"))
+        assertTrue(DomainRouter.isMetaIpv4("57.144.244.128"))
+        assertFalse(DomainRouter.isMetaIpv4("142.251.157.4"))
+        val qBytes = DnsParser.buildAQuery("i.instagram.com")
+        assertNotNull(qBytes)
+        val parsedQ = DnsParser.parseQuestion(qBytes!!)
+        assertNotNull(parsedQ)
+        assertEquals("i.instagram.com", parsedQ!!.qname)
+        assertEquals(1, parsedQ.qtype)
+        // Build synthetic DNS response (CNAME -> A 157.240.205.63) and verify parseAAnswers
+        val resp = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x42, 0x51, 0x81.toByte(), 0x80.toByte(), 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00))
+            write(qBytes.copyOfRange(12, qBytes.size))
+            // Answer 1: CNAME pointer 0xC00C -> "x.c"
+            write(byteArrayOf(0xC0.toByte(), 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x05, 0x01, 'x'.code.toByte(), 0x01, 'c'.code.toByte(), 0x00))
+            // Answer 2: A pointer 0xC00C -> 157.240.205.63
+            write(byteArrayOf(0xC0.toByte(), 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 157.toByte(), 240.toByte(), 205.toByte(), 63.toByte()))
+        }.toByteArray()
+        assertEquals(listOf("157.240.205.63"), DnsParser.parseAAnswers(resp))
+        assertEquals("*.instagram.com", com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("i.instagram.com"))
+        assertEquals("*.instagram.com", com.quicbraslet.android.vpn.LocalSocks5Router.strategyKey("graph.instagram.com"))
+        val metaOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
+            noOob = true,
+            cachedStrategy = null,
+            globalWinner = null,
+            tlsRecOobWinCount = 5,
+            isGgcMedia = false,
+        )
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_NO_OOB, metaOrder[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISORDER_MID, metaOrder[1])
+    }
+
+    @Test
+    fun testQuickSettingsTileVisualAndToggle() {
+        val online = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_ONLINE,
+            configuredMode = BrasletConfig.MODE_ONLINE,
+            activeProfileName = "Встроенный EU",
+        )
+        assertTrue(online.active)
+        assertFalse(online.busy)
+        assertEquals("QUIC-Браслет", online.label)
+        assertEquals("Встроенный EU", online.subtitle)
+        assertTrue(com.quicbraslet.android.widget.BrasletTileFormatter.shouldStopOnClick(RuntimeStats.STATE_ONLINE))
+
+        val onlineFallback = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_ONLINE,
+            configuredMode = BrasletConfig.MODE_ONLINE,
+            activeProfileName = "  ",
+        )
+        assertEquals("Онлайн", onlineFallback.subtitle)
+
+        val local = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_LOCAL,
+            configuredMode = BrasletConfig.MODE_LOCAL,
+            activeProfileName = "Локально",
+        )
+        assertTrue(local.active)
+        assertEquals("Локальный", local.subtitle)
+        assertTrue(com.quicbraslet.android.widget.BrasletTileFormatter.shouldStopOnClick(RuntimeStats.STATE_LOCAL))
+
+        val connecting = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_CONNECTING,
+            configuredMode = BrasletConfig.MODE_ONLINE,
+            activeProfileName = "Встроенный EU",
+        )
+        assertTrue(connecting.active)
+        assertTrue(connecting.busy)
+        assertEquals("Подключение...", connecting.subtitle)
+        assertTrue(com.quicbraslet.android.widget.BrasletTileFormatter.shouldStopOnClick(RuntimeStats.STATE_CONNECTING))
+
+        val offOnline = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_OFF,
+            configuredMode = BrasletConfig.MODE_ONLINE,
+            activeProfileName = "",
+        )
+        assertFalse(offOnline.active)
+        assertEquals("Выкл · Онлайн", offOnline.subtitle)
+        assertFalse(com.quicbraslet.android.widget.BrasletTileFormatter.shouldStopOnClick(RuntimeStats.STATE_OFF))
+
+        val offLocal = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_OFF,
+            configuredMode = BrasletConfig.MODE_LOCAL,
+            activeProfileName = "",
+        )
+        assertFalse(offLocal.active)
+        assertEquals("Выкл · Локальный", offLocal.subtitle)
+
+        val err = com.quicbraslet.android.widget.BrasletTileFormatter.resolve(
+            state = RuntimeStats.STATE_ERROR,
+            configuredMode = BrasletConfig.MODE_ONLINE,
+            activeProfileName = "",
+        )
+        assertFalse(err.active)
+        assertEquals("Ошибка", err.subtitle)
+        assertFalse(com.quicbraslet.android.widget.BrasletTileFormatter.shouldStopOnClick(RuntimeStats.STATE_ERROR))
+    }
+
+    @Test
+    fun testProfileUriRoundTripRedactionAndQrEncoder() {
+        val pin = "a".repeat(64)
+        val src = ServerProfile(
+            id = "srv_test1",
+            name = "Мой EU Сервер",
+            euEndpoint = "203.0.113.10:8444",
+            mskEndpoint = "203.0.113.20:8443",
+            token = "MySecretTok99",
+            useTls = true,
+            serverSpkiPin = pin,
+            builtin = false,
+            routeAllApps = false,
+        )
+        val uri = src.toShareUri()
+        assertTrue(uri.startsWith("quicbraslet://v1?"))
+        // Secret redaction must scrub token=... inside quicbraslet:// links
+        val scrubbed = BrasletConfig.redactSecrets("Imported $uri")
+        assertFalse(scrubbed.contains("MySecretTok99"))
+        assertTrue(scrubbed.contains("token=[СКРЫТО]"))
+
+        val (parsed, errMsg) = BrasletConfig.parseProfileUri(uri)
+        assertEquals("", errMsg)
+        assertNotNull(parsed)
+        assertEquals("Мой EU Сервер", parsed!!.name)
+        assertEquals("203.0.113.10:8444", parsed.euEndpoint)
+        assertEquals("203.0.113.20:8443", parsed.mskEndpoint)
+        assertEquals("MySecretTok99", parsed.token)
+        assertEquals(pin, parsed.serverSpkiPin)
+        assertEquals(listOf(pin), parsed.effectiveSpkiPins())
+        assertTrue(parsed.effectiveUseTls())
+        assertFalse(parsed.routeAllApps)
+
+        // JSON persistence preserves serverSpkiPin and active config exposes it via effectiveSpkiPins()
+        val json = BrasletConfig.serializeProfiles(listOf(BrasletConfig.makeBuiltinEuProfile(), parsed))
+        val reloaded = BrasletConfig.parseProfiles(json)
+        assertNotNull(reloaded)
+        val customReloaded = reloaded!!.first { !it.builtin }
+        assertEquals(pin, customReloaded.serverSpkiPin)
+        assertEquals(listOf(pin), BrasletConfig(profiles = reloaded).withSelectedProfile(customReloaded.id).effectiveSpkiPins())
+
+        // Reject bad scheme, short token, bad pin, and built-in public EU duplicate
+        assertNull(BrasletConfig.parseProfileUri("https://example.com/?eu=1.2.3.4:8443&token=12345678").first)
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=1.2.3.4:8443&token=short").first)
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=1.2.3.4:8443&token=12345678&pin=deadbeef").first)
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=${BrasletConfig.PUBLIC_EU_ENDPOINT}&token=${BrasletConfig.PUBLIC_QUIC_TOKEN}").first)
+
+        // Offline ISO/IEC 18004 QR encoder handles both short (V1) and full URI with SPKI pin (V8+)
+        val qSmall = QrCodeEncoder.encode("Hello")
+        assertEquals(21, qSmall.size)
+        assertTrue(qSmall[0][0] && qSmall[3][3] && !qSmall[1][1]) // top-left finder
+        val qUri = QrCodeEncoder.encode(uri)
+        assertTrue(qUri.size >= 45)
+        assertEquals(qUri.size, qUri[0].size)
+        // Dark module invariant at (size - 8, 8)
+        assertTrue(qUri[qUri.size - 8][8])
     }
 
     private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {

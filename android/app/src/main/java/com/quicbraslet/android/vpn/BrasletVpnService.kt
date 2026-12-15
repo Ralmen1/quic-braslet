@@ -389,11 +389,13 @@ class BrasletVpnService : VpnService() {
                 stopTunnelInternal(silent = true, removeForeground = true)
                 RuntimeStats.state = RuntimeStats.STATE_OFF
                 RuntimeStats.notifyListeners()
+                BrasletWidgetProvider.updateAllWidgets(this)
             }
             fut.get(2, TimeUnit.SECONDS)
         } catch (_: Exception) {
             stopTunnelInternal(silent = true, removeForeground = true)
             RuntimeStats.state = RuntimeStats.STATE_OFF
+            BrasletWidgetProvider.updateAllWidgets(this)
         } finally {
             lifecycleExec.shutdownNow()
         }

@@ -33,6 +33,7 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 GEO_POST_HEADER_SUFFIXES = (
     "googlevideo.com",
+    "xn--ngstr-lra8j.com",
 )
 
 GEO_FORCE_RELAY_ONLY_SUFFIXES = (
@@ -43,6 +44,15 @@ GEO_FORCE_RELAY_ONLY_SUFFIXES = (
     "chatgpt.com",
     "openai.com",
     "instagram.com",
+    "cdninstagram.com",
+    "fbcdn.net",
+    "facebook.com",
+    "facebook.net",
+    "fbsbx.com",
+    "threads.net",
+    "whatsapp.com",
+    "whatsapp.net",
+    "meta.com",
 )
 
 GOOGLE_ANYCAST_SUFFIXES = (
@@ -60,6 +70,24 @@ GOOGLE_ANYCAST_SUFFIXES = (
 def _match_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
     h = host.lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in suffixes)
+
+
+def extract_ggc_cluster_key(host: str) -> str | None:
+    """Group sibling ISP-hosted YouTube GGC caches (e.g. rr1---sn-hxb54vo-304d.googlevideo.com -> ggc:sn-hxb54vo)."""
+    h = host.lower().strip().rstrip(".")
+    if h.endswith(".googlevideo.com"):
+        sub = h[: -len(".googlevideo.com")]
+    elif h.endswith(".xn--ngstr-lra8j.com"):
+        sub = h[: -len(".xn--ngstr-lra8j.com")]
+    else:
+        return None
+    idx = sub.find("---sn-")
+    if idx < 0:
+        return None
+    parts = sub[idx + 3 :].split("-")
+    if len(parts) < 2 or parts[0] != "sn" or len(parts[1]) < 4:
+        return None
+    return f"ggc:{parts[0]}-{parts[1]}"
 
 
 def detect_physical_interface() -> tuple[str, int]:
@@ -318,30 +346,50 @@ class QuicBoosterProxy:
         self.total_switched_direct = 0
         self.total_fallbacks = 0
         self.total_resets_intercepted = 0
+        self._ggc_direct_validated = 0
+        self._ggc_quic_fails = 0
         self.relay_eu: Any = None
         self.relay_msk: Any = None
 
     def is_domain_incompatible(self, sni: str, now: float | None = None) -> bool:
         h = sni.lower().rstrip(".")
-        ts = self._incompatible_domains.get(h)
-        if ts is None:
-            return False
         t = time.perf_counter() if now is None else now
-        if t - ts < self.INCOMPATIBLE_TTL_S:
-            return True
-        self._incompatible_domains.pop(h, None)
+        ts = self._incompatible_domains.get(h)
+        if ts is not None:
+            if t - ts < self.INCOMPATIBLE_TTL_S:
+                return True
+            self._incompatible_domains.pop(h, None)
+        ck = extract_ggc_cluster_key(h)
+        if ck is not None:
+            cts = self._incompatible_domains.get(ck)
+            if cts is not None:
+                if t - cts < self.INCOMPATIBLE_TTL_S:
+                    return True
+                self._incompatible_domains.pop(ck, None)
+        if h.endswith(".googlevideo.com") or h.endswith(".xn--ngstr-lra8j.com"):
+            wts = self._incompatible_domains.get("*.googlevideo.com")
+            if wts is not None:
+                if t - wts < self.INCOMPATIBLE_TTL_S:
+                    return True
+                self._incompatible_domains.pop("*.googlevideo.com", None)
         return False
 
-    def mark_domain_incompatible(self, sni: str) -> None:
+    def mark_domain_incompatible(self, sni: str, mark_cluster: bool = False) -> None:
         h = sni.lower().rstrip(".")
         if not h:
             return
         if len(self._incompatible_domains) >= 512:
             self._incompatible_domains.clear()
-        self._incompatible_domains[h] = time.perf_counter()
+        now = time.perf_counter()
+        self._incompatible_domains[h] = now
+        ck = extract_ggc_cluster_key(h) if mark_cluster else None
+        if ck is not None:
+            self._incompatible_domains[ck] = now
         if self._on_domain_incompatible is not None:
             try:
                 self._on_domain_incompatible(h)
+                if ck is not None:
+                    self._on_domain_incompatible(ck)
             except Exception:
                 pass
 
@@ -351,19 +399,31 @@ class QuicBoosterProxy:
         assert self.relay_eu is not None
         return self.relay_eu
 
+    NEGATIVE_DNS_TTL_S = 15.0
+
     def _resolve(self, host: str, relay: Any = None) -> str | None:
         now = time.perf_counter()
         cache_key = f"{getattr(relay, 'name', 'LOC')}:{host}"
         cached = self._dns_cache.get(cache_key)
-        if cached and now - cached[1] < 300:
-            return cached[0]
+        if cached is not None:
+            cached_ip, cached_ts = cached
+            if cached_ip and now - cached_ts < 300.0:
+                return cached_ip
+            if not cached_ip and now - cached_ts < self.NEGATIVE_DNS_TTL_S:
+                return None
         if relay is not None:
-            remote_ip = relay.resolve_host(host, timeout=2.0)
+            was_connected = bool(getattr(relay, "_connected", True))
+            remote_ip = relay.resolve_host(host, timeout=1.5)
             if remote_ip and not remote_ip.startswith("127.") and remote_ip != "0.0.0.0":
                 if len(self._dns_cache) >= 1024:
                     self._dns_cache.clear()
                 self._dns_cache[cache_key] = (remote_ip, now)
                 return remote_ip
+            # Only cache negative DNS when relay stayed connected (never poison cache during brief 4G reconnects)
+            if was_connected and bool(getattr(relay, "_connected", True)):
+                if len(self._dns_cache) >= 1024:
+                    self._dns_cache.clear()
+                self._dns_cache[cache_key] = ("", now)
         return None
 
     def start_with_relays(self, relay_eu: Any, relay_msk: Any = None, background: bool = True) -> None:
@@ -425,6 +485,7 @@ class QuicBoosterProxy:
                     except Exception:
                         pass
             self._flows.clear()
+            self._pending.clear()
         try:
             self._wake_w.send(b"\x01")
         except (BlockingIOError, OSError):
@@ -530,29 +591,33 @@ class QuicBoosterProxy:
                 flow = None
 
         if flow is None:
-            if len(self._pending) > 512 and flow_key not in self._pending:
-                self._pending.pop(next(iter(self._pending)), None)
-            pend = self._pending.get(flow_key)
-            if pend is None:
-                reasm = q.StreamReassembler()
-                buffered: list[bytes] = []
-            else:
-                buffered, reasm, _ = pend
-            buffered.append(data)
-            for off, cdata in extract_crypto_from_quic_initial(data):
-                reasm.add(off, cdata)
-            sni = extract_sni_from_reasm(reasm)
-            if not sni:
-                if len(buffered) <= 10:
-                    self._pending[flow_key] = (buffered, reasm, now)
+            with self._lock:
+                if len(self._pending) > 512 and flow_key not in self._pending:
+                    self._pending.pop(next(iter(self._pending)), None)
+                pend = self._pending.get(flow_key)
+                if pend is None:
+                    reasm = q.StreamReassembler()
+                    buffered: list[bytes] = []
                 else:
-                    self._pending.pop(flow_key, None)
-                return
-            self._pending.pop(flow_key, None)
+                    buffered, reasm, _ = pend
+                buffered.append(data)
+                for off, cdata in extract_crypto_from_quic_initial(data):
+                    reasm.add(off, cdata)
+                sni = extract_sni_from_reasm(reasm)
+                if not sni:
+                    if len(buffered) <= 10:
+                        self._pending[flow_key] = (buffered, reasm, now)
+                    else:
+                        self._pending.pop(flow_key, None)
+                    return
+                self._pending.pop(flow_key, None)
+                buffered = list(buffered)
             relay = self._choose_relay(sni)
             ip = self._resolve(sni, relay=relay)
             if not ip:
-                safe_log(f"[БРАСЛЕТ] Не удалось найти IP для {sni}", self._log_cb)
+                if bool(getattr(relay, "_connected", True)):
+                    self.mark_domain_incompatible(sni, mark_cluster=True)
+                safe_log(f"[БРАСЛЕТ] Не удалось найти IP для {sni} -> перевод на локальный TCP", self._log_cb)
                 return
             c_scid = b""
             c_dcid = b""
@@ -563,7 +628,7 @@ class QuicBoosterProxy:
                     c_dcid = extract_dcid_from_quic_initial(b_pkt)
                 if c_scid and c_dcid:
                     break
-            is_geo = _match_suffix(sni, GEO_POST_HEADER_SUFFIXES)
+            is_geo = (sni.lower().rstrip(".") != "redirector.googlevideo.com") and _match_suffix(sni, GEO_POST_HEADER_SUFFIXES)
             force_relay_only = _match_suffix(sni, GEO_FORCE_RELAY_ONLY_SUFFIXES)
             is_google_anycast_no_msk = (
                 self.relay_msk is None
@@ -693,16 +758,24 @@ class QuicBoosterProxy:
                 self._log_cb,
             )
 
-    def _fallback_to_relay_only(self, flow: QuicFlow, reason: str) -> None:
+    def _fallback_to_relay_only(self, flow: QuicFlow, reason: str, mark_cluster: bool = False) -> None:
         if flow.stage == "RELAY_ONLY":
             return
         flow.stage = "RELAY_ONLY"
         flow.ping_pong_enabled = False
         self.total_fallbacks += 1
-        # Mark domain as incompatible with QUIC migration on current network and drop the stalled UDP flow
-        # instead of lingering in capped RELAY_ONLY (64-128KB server cap freezes video/thumbnails forever).
-        # Browser seamlessly falls back to TCP 443 (Zero-MITM bridge on private server or local split on public EU).
-        self.mark_domain_incompatible(flow.sni)
+        # Mark domain (and ISP GGC cluster) as incompatible with QUIC migration
+        # and drop the stalled UDP flow instead of lingering in capped RELAY_ONLY.
+        self.mark_domain_incompatible(flow.sni, mark_cluster=(mark_cluster or flow.post_header_mode))
+        if flow.post_header_mode and self._ggc_direct_validated == 0:
+            self._ggc_quic_fails += 1
+            if self._ggc_quic_fails >= 2:
+                self.mark_domain_incompatible("*.googlevideo.com")
+                if self._ggc_quic_fails == 2:
+                    safe_log(
+                        "[АВТООТКАТ->TCP] Сеть блокирует QUIC для видео -> мгновенный локальный TCP",
+                        self._log_cb,
+                    )
         fkey = flow.flow_key if flow.flow_key is not None else flow.client_addr
         with self._lock:
             if self._flows.get(fkey) is flow:
@@ -724,7 +797,10 @@ class QuicBoosterProxy:
             flow.last_activity = time.perf_counter()
             flow.direct_tx_since_rx_at = 0.0
             flow.direct_tx_since_rx_count = 0
-            flow.direct_validated = True
+            if not flow.direct_validated:
+                flow.direct_validated = True
+                if flow.post_header_mode:
+                    self._ggc_direct_validated += 1
             flow.stats.direct_rx += len(data)
             self.totals.direct_rx += len(data)
             if not flow.ping_pong_enabled and not flow.relay_closed and flow.stats.direct_rx >= 4096:
@@ -738,38 +814,55 @@ class QuicBoosterProxy:
     def _maintenance_loop(self) -> None:
         while self._running:
             time.sleep(0.25)
-            now = time.perf_counter()
-            # Evict stale incomplete QUIC Initial entries (> 5s) so _pending cannot leak memory
-            for pk, (_buf, _r, ts) in list(self._pending.items()):
-                if now - ts > 5.0:
-                    self._pending.pop(pk, None)
-            with self._lock:
-                flows = list(self._flows.items())
-            for key, fl in flows:
-                if (
-                    fl.stage == "DIRECT"
-                    and (now - fl.switched_at) >= 1.0
-                    and fl.stats.direct_rx == fl.direct_rx_at_switch
-                ):
-                    self._fallback_to_relay_only(fl, "таймаут прямого пути 1.0с")
-                elif (
-                    fl.stage == "DIRECT"
-                    and fl.direct_tx_since_rx_at > 0.0
-                    and fl.direct_tx_since_rx_count >= 3
-                    and (now - fl.direct_tx_since_rx_at) >= 2.5
-                ):
-                    self._fallback_to_relay_only(fl, "зависание прямого пути 2.5с (NAT)")
-                # Expire truly idle flows after 180s (remove from _flows first, then close sockets cleanly)
-                if now - fl.last_activity > 180.0:
-                    with self._lock:
-                        self._flows.pop(key, None)
-                    if not fl.relay_closed:
-                        fl.relay.close_flow(fl.fid)
-                        fl.relay_closed = True
-                    ds = fl.direct_sock
-                    fl.direct_sock = None
-                    if ds:
-                        try:
-                            ds.close()
-                        except Exception:
-                            pass
+            try:
+                now = time.perf_counter()
+                # Evict stale incomplete QUIC Initial entries (> 5s) under lock so _pending cannot race or leak
+                with self._lock:
+                    for pk, (_buf, _r, ts) in list(self._pending.items()):
+                        if now - ts > 5.0:
+                            self._pending.pop(pk, None)
+                    flows = list(self._flows.items())
+                for key, fl in flows:
+                    if (
+                        fl.stage == "IGNITION"
+                        and fl.stats.relay_rx == 0
+                        and (now - fl.created_at) >= 1.5
+                    ):
+                        self._fallback_to_relay_only(
+                            fl, "таймаут зажигания 1.5с (узел недоступен через EU)", mark_cluster=True
+                        )
+                        continue
+                    if fl.stage == "IGNITION" and (now - fl.created_at) >= 2.5:
+                        self._fallback_to_relay_only(fl, "зависание зажигания 2.5с", mark_cluster=True)
+                        continue
+                    if (
+                        fl.stage == "DIRECT"
+                        and (now - fl.switched_at) >= 1.0
+                        and fl.stats.direct_rx == fl.direct_rx_at_switch
+                    ):
+                        self._fallback_to_relay_only(fl, "таймаут прямого пути 1.0с")
+                        continue
+                    elif (
+                        fl.stage == "DIRECT"
+                        and fl.direct_tx_since_rx_at > 0.0
+                        and fl.direct_tx_since_rx_count >= 3
+                        and (now - fl.direct_tx_since_rx_at) >= 2.5
+                    ):
+                        self._fallback_to_relay_only(fl, "зависание прямого пути 2.5с (NAT)")
+                        continue
+                    # Expire truly idle flows after 180s (remove from _flows first, then close sockets cleanly)
+                    if now - fl.last_activity > 180.0:
+                        with self._lock:
+                            self._flows.pop(key, None)
+                        if not fl.relay_closed:
+                            fl.relay.close_flow(fl.fid)
+                            fl.relay_closed = True
+                        ds = fl.direct_sock
+                        fl.direct_sock = None
+                        if ds:
+                            try:
+                                ds.close()
+                            except Exception:
+                                pass
+            except Exception:
+                pass

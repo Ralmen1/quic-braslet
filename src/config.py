@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -41,6 +42,9 @@ _DOMAIN_RE = re.compile(
 )
 _AUTH_SECRET_RE = re.compile(r"(AUTH\s+)(\S+)", re.IGNORECASE)
 _DPAPI_SECRET_RE = re.compile(r"dpapi:[A-Za-z0-9+/=_-]+")
+_URI_TOKEN_RE = re.compile(r"([?&]token=)([^&\s]+)", re.IGNORECASE)
+
+PROFILE_URI_SCHEME = "quicbraslet"
 
 SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
     "chatgpt": (
@@ -111,7 +115,6 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "discord.gg",
         "discordapp.com",
         "discordapp.net",
-        "discord.media",
     ),
     "books_forums": (
         "flibusta.is",
@@ -122,7 +125,26 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "rutracker.wiki",
         "nyaa.si",
     ),
+    "supercell": (
+        "brawlstarsgame.com",
+        "supercell.com",
+        "supercell.net",
+        "supercellid.com",
+        "clashroyaleapp.com",
+        "clashofclans.com",
+        "boombeach.com",
+        "haydaygame.com",
+        "squadbusters.com",
+        "supercellgames.com",
+    ),
 }
+
+
+def is_valid_spki_pin(raw: str) -> bool:
+    s = (raw or "").strip().lower().replace(":", "")
+    if not s:
+        return True
+    return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
 
 
 @dataclass
@@ -143,6 +165,7 @@ class ServerProfile:
     enable_telegram: bool = True
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
+    enable_supercell: bool = True
     extra_tcp_domains: list[str] = field(default_factory=list)
 
     def is_valid(self) -> bool:
@@ -153,6 +176,8 @@ class ServerProfile:
             m_ep = parse_endpoint(self.msk_endpoint)
             if m_ep is None or m_ep == parse_endpoint(self.eu_endpoint):
                 return False
+        if not is_valid_spki_pin(self.server_spki_pin):
+            return False
         return len(tok) >= 8 and not any(c.isspace() for c in tok)
 
     def effective_spki_pins(self) -> tuple[str, ...]:
@@ -180,6 +205,7 @@ class ServerProfile:
                 self.enable_telegram,
                 self.enable_discord_tcp,
                 self.enable_books_forums,
+                self.enable_supercell,
             )
             if flag
         )
@@ -202,6 +228,7 @@ def make_builtin_eu_profile() -> ServerProfile:
         enable_telegram=True,
         enable_discord_tcp=True,
         enable_books_forums=True,
+        enable_supercell=False,
         extra_tcp_domains=[],
     )
 
@@ -226,6 +253,7 @@ class AppConfig:
     enable_telegram: bool = True
     enable_discord_tcp: bool = True
     enable_books_forums: bool = True
+    enable_supercell: bool = False
     extra_tcp_domains: list[str] = field(default_factory=list)
     route_all_apps: bool = False
     theme: str = "dark"  # "dark" (Swiss Minimal 2.0) or "light"
@@ -285,6 +313,7 @@ class AppConfig:
                     enable_telegram=bool(p.enable_telegram),
                     enable_discord_tcp=bool(p.enable_discord_tcp),
                     enable_books_forums=bool(p.enable_books_forums),
+                    enable_supercell=bool(p.enable_supercell),
                     extra_tcp_domains=[str(d).strip().lower() for d in p.extra_tcp_domains if str(d).strip()],
                 )
             )
@@ -311,6 +340,7 @@ class AppConfig:
                         enable_telegram=bool(self.enable_telegram),
                         enable_discord_tcp=bool(self.enable_discord_tcp),
                         enable_books_forums=bool(self.enable_books_forums),
+                        enable_supercell=bool(self.enable_supercell) if self.extra_tcp_domains else True,
                         extra_tcp_domains=[str(d).strip().lower() for d in self.extra_tcp_domains if str(d).strip()],
                     )
                 )
@@ -349,6 +379,7 @@ class AppConfig:
             self.enable_telegram = True
             self.enable_discord_tcp = True
             self.enable_books_forums = True
+            self.enable_supercell = False
             self.extra_tcp_domains = []
         else:
             self.route_all_apps = bool(p.route_all_apps)
@@ -358,6 +389,7 @@ class AppConfig:
             self.enable_telegram = bool(p.enable_telegram)
             self.enable_discord_tcp = bool(p.enable_discord_tcp)
             self.enable_books_forums = bool(p.enable_books_forums)
+            self.enable_supercell = bool(p.enable_supercell)
             self.extra_tcp_domains = list(p.extra_tcp_domains)
 
     def select_profile(self, profile_id: str) -> bool:
@@ -387,6 +419,7 @@ class AppConfig:
             enable_telegram=bool(profile.enable_telegram),
             enable_discord_tcp=bool(profile.enable_discord_tcp),
             enable_books_forums=bool(profile.enable_books_forums),
+            enable_supercell=bool(profile.enable_supercell),
             extra_tcp_domains=[str(d).strip().lower() for d in profile.extra_tcp_domains if str(d).strip()],
         )
         for i, existing in enumerate(self.profiles):
@@ -412,6 +445,7 @@ class AppConfig:
             "enable_telegram",
             "enable_discord_tcp",
             "enable_books_forums",
+            "enable_supercell",
         ):
             if attr in patch:
                 setattr(p, attr, bool(patch[attr]))
@@ -472,6 +506,7 @@ class AppConfig:
                 self.enable_telegram,
                 self.enable_discord_tcp,
                 self.enable_books_forums,
+                self.enable_supercell,
             )
             if flag
         )
@@ -493,6 +528,8 @@ class AppConfig:
         if self.enable_books_forums:
             out.extend(SERVICE_DOMAIN_GROUPS["books_forums"])
             out.append("challenges.cloudflare.com")
+        if self.enable_supercell:
+            out.extend(SERVICE_DOMAIN_GROUPS["supercell"])
         out.extend(SERVICE_DOMAIN_GROUPS["geo_unblock"])
         for d in self.extra_tcp_domains:
             clean = d.strip().lower().lstrip(".").rstrip(".")
@@ -522,7 +559,7 @@ class AppConfig:
             return f"{p.name} · фиксированный список"
         if p.route_all_apps:
             return f"{p.name} · Все сайты и приложения"
-        return f"{p.name} · Группы {p.enabled_service_count()} из 6 · Домены {len(p.extra_tcp_domains)}"
+        return f"{p.name} · Группы {p.enabled_service_count()} из 7 · Домены {len(p.extra_tcp_domains)}"
 
 
 def parse_endpoint(raw: str, default_port: int = 8443) -> tuple[str, int] | None:
@@ -656,14 +693,96 @@ def normalize_custom_domains(raw: str) -> tuple[list[str], list[str]]:
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Scrub authentication tokens and DPAPI blobs from any text before logging or display."""
+    """Scrub authentication tokens, quicbraslet:// URI tokens, and DPAPI blobs from any text before logging or display."""
     out = _AUTH_SECRET_RE.sub(r"\1[СКРЫТО]", text)
     out = _DPAPI_SECRET_RE.sub("dpapi:[СКРЫТО]", out)
+    out = _URI_TOKEN_RE.sub(r"\1[СКРЫТО]", out)
     for sec in extra_secrets:
         s = (sec or "").strip()
         if len(s) >= 6 and s != PUBLIC_QUIC_TOKEN and s in out:
             out = out.replace(s, "[СКРЫТО]")
     return out
+
+
+def build_profile_uri(profile: ServerProfile) -> str:
+    """Build portable one-click `quicbraslet://v1?...` invite link for a custom server profile."""
+    if profile.builtin:
+        raise ValueError("Встроенный EU-профиль нельзя экспортировать ссылкой.")
+    eu = profile.eu_endpoint.strip()
+    tok = profile.token.strip()
+    if parse_endpoint(eu) is None or len(tok) < 8 or any(c.isspace() for c in tok):
+        raise ValueError("Профиль заполнен некорректно: укажи адрес и токен.")
+    params: list[tuple[str, str]] = [
+        ("eu", eu),
+        ("token", tok),
+    ]
+    clean_name = profile.name.strip()[:40]
+    if clean_name:
+        params.append(("name", clean_name))
+    params.append(("tls", "1" if profile.effective_use_tls() else "0"))
+    pin = profile.server_spki_pin.strip().lower().replace(":", "")
+    if pin:
+        if not is_valid_spki_pin(pin):
+            raise ValueError("Некорректный SPKI-пин (нужно 64 hex-символа).")
+        params.append(("pin", pin))
+    msk = profile.msk_endpoint.strip()
+    if msk and parse_endpoint(msk) is not None and parse_endpoint(msk) != parse_endpoint(eu):
+        params.append(("msk", msk))
+    if not profile.route_all_apps:
+        params.append(("all", "0"))
+    return f"{PROFILE_URI_SCHEME}://v1?{urllib.parse.urlencode(params, quote_via=urllib.parse.quote)}"
+
+
+def parse_profile_uri(raw: str) -> tuple[ServerProfile | None, str]:
+    """Parse and validate a `quicbraslet://v1?...` profile URI -> (ServerProfile | None, error_message)."""
+    text = (raw or "").strip()
+    if not text:
+        return None, "Вставь ссылку вида quicbraslet://v1?eu=...&token=..."
+    if len(text) > 2048:
+        return None, "Ссылка слишком длинная."
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() != PROFILE_URI_SCHEME:
+        return None, "Неверный формат ссылки (должна начинаться с quicbraslet://)."
+    host_ver = (parsed.netloc or "").strip().lower()
+    if host_ver not in ("v1", "import", "profile", ""):
+        return None, f"Неподдерживаемая версия ссылки: {host_ver}"
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    eu = (qs.get("eu", [""])[0] or "").strip()
+    tok = (qs.get("token", [""])[0] or "").strip()
+    name = (qs.get("name", [""])[0] or "").strip()[:40]
+    tls_raw = (qs.get("tls", ["1"])[0] or "1").strip().lower()
+    pin = (qs.get("pin", [""])[0] or "").strip().lower().replace(":", "")
+    msk = (qs.get("msk", [""])[0] or "").strip()
+    all_raw = (qs.get("all", ["1"])[0] or "1").strip().lower()
+
+    ep = parse_endpoint(eu)
+    if ep is None:
+        return None, "В ссылке некорректный адрес сервера (eu)."
+    if len(tok) < 8 or any(c.isspace() for c in tok):
+        return None, "В ссылке некорректный токен (минимум 8 символов без пробелов)."
+    if pin and not is_valid_spki_pin(pin):
+        return None, "В ссылке некорректный SPKI-пин (должно быть 64 hex-символа)."
+    if msk:
+        mep = parse_endpoint(msk)
+        if mep is None or mep == ep:
+            return None, "В ссылке некорректный резервный адрес (msk)."
+    if is_public_endpoint_and_token(eu, tok):
+        return None, "Это встроенный публичный EU-сервер, он уже есть в списке."
+
+    use_tls = True if pin else (tls_raw not in ("0", "false", "no", "off"))
+    route_all = all_raw not in ("0", "false", "no", "off")
+    prof = ServerProfile(
+        id=f"srv_{uuid.uuid4().hex[:8]}",
+        name=name or ep[0],
+        eu_endpoint=f"{ep[0]}:{ep[1]}",
+        msk_endpoint=f"{parse_endpoint(msk)[0]}:{parse_endpoint(msk)[1]}" if msk else "",  # type: ignore[index]
+        token=tok,
+        use_tls=use_tls,
+        server_spki_pin=pin,
+        builtin=False,
+        route_all_apps=route_all,
+    )
+    return prof, ""
 
 
 def _dpapi_protect(text: str) -> str | None:
@@ -720,15 +839,20 @@ def _dpapi_unprotect(encoded: str) -> str | None:
 def _decrypt_token(raw_tok: str) -> str:
     s = (raw_tok or "").strip()
     if s.startswith("dpapi:"):
-        return (_dpapi_unprotect(s) or "").strip()
+        dec = _dpapi_unprotect(s)
+        if dec is None:
+            raise RuntimeError("Не удалось расшифровать сохранённый токен через Windows DPAPI.")
+        return dec.strip()
     return s
 
 
 def _encrypt_token(tok: str) -> str:
     s = (tok or "").strip()
     if s and s != PUBLIC_QUIC_TOKEN:
-        enc = _dpapi_protect(s)
-        if enc:
+        if sys.platform == "win32":
+            enc = _dpapi_protect(s)
+            if not enc:
+                raise RuntimeError("Не удалось зашифровать токен через Windows DPAPI.")
             return enc
     return s
 
@@ -766,6 +890,7 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
     legacy_tg = bool(data.get("enable_telegram", True))
     legacy_disc = bool(data.get("enable_discord_tcp", True))
     legacy_books = bool(data.get("enable_books_forums", True))
+    legacy_supercell = bool(data.get("enable_supercell", True))
 
     raw_profiles = data.get("profiles")
     if isinstance(raw_profiles, list) and ver >= 2:
@@ -798,6 +923,7 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
                     enable_telegram=bool(item.get("enable_telegram", legacy_tg)),
                     enable_discord_tcp=bool(item.get("enable_discord_tcp", legacy_disc)),
                     enable_books_forums=bool(item.get("enable_books_forums", legacy_books)),
+                    enable_supercell=bool(item.get("enable_supercell", True)),
                     extra_tcp_domains=p_extra,
                 )
             )
@@ -828,6 +954,7 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
                 enable_telegram=legacy_tg,
                 enable_discord_tcp=legacy_disc,
                 enable_books_forums=legacy_books,
+                enable_supercell=legacy_supercell,
                 extra_tcp_domains=list(extra),
             )
             profiles.append(migrated)
@@ -843,6 +970,7 @@ def _parse_config_dict(data: dict[str, Any]) -> tuple[AppConfig, bool]:
         enable_telegram=legacy_tg,
         enable_discord_tcp=legacy_disc,
         enable_books_forums=legacy_books,
+        enable_supercell=legacy_supercell,
         extra_tcp_domains=extra,
         theme=theme,
         config_version=CONFIG_VERSION,

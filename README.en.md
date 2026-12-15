@@ -9,7 +9,7 @@ Only the initial 5-16 KB handshake traverses a lightweight helper server while b
 
 [![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=Download&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-quick-start)
-[![Android](https://img.shields.io/badge/Android-10--15%20%28no%20root%29-3fb950?style=for-the-badge)](#android-no-root)
+[![Android](https://img.shields.io/badge/Android-8--15%20%2F%20TV%20%28no%20root%29-3fb950?style=for-the-badge)](#android-no-root)
 [![RFC 9000](https://img.shields.io/badge/Protocol-RFC%209000%20QUIC%20Migration-00df9a?style=for-the-badge)](#core-technique-rfc-9000-quic-connection-migration-quicstep--stork)
 [![Zero MITM](https://img.shields.io/badge/Zero--MITM-No%20TLS%20Interception-3fb950?style=for-the-badge)](SECURITY.md)
 [![License](https://img.shields.io/badge/License-MIT-30363d?style=for-the-badge)](LICENSE)
@@ -122,9 +122,9 @@ Real wire measurements captured with stock Google Chrome (HTTP/3, RFC 9000) thro
 3. Select **`Онлайн`** (Online) or **`Локальный`** (Local) and click the central power ring.
 
 ### Android (no root)
-1. Download **`QuicBraslet-android.apk`** from **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** and install (Android 10-15, no root required).
+1. Download **`QuicBraslet-android.apk`** (`~1.6 MB`) from **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** and install on phone or TV box (Android 8-15 / Android TV, no root required).
 2. Approve the local Android `VpnService` profile (`hev-socks5-tunnel`).
-3. Choose **Online** or **Local** and tap the ring (optional home screen widget available).
+3. Choose **Online** or **Local** and tap the ring (D-pad remote supported on TV boxes; optional home widget and Quick Settings tile available).
 
 ### Self-Hosted Helper Server (1 Minute, Optional)
 Run `server/helper_server.py` on any Linux VPS with Python 3.10+ (zero external pip dependencies):
@@ -132,11 +132,15 @@ Run `server/helper_server.py` on any Linux VPS with Python 3.10+ (zero external 
 ```bash
 # 1. Generate a strong ASCII base64url token
 TOKEN=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')
-echo "Token: $TOKEN"
 
 # 2. Launch helper server (auto-generates self-signed TLS cert via openssl)
 python3 server/helper_server.py --listen 0.0.0.0 --port 8443 --token "$TOKEN"
+
+# 3. Print a ready-to-import quicbraslet:// subscription URI and terminal QR code (with SPKI pin)
+python3 server/helper_server.py --port 8443 --token "$TOKEN" --print-uri YOUR_SERVER_IP --uri-name "My Server" --qr
 ```
+
+Scan the QR code with your phone camera or tap **Paste** in `Servers` (Windows / Android) for 1-tap import.
 
 Optionally extract the SHA-256 SPKI fingerprint for strict TLS pinning in the client:
 

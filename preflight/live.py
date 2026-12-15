@@ -107,6 +107,24 @@ class LiveSummary:
         return [r for r in self.results if not r.ok]
 
 
+def _parse_http_probe_buffer(buf: bytes, min_bytes: int) -> tuple[bool, str, int]:
+    """Strictly evaluate an HTTP/1.x response buffer: reject 4xx/5xx and header-only responses."""
+    body_sep = buf.find(b"\r\n\r\n")
+    head_raw = buf[:body_sep] if body_sep >= 0 else buf[:256]
+    head_lines = head_raw.decode("latin1", errors="ignore").splitlines()
+    status_line = head_lines[0] if head_lines else "EMPTY"
+    body_len = len(buf) - (body_sep + 4) if body_sep >= 0 else 0
+    m = re.match(r"^HTTP/1\.[01]\s+(\d{3})\b", status_line)
+    if not m or body_sep < 0:
+        return False, status_line, body_len
+    code = int(m.group(1))
+    if not (200 <= code < 400):
+        return False, status_line, body_len
+    if code in (204, 304):
+        return True, status_line, body_len
+    return body_len >= min_bytes, status_line, body_len
+
+
 def _https_probe(host: str, path: str = "/", timeout: float = 8.0, min_bytes: int = 256) -> tuple[bool, str]:
     t0 = time.monotonic()
     ctx = ssl.create_default_context()
@@ -125,7 +143,8 @@ def _https_probe(host: str, path: str = "/", timeout: float = 8.0, min_bytes: in
                 ).encode("ascii")
                 tls.sendall(req)
                 buf = bytearray()
-                while len(buf) < max(min_bytes, 4096):
+                max_read = max(65536, min_bytes + 16384)
+                while len(buf) < max_read:
                     chunk = tls.recv(4096)
                     if not chunk:
                         break
@@ -133,16 +152,14 @@ def _https_probe(host: str, path: str = "/", timeout: float = 8.0, min_bytes: in
                     sep = buf.find(b"\r\n\r\n")
                     if sep >= 0:
                         st_line = bytes(buf[: min(sep, 64)]).decode("latin1", errors="ignore").splitlines()[0]
-                        if " 204 " in st_line or " 304 " in st_line:
+                        m = re.match(r"^HTTP/1\.[01]\s+(\d{3})\b", st_line)
+                        code = int(m.group(1)) if m else 0
+                        if code in (204, 304) or code >= 400:
                             break
                         if len(buf) - (sep + 4) >= min_bytes:
                             break
         ms = int((time.monotonic() - t0) * 1000)
-        head = bytes(buf[:256]).decode("latin1", errors="ignore").splitlines()
-        status_line = head[0] if head else "EMPTY"
-        body_sep = buf.find(b"\r\n\r\n")
-        body_len = len(buf) - (body_sep + 4) if body_sep >= 0 else 0
-        ok = status_line.startswith("HTTP/1.") and (len(buf) >= min_bytes)
+        ok, status_line, body_len = _parse_http_probe_buffer(bytes(buf), min_bytes)
         return ok, f"{status_line} ({body_len}B body, {ms}ms, ip={ip})"
     except Exception as exc:
         ms = int((time.monotonic() - t0) * 1000)

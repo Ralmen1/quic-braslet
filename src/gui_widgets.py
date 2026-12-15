@@ -10,6 +10,8 @@ from typing import Callable
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPointF,
     QRectF,
     Qt,
@@ -28,7 +30,9 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractButton,
+    QDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -124,6 +128,155 @@ def is_reduced_motion_enabled() -> bool:
     except Exception:
         pass
     return False
+
+
+def animate_dialog_fade_in(dlg: QDialog, duration_ms: int = 185) -> None:
+    """Smooth interrupt-safe windowOpacity entrance for modal QDialogs."""
+    if is_reduced_motion_enabled():
+        return
+    try:
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None and app.platformName().lower() == "offscreen":
+            return
+    except Exception:
+        pass
+    dlg.setWindowOpacity(0.0)
+    anim = QVariantAnimation(dlg)
+    anim.setDuration(duration_ms)
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.valueChanged.connect(lambda v: dlg.setWindowOpacity(float(v)))
+    dlg._fade_in_anim = anim  # type: ignore[attr-defined]
+    QTimer.singleShot(0, anim.start)
+
+
+class _SmoothPressOverlay(QWidget):
+    """Lightweight non-intercepting tint overlay drawn inside interactive buttons/cards for silky hover+press feedback."""
+
+    def __init__(self, target: QWidget, radius: float = 11.0, dark_tint: bool = True) -> None:
+        super().__init__(target)
+        self._radius = radius
+        self._dark_tint = dark_tint
+        self._hover_t = 0.0
+        self._press_t = 0.0
+        self._pressed = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover)
+
+        self._press_anim = QVariantAnimation(self)
+        self._press_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._press_anim.valueChanged.connect(self._on_press)
+
+        target.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        target.installEventFilter(self)
+        self.setGeometry(target.rect())
+        self.raise_()
+        self.show()
+
+    def set_dark_tint(self, dark: bool) -> None:
+        self._dark_tint = dark
+        self.update()
+
+    def _on_hover(self, v: object) -> None:
+        self._hover_t = float(v)
+        self.update()
+
+    def _on_press(self, v: object) -> None:
+        self._press_t = float(v)
+        self.update()
+
+    def _anim_hover(self, dst: float, dur: int) -> None:
+        if is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_t = dst
+            self.update()
+            return
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(dur)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(dst)
+        self._hover_anim.start()
+
+    def _anim_press(self, dst: float, dur: int) -> None:
+        if is_reduced_motion_enabled():
+            self._press_anim.stop()
+            self._press_t = dst
+            self.update()
+            return
+        self._press_anim.stop()
+        self._press_anim.setDuration(dur)
+        self._press_anim.setStartValue(self._press_t)
+        self._press_anim.setEndValue(dst)
+        self._press_anim.start()
+
+    def eventFilter(self, obj: object, event: object) -> bool:
+        if event is None or obj is not self.parentWidget():
+            return False
+        et = event.type()  # type: ignore[attr-defined]
+        par = self.parentWidget()
+        if et == QEvent.Type.Resize and par is not None:
+            self.setGeometry(par.rect())
+            self.raise_()
+        elif et in (QEvent.Type.Show, QEvent.Type.ChildAdded):
+            if par is not None:
+                self.setGeometry(par.rect())
+                self.raise_()
+        elif et == QEvent.Type.Enter:
+            if par is not None and par.isEnabled():
+                self._anim_hover(1.0, 150)
+        elif et in (QEvent.Type.Leave, QEvent.Type.Hide):
+            self._pressed = False
+            self._anim_hover(0.0, 180)
+            self._anim_press(0.0, 180)
+        elif et == QEvent.Type.EnabledChange:
+            if par is not None and not par.isEnabled():
+                self._pressed = False
+                self._anim_hover(0.0, 120)
+                self._anim_press(0.0, 120)
+        elif et == QEvent.Type.MouseButtonPress:
+            if par is not None and par.isEnabled():
+                self._pressed = True
+                self._anim_press(1.0, 80)
+        elif et == QEvent.Type.MouseButtonRelease:
+            if self._pressed:
+                self._pressed = False
+                self._anim_press(0.0, 190)
+        return False
+
+    def paintEvent(self, _event: object) -> None:
+        if self._hover_t <= 0.004 and self._press_t <= 0.004:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        rect = QRectF(0.5, 0.5, max(0.0, self.width() - 1.0), max(0.0, self.height() - 1.0))
+        if self._hover_t > 0.004:
+            hc = QColor(255, 255, 255, int(18 * self._hover_t)) if self._dark_tint else QColor(15, 23, 42, int(14 * self._hover_t))
+            p.setBrush(QBrush(hc))
+            p.drawRoundedRect(rect, self._radius, self._radius)
+        if self._press_t > 0.004:
+            pc = QColor(0, 0, 0, int(36 * self._press_t)) if self._dark_tint else QColor(15, 23, 42, int(26 * self._press_t))
+            p.setBrush(QBrush(pc))
+            p.drawRoundedRect(rect, self._radius, self._radius)
+
+
+def attach_smooth_motion(widget: QWidget, radius: float = 11.0, dark: bool = True) -> _SmoothPressOverlay:
+    """Attach interrupt-safe smooth hover+press tint overlay to any QPushButton or clickable card (DPI-safe)."""
+    existing = getattr(widget, "_smooth_motion_overlay", None)
+    if isinstance(existing, _SmoothPressOverlay):
+        existing.set_dark_tint(dark)
+        return existing
+    ov = _SmoothPressOverlay(widget, radius=radius, dark_tint=dark)
+    widget._smooth_motion_overlay = ov  # type: ignore[attr-defined]
+    return ov
 
 
 def lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -282,6 +435,8 @@ class IconBoxButton(QPushButton):
         self._danger = False
         self._hover_t = 0.0
         self._scale = 1.0
+        self._angle = 0.0
+        self._pressed = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -291,7 +446,11 @@ class IconBoxButton(QPushButton):
         self._scale_anim = QVariantAnimation(self)
         self._scale_anim.valueChanged.connect(self._on_scale)
         self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._hover_anim.valueChanged.connect(self._on_hover)
+        self._rot_anim = QVariantAnimation(self)
+        self._rot_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._rot_anim.valueChanged.connect(self._on_angle)
 
     def _on_scale(self, v: object) -> None:
         self._scale = float(v)
@@ -300,6 +459,22 @@ class IconBoxButton(QPushButton):
     def _on_hover(self, v: object) -> None:
         self._hover_t = float(v)
         self.update()
+
+    def _on_angle(self, v: object) -> None:
+        self._angle = float(v)
+        self.update()
+
+    def spin_once(self, start_deg: float = -90.0) -> None:
+        if is_reduced_motion_enabled() or not self.isVisible():
+            self._rot_anim.stop()
+            self._angle = 0.0
+            self.update()
+            return
+        self._rot_anim.stop()
+        self._rot_anim.setDuration(280)
+        self._rot_anim.setStartValue(start_deg)
+        self._rot_anim.setEndValue(0.0)
+        self._rot_anim.start()
 
     def set_kind(self, kind: str) -> None:
         if self._kind != kind:
@@ -313,36 +488,71 @@ class IconBoxButton(QPushButton):
         self.update()
 
     def enterEvent(self, event: object) -> None:
-        self._hover_anim.stop()
-        self._hover_anim.setDuration(140)
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
+        if self.isEnabled():
+            if is_reduced_motion_enabled():
+                self._hover_t = 1.0
+                self.update()
+            else:
+                self._hover_anim.stop()
+                self._hover_anim.setDuration(150)
+                self._hover_anim.setStartValue(self._hover_t)
+                self._hover_anim.setEndValue(1.0)
+                self._hover_anim.start()
         super().enterEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: object) -> None:
-        self._hover_anim.stop()
-        self._hover_anim.setDuration(160)
-        self._hover_anim.setStartValue(self._hover_t)
-        self._hover_anim.setEndValue(0.0)
-        self._hover_anim.start()
+        self._pressed = False
+        if is_reduced_motion_enabled():
+            self._hover_t = 0.0
+            self._scale = 1.0
+            self.update()
+        else:
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(180)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+            if self._scale != 1.0:
+                self._scale_anim.stop()
+                self._scale_anim.setDuration(180)
+                self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._scale_anim.setStartValue(self._scale)
+                self._scale_anim.setEndValue(1.0)
+                self._scale_anim.start()
         super().leaveEvent(event)  # type: ignore[arg-type]
 
-    def mousePressEvent(self, event: object) -> None:
+    def hideEvent(self, event: object) -> None:
+        self._pressed = False
+        self._hover_anim.stop()
         self._scale_anim.stop()
-        self._scale_anim.setDuration(75)
-        self._scale_anim.setStartValue(self._scale)
-        self._scale_anim.setEndValue(0.90)
-        self._scale_anim.start()
+        self._hover_t = 0.0
+        self._scale = 1.0
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def mousePressEvent(self, event: object) -> None:
+        if self.isEnabled() and not is_reduced_motion_enabled():
+            self._pressed = True
+            self._scale_anim.stop()
+            self._scale_anim.setDuration(85)
+            self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._scale_anim.setStartValue(self._scale)
+            self._scale_anim.setEndValue(0.89)
+            self._scale_anim.start()
         super().mousePressEvent(event)  # type: ignore[arg-type]
 
     def mouseReleaseEvent(self, event: object) -> None:
-        self._scale_anim.stop()
-        self._scale_anim.setDuration(180)
-        self._scale_anim.setEasingCurve(QEasingCurve.Type.OutBack)
-        self._scale_anim.setStartValue(self._scale)
-        self._scale_anim.setEndValue(1.0)
-        self._scale_anim.start()
+        if self._pressed or self._scale != 1.0:
+            self._pressed = False
+            if is_reduced_motion_enabled():
+                self._scale = 1.0
+                self.update()
+            else:
+                self._scale_anim.stop()
+                self._scale_anim.setDuration(210)
+                self._scale_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+                self._scale_anim.setStartValue(self._scale)
+                self._scale_anim.setEndValue(1.0)
+                self._scale_anim.start()
         super().mouseReleaseEvent(event)  # type: ignore[arg-type]
 
     def paintEvent(self, _event: object) -> None:
@@ -362,12 +572,20 @@ class IconBoxButton(QPushButton):
         else:
             bg = lerp_color(QColor(pal.surface), QColor(pal.surface_alt), self._hover_t)
             border = QColor(pal.accent if self.hasFocus() else pal.border)
-            fg = QColor(pal.danger if self._danger else (pal.text if self._hover_t > 0.35 else pal.muted))
+            fg = lerp_color(QColor(pal.danger if self._danger else pal.muted), QColor(pal.danger if self._danger else pal.text), self._hover_t)
 
         p.setPen(QPen(border, 1.2))
         p.setBrush(QBrush(bg))
         p.drawRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 10.0, 10.0)
-        draw_vector_glyph(p, self._kind, cx, cy, min(w, h) * 0.47, fg, stroke=1.75)
+        if abs(self._angle) > 0.01:
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(self._angle)
+            p.translate(-cx, -cy)
+            draw_vector_glyph(p, self._kind, cx, cy, min(w, h) * 0.47, fg, stroke=1.75)
+            p.restore()
+        else:
+            draw_vector_glyph(p, self._kind, cx, cy, min(w, h) * 0.47, fg, stroke=1.75)
 
 
 class SwissToggleSwitch(QAbstractButton):
@@ -378,20 +596,50 @@ class SwissToggleSwitch(QAbstractButton):
         self.setCheckable(True)
         self.setChecked(checked)
         self._pos = 1.0 if checked else 0.0
+        self._hover_t = 0.0
         self._palette = get_palette("dark")
         self.setFixedSize(44, 24)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(170)
+        self._anim.setDuration(205)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_pos)
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover)
         self.toggled.connect(self._on_toggled)
 
     def _on_pos(self, v: object) -> None:
         self._pos = float(v)
         self.update()
+
+    def _on_hover(self, v: object) -> None:
+        self._hover_t = float(v)
+        self.update()
+
+    def enterEvent(self, event: object) -> None:
+        if self.isEnabled() and not is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(140)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)  # type: ignore[arg-type]
+
+    def leaveEvent(self, event: object) -> None:
+        if not is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(160)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+        else:
+            self._hover_t = 0.0
+            self.update()
+        super().leaveEvent(event)  # type: ignore[arg-type]
 
     def _on_toggled(self, on: bool) -> None:
         if is_reduced_motion_enabled() or not self.isVisible():
@@ -432,10 +680,17 @@ class SwissToggleSwitch(QAbstractButton):
 
         pad = 3.0
         kr = (h - pad * 2.0) * 0.5
+        stretch = math.sin(self._pos * math.pi) * 2.0
         kx = pad + kr + (w - 2.0 * (pad + kr)) * self._pos
+        if self._hover_t > 0.02 and self.isEnabled():
+            halo = QColor("#FFFFFF")
+            halo.setAlpha(int(34 * self._hover_t))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(halo))
+            p.drawEllipse(QPointF(kx, h * 0.5), kr + 2.2, kr + 2.2)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(QColor("#FFFFFF")))
-        p.drawEllipse(QPointF(kx, h * 0.5), kr, kr)
+        p.drawRoundedRect(QRectF(kx - kr - stretch * 0.5, pad, kr * 2.0 + stretch, h - pad * 2.0), kr, kr)
 
 
 class SwissRingButton(QAbstractButton):
@@ -481,16 +736,54 @@ class SwissRingButton(QAbstractButton):
             self.setEnabled(False)
 
         self._color_anim = QVariantAnimation(self)
-        self._color_anim.setDuration(280)
+        self._color_anim.setDuration(320)
         self._color_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._color_anim.valueChanged.connect(self._on_color_t)
 
         self._scale_anim = QVariantAnimation(self)
         self._scale_anim.valueChanged.connect(self._on_scale)
 
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover)
+
     def _on_scale(self, v: object) -> None:
         self._press_scale = float(v)
         self.update()
+
+    def _on_hover(self, v: object) -> None:
+        self._hover_t = float(v)
+        self.update()
+
+    def enterEvent(self, event: object) -> None:
+        if self._interactive and not is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(180)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)  # type: ignore[arg-type]
+
+    def leaveEvent(self, event: object) -> None:
+        if self._interactive:
+            if not is_reduced_motion_enabled():
+                self._hover_anim.stop()
+                self._hover_anim.setDuration(200)
+                self._hover_anim.setStartValue(self._hover_t)
+                self._hover_anim.setEndValue(0.0)
+                self._hover_anim.start()
+                if self._press_scale != 1.0:
+                    self._scale_anim.stop()
+                    self._scale_anim.setDuration(190)
+                    self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                    self._scale_anim.setStartValue(self._press_scale)
+                    self._scale_anim.setEndValue(1.0)
+                    self._scale_anim.start()
+            else:
+                self._hover_t = 0.0
+                self._press_scale = 1.0
+                self.update()
+        super().leaveEvent(event)  # type: ignore[arg-type]
 
     def _on_color_t(self, v: object) -> None:
         t = float(v)
@@ -576,19 +869,25 @@ class SwissRingButton(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
         cx, cy = w * 0.5, h * 0.5
+        eff_scale = self._press_scale * (1.0 + 0.015 * self._hover_t)
         p.translate(cx, cy)
-        p.scale(self._press_scale, self._press_scale)
+        p.scale(eff_scale, eff_scale)
         p.translate(-cx, -cy)
 
         outer_r = self._diameter * 0.5
         inner_r = outer_r * 0.855
 
-        # 1) Soft outer glow
+        # 1) Soft outer glow (gentle breathing while connecting/reconnecting)
         if self._ring_glow and self._cur_glow_a > 1.0:
+            breath = (
+                0.76 + 0.24 * math.sin(math.radians(self._phase.angle * 3.0))
+                if self._state in ("connecting", "reconnecting")
+                else 1.0
+            )
             glow_r = outer_r + (16.0 if self._interactive else 8.0)
             grad = QRadialGradient(cx, cy, glow_r)
             c_mid = QColor(self._cur_ring)
-            c_mid.setAlpha(int(min(255, self._cur_glow_a * 0.55)))
+            c_mid.setAlpha(int(min(255, self._cur_glow_a * 0.55 * breath)))
             c_zero = QColor(self._cur_ring)
             c_zero.setAlpha(0)
             grad.setColorAt(0.72, c_mid)
@@ -660,8 +959,8 @@ class SlidingModeSwitch(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(210)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(235)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutQuart)
         self._anim.valueChanged.connect(self._on_pill)
 
         lay = QHBoxLayout(self)
@@ -676,10 +975,12 @@ class SlidingModeSwitch(QFrame):
             btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             btn.clicked.connect(lambda _=False, mode=m: self.mode_changed.emit(mode))
+            attach_smooth_motion(btn, radius=10.0, dark=True)
             lay.addWidget(btn)
 
     def _on_pill(self, v: object) -> None:
         self._pill_x = float(v)
+        self._refresh_btn_styles()
         self.update()
 
     def _target_x(self) -> float:
@@ -687,6 +988,8 @@ class SlidingModeSwitch(QFrame):
 
     def set_palette(self, pal: ThemePalette) -> None:
         self._palette = pal
+        for btn in (self.btn_local, self.btn_online):
+            attach_smooth_motion(btn, radius=10.0, dark=pal.dark)
         self._refresh_btn_styles()
         self.update()
 
@@ -694,7 +997,6 @@ class SlidingModeSwitch(QFrame):
         norm = "online" if mode == "online" else "local"
         changed = self._mode != norm
         self._mode = norm
-        self._refresh_btn_styles()
         dst = self._target_x()
         if changed and animate and self.isVisible() and not is_reduced_motion_enabled():
             self._anim.stop()
@@ -704,13 +1006,20 @@ class SlidingModeSwitch(QFrame):
         else:
             self._anim.stop()
             self._pill_x = dst
+            self._refresh_btn_styles()
             self.update()
 
     def _refresh_btn_styles(self) -> None:
         pal = self._palette
-        for btn, m in ((self.btn_local, "local"), (self.btn_online, "online")):
-            active = self._mode == m
-            fg = pal.primary_text if active else pal.muted
+        c_act = QColor(pal.primary_text)
+        c_mut = QColor(pal.muted)
+        t_online = max(0.0, min(1.0, self._pill_x))
+        c_loc = lerp_color(c_act, c_mut, t_online).name()
+        c_onl = lerp_color(c_mut, c_act, t_online).name()
+        for btn, fg, active in (
+            (self.btn_local, c_loc, t_online < 0.5),
+            (self.btn_online, c_onl, t_online >= 0.5),
+        ):
             fw = "700" if active else "600"
             btn.setStyleSheet(
                 f"QPushButton {{ background: transparent; border: none; color: {fg}; font-size: 13px; font-weight: {fw}; }}"
@@ -742,16 +1051,55 @@ class StatusPillButton(QPushButton):
         super().__init__(parent)
         self._palette = get_palette("dark")
         self._dot_color = QColor("#64748B")
+        self._src_dot = QColor(self._dot_color)
+        self._dst_dot = QColor(self._dot_color)
         self._text_main = "Отключено · Локально"
-        self._hover = False
+        self._hover_t = 0.0
+        self._scale = 1.0
+        self._pressed = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(32)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover)
+
+        self._scale_anim = QVariantAnimation(self)
+        self._scale_anim.valueChanged.connect(self._on_scale)
+
+        self._dot_anim = QVariantAnimation(self)
+        self._dot_anim.setDuration(240)
+        self._dot_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._dot_anim.valueChanged.connect(self._on_dot)
+
+    def _on_hover(self, v: object) -> None:
+        self._hover_t = float(v)
+        self.update()
+
+    def _on_scale(self, v: object) -> None:
+        self._scale = float(v)
+        self.update()
+
+    def _on_dot(self, v: object) -> None:
+        self._dot_color = lerp_color(self._src_dot, self._dst_dot, float(v))
+        self.update()
+
     def set_status(self, dot_hex: str, label: str, tooltip: str, pal: ThemePalette) -> None:
-        self._dot_color = QColor(dot_hex)
+        new_dot = QColor(dot_hex)
+        if new_dot != self._dst_dot and self.isVisible() and not is_reduced_motion_enabled():
+            self._src_dot = QColor(self._dot_color)
+            self._dst_dot = new_dot
+            self._dot_anim.stop()
+            self._dot_anim.setStartValue(0.0)
+            self._dot_anim.setEndValue(1.0)
+            self._dot_anim.start()
+        else:
+            self._dot_anim.stop()
+            self._dot_color = new_dot
+            self._dst_dot = new_dot
         self._text_main = label
         self._palette = pal
         self.setToolTip(tooltip)
@@ -759,20 +1107,74 @@ class StatusPillButton(QPushButton):
         self.update()
 
     def enterEvent(self, event: object) -> None:
-        self._hover = True
-        self.update()
+        if not is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(155)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        else:
+            self._hover_t = 1.0
+            self.update()
         super().enterEvent(event)  # type: ignore[arg-type]
 
     def leaveEvent(self, event: object) -> None:
-        self._hover = False
-        self.update()
+        self._pressed = False
+        if not is_reduced_motion_enabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(180)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+            if self._scale != 1.0:
+                self._scale_anim.stop()
+                self._scale_anim.setDuration(180)
+                self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._scale_anim.setStartValue(self._scale)
+                self._scale_anim.setEndValue(1.0)
+                self._scale_anim.start()
+        else:
+            self._hover_t = 0.0
+            self._scale = 1.0
+            self.update()
         super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def mousePressEvent(self, event: object) -> None:
+        if not is_reduced_motion_enabled():
+            self._pressed = True
+            self._scale_anim.stop()
+            self._scale_anim.setDuration(80)
+            self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._scale_anim.setStartValue(self._scale)
+            self._scale_anim.setEndValue(0.965)
+            self._scale_anim.start()
+        super().mousePressEvent(event)  # type: ignore[arg-type]
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        if self._pressed or self._scale != 1.0:
+            self._pressed = False
+            if not is_reduced_motion_enabled():
+                self._scale_anim.stop()
+                self._scale_anim.setDuration(210)
+                self._scale_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+                self._scale_anim.setStartValue(self._scale)
+                self._scale_anim.setEndValue(1.0)
+                self._scale_anim.start()
+            else:
+                self._scale = 1.0
+                self.update()
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
 
     def paintEvent(self, _event: object) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
         pal = self._palette
+
+        if abs(self._scale - 1.0) > 0.001:
+            p.translate(w * 0.5, h * 0.5)
+            p.scale(self._scale, self._scale)
+            p.translate(-w * 0.5, -h * 0.5)
 
         font = QFont("Segoe UI", 11)
         font.setWeight(QFont.Weight.DemiBold)
@@ -785,9 +1187,14 @@ class StatusPillButton(QPushButton):
         pill_w = min(w - 8.0, content_w + 22.0)
         pill_x = (w - pill_w) * 0.5
 
-        if self._hover or self.hasFocus():
-            p.setPen(QPen(QColor(pal.accent if self.hasFocus() else pal.border), 1.0))
-            p.setBrush(QBrush(QColor(pal.surface)))
+        bg_alpha = 1.0 if self.hasFocus() else self._hover_t
+        if bg_alpha > 0.01:
+            bcol = QColor(pal.accent if self.hasFocus() else pal.border)
+            bcol.setAlpha(int(255 * bg_alpha))
+            fcol = QColor(pal.surface)
+            fcol.setAlpha(int(245 * bg_alpha))
+            p.setPen(QPen(bcol, 1.0))
+            p.setBrush(QBrush(fcol))
             p.drawRoundedRect(QRectF(pill_x, 1.0, pill_w, h - 2.0), 12.0, 12.0)
 
         start_x = (w - content_w) * 0.5
@@ -802,15 +1209,23 @@ class StatusPillButton(QPushButton):
 
 
 class ToastOverlay(QFrame):
-    """Compact ~2.3s top notification pill that never blocks main controls."""
+    """Compact ~2.3s top notification pill with smooth interrupt-safe slide+fade."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self._palette = get_palette("dark")
         self._last_msg = ""
+        self._toast_gen = 0
+        self._anim_t = 0.0
+        self._closing = False
+        self._opacity_eff: QGraphicsOpacityEffect | None = None
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.timeout.connect(self.hide_animated)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.valueChanged.connect(self._on_anim_t)
+        self._anim.finished.connect(self._on_anim_done)
         self.hide()
 
         lay = QHBoxLayout(self)
@@ -826,7 +1241,8 @@ class ToastOverlay(QFrame):
         self._btn_close.setFixedSize(22, 22)
         self._btn_close.setFlat(True)
         self._btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_close.clicked.connect(self.hide)
+        self._btn_close.clicked.connect(self.hide_animated)
+        attach_smooth_motion(self._btn_close, radius=6.0, dark=True)
 
         lay.addWidget(self._icon)
         lay.addWidget(self._lbl, 1)
@@ -839,6 +1255,7 @@ class ToastOverlay(QFrame):
         )
         self._lbl.setStyleSheet(f"color: {pal.text}; font-size: 12px; font-weight: 600; background: transparent;")
         self._btn_close.setStyleSheet(f"color: {pal.muted}; font-size: 15px; border: none; background: transparent;")
+        attach_smooth_motion(self._btn_close, radius=6.0, dark=pal.dark)
         self._render_bell_pixmap()
 
     def _render_bell_pixmap(self) -> None:
@@ -851,21 +1268,99 @@ class ToastOverlay(QFrame):
         p.end()
         self._icon.setPixmap(pm)
 
+    def _ensure_opacity_effect(self) -> QGraphicsOpacityEffect:
+        eff = self.graphicsEffect()
+        if isinstance(eff, QGraphicsOpacityEffect):
+            return eff
+        eff = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(eff)
+        self._opacity_eff = eff
+        return eff
+
+    def _clear_opacity_effect(self) -> None:
+        if self.graphicsEffect() is not None:
+            self.setGraphicsEffect(None)
+        self._opacity_eff = None
+
+    def _apply_t_geometry(self, t: float) -> None:
+        pw = self.parentWidget().width() if self.parentWidget() else 394
+        max_w = max(200, pw - 24)
+        y = int(round(-32.0 + 42.0 * t))
+        self.setGeometry(12, y, max_w, 38)
+
+    def _on_anim_t(self, v: object) -> None:
+        self._anim_t = float(v)
+        self._apply_t_geometry(self._anim_t)
+        if self._anim_t < 0.995:
+            self._ensure_opacity_effect().setOpacity(max(0.0, min(1.0, self._anim_t)))
+
+    def _on_anim_done(self) -> None:
+        if self._closing:
+            self._closing = False
+            self._clear_opacity_effect()
+            self.hide()
+        else:
+            self._anim_t = 1.0
+            self._apply_t_geometry(1.0)
+            self._clear_opacity_effect()
+
+    def sync_geometry(self) -> None:
+        if self.isVisible():
+            self._apply_t_geometry(self._anim_t if self._anim.state() == QVariantAnimation.State.Running else 1.0)
+
+    def hide_animated(self) -> None:
+        self._hide_timer.stop()
+        if not self.isVisible() or self._closing:
+            return
+        self._toast_gen += 1
+        if is_reduced_motion_enabled():
+            self._anim.stop()
+            self._closing = False
+            self._anim_t = 0.0
+            self._clear_opacity_effect()
+            self.hide()
+            return
+        self._closing = True
+        self._anim.stop()
+        self._anim.setDuration(175)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.setStartValue(self._anim_t if self._anim_t > 0.0 else 1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
     def show_toast(self, message: str, duration_ms: int = 2300) -> None:
         clean = message.strip()
         if not clean:
             return
-        if self.isVisible() and self._last_msg == clean:
+        if self.isVisible() and not self._closing and self._last_msg == clean:
             self._hide_timer.start(duration_ms)
             return
+        self._toast_gen += 1
+        self._closing = False
         self._last_msg = clean
         fm = self._lbl.fontMetrics()
         pw = self.parentWidget().width() if self.parentWidget() else 394
         max_w = max(200, pw - 24)
         self._lbl.setText(fm.elidedText(clean, Qt.TextElideMode.ElideRight, max_w - 68))
-        self.setGeometry(12, 10, max_w, 38)
         self.raise_()
-        self.show()
+        if is_reduced_motion_enabled():
+            self._anim.stop()
+            self._anim_t = 1.0
+            self._clear_opacity_effect()
+            self._apply_t_geometry(1.0)
+            self.show()
+        else:
+            start_t = self._anim_t if self.isVisible() else 0.0
+            self._anim.stop()
+            self._anim_t = start_t
+            self._apply_t_geometry(start_t)
+            self._ensure_opacity_effect().setOpacity(max(0.0, min(1.0, start_t)))
+            self.show()
+            self._anim.setDuration(230)
+            self._anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+            self._anim.setStartValue(start_t)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
         self._hide_timer.start(duration_ms)
 
 

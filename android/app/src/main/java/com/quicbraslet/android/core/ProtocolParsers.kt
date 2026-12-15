@@ -223,6 +223,74 @@ object DnsParser {
         }
         return out
     }
+
+    fun buildAQuery(host: String, txId: Int = 0x4251): ByteArray? {
+        val clean = host.lowercase().trim().trimEnd('.')
+        if (clean.isEmpty() || !clean.contains('.')) return null
+        val labels = clean.split('.')
+        val body = java.io.ByteArrayOutputStream(64)
+        body.write((txId ushr 8) and 0xFF); body.write(txId and 0xFF)
+        body.write(0x01); body.write(0x00) // standard query, RD=1
+        body.write(0x00); body.write(0x01) // QDCOUNT=1
+        body.write(0x00); body.write(0x00) // ANCOUNT=0
+        body.write(0x00); body.write(0x00) // NSCOUNT=0
+        body.write(0x00); body.write(0x00) // ARCOUNT=0
+        for (lbl in labels) {
+            val b = lbl.toByteArray(Charsets.US_ASCII)
+            if (b.isEmpty() || b.size > 63) return null
+            body.write(b.size)
+            body.write(b)
+        }
+        body.write(0x00)
+        body.write(0x00); body.write(0x01) // QTYPE = A (1)
+        body.write(0x00); body.write(0x01) // QCLASS = IN (1)
+        return body.toByteArray()
+    }
+
+    private fun skipDnsName(buf: ByteArray, start: Int, len: Int): Int {
+        var pos = start
+        var steps = 0
+        while (pos < len && steps < 128) {
+            steps++
+            val b = buf[pos].toInt() and 0xFF
+            if (b == 0) return pos + 1
+            if ((b and 0xC0) == 0xC0) {
+                return if (pos + 2 <= len) pos + 2 else -1
+            }
+            if ((b and 0xC0) != 0) return -1
+            pos += 1 + b
+        }
+        return -1
+    }
+
+    fun parseAAnswers(resp: ByteArray, length: Int = resp.size): List<String> {
+        if (length < 12) return emptyList()
+        val qdCount = ((resp[4].toInt() and 0xFF) shl 8) or (resp[5].toInt() and 0xFF)
+        val anCount = ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF)
+        if (anCount <= 0 || anCount > 64) return emptyList()
+        var pos = 12
+        for (i in 0 until qdCount) {
+            pos = skipDnsName(resp, pos, length)
+            if (pos < 0 || pos + 4 > length) return emptyList()
+            pos += 4
+        }
+        val out = ArrayList<String>(anCount)
+        for (i in 0 until anCount) {
+            pos = skipDnsName(resp, pos, length)
+            if (pos < 0 || pos + 10 > length) break
+            val rtype = ((resp[pos].toInt() and 0xFF) shl 8) or (resp[pos + 1].toInt() and 0xFF)
+            val rclass = ((resp[pos + 2].toInt() and 0xFF) shl 8) or (resp[pos + 3].toInt() and 0xFF)
+            val rdlen = ((resp[pos + 8].toInt() and 0xFF) shl 8) or (resp[pos + 9].toInt() and 0xFF)
+            pos += 10
+            if (pos + rdlen > length) break
+            if (rtype == 1 && rclass == 1 && rdlen == 4) {
+                val ip = "${resp[pos].toInt() and 0xFF}.${resp[pos + 1].toInt() and 0xFF}.${resp[pos + 2].toInt() and 0xFF}.${resp[pos + 3].toInt() and 0xFF}"
+                out.add(ip)
+            }
+            pos += rdlen
+        }
+        return out
+    }
 }
 
 object DiscordVoiceHelper {

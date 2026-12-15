@@ -62,6 +62,8 @@ from .gui_widgets import (
     SwissRingButton,
     ThemePalette,
     ToastOverlay,
+    animate_dialog_fade_in,
+    attach_smooth_motion,
     get_palette,
     is_reduced_motion_enabled,
 )
@@ -163,6 +165,7 @@ class UpdateDownloadDialog(QDialog):
 
         self.progress_sig.connect(self._on_progress)
         self.done_sig.connect(self._on_done)
+        animate_dialog_fade_in(self)
         threading.Thread(target=self._worker, daemon=True, name="upd-dl").start()
 
     def _worker(self) -> None:
@@ -220,6 +223,8 @@ class QuicBrasletWindow(QMainWindow):
         self.engine: BrasletEngine | None = None
         self._engine_gen = 0
         self._stop_gen = 0
+        self._stop_in_flight = False
+        self._stop_thread: threading.Thread | None = None
         self._pending_start_cb: Any = None
         self.state = "off"  # "off" | "connecting" | "connected" | "reconnecting" | "error"
         self.active_mode = self.cfg.mode  # actual mode of running session
@@ -474,8 +479,9 @@ class QuicBrasletWindow(QMainWindow):
             ag = screen.availableGeometry()
             x = min(max(ag.left() + 8, pos.x() - self.tray_popup.width() // 2), ag.right() - self.tray_popup.width() - 8)
             y = ag.bottom() - self.tray_popup.height() - 10
-            self.tray_popup.move(QPoint(x, y))
-        self.tray_popup.show()
+            self.tray_popup.show_animated(QPoint(x, y))
+        else:
+            self.tray_popup.show()
         self.tray_popup.raise_()
         self.tray_popup.activateWindow()
 
@@ -496,7 +502,7 @@ class QuicBrasletWindow(QMainWindow):
         if self.sheet.isVisible():
             self.sheet.sync_geometry()
         if self.toast.isVisible():
-            self.toast.setGeometry(12, 10, max(200, self._root.width() - 24), 38)
+            self.toast.sync_geometry()
 
     def keyPressEvent(self, event: QKeyEvent | None) -> None:
         if event is not None and event.key() == Qt.Key.Key_Escape and self.sheet.isVisible():
@@ -604,6 +610,7 @@ class QuicBrasletWindow(QMainWindow):
             f"QPushButton {{ background-color: {pal.primary_bg}; color: {pal.primary_text}; border: none; "
             f"border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 700; }}"
         )
+        attach_smooth_motion(self.btn_upd_now, radius=8.0, dark=pal.dark)
 
         self.btn_power.apply_appearance(
             self.state, pal, self.cfg.ring_width, self.cfg.ring_animate, self.cfg.ring_glow, animate_color=animate_ring
@@ -633,12 +640,13 @@ class QuicBrasletWindow(QMainWindow):
         self._ico_up.setPixmap(_icon_pixmap("chevron_up", 11, pal.muted, stroke=1.7))
         self.btn_metrics.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; border-radius: 10px; }}"
-            f"QPushButton:hover {{ background-color: {pal.surface}; }}"
         )
+        attach_smooth_motion(self.btn_metrics, radius=10.0, dark=pal.dark)
         self.btn_stats_compact.setStyleSheet(
             f"QPushButton {{ background-color: {pal.surface}; color: {pal.muted}; border: 1px solid {pal.border}; border-radius: 10px; font-size: 12px; font-weight: 600; }}"
             f"QPushButton:hover {{ color: {pal.text}; }}"
         )
+        attach_smooth_motion(self.btn_stats_compact, radius=10.0, dark=pal.dark)
         self.btn_metrics.setVisible(self.cfg.show_metrics)
         self.btn_stats_compact.setVisible(not self.cfg.show_metrics)
 
@@ -731,11 +739,13 @@ class QuicBrasletWindow(QMainWindow):
             save_config(self.cfg)
         except Exception as e:
             self._append_log(f"[ОШИБКА] Не удалось сохранить настройки: {e}", category="error")
+            self._show_toast("Ошибка сохранения настроек", force=True)
 
     def _toggle_theme(self) -> None:
         self.cfg.theme = "light" if self.cfg.theme == "dark" else "dark"
         self._save_cfg()
         self._apply_theme_and_sync(animate_ring=False)
+        self.btn_theme.spin_once(-90.0)
 
     def _select_mode(self, mode: str) -> None:
         norm = "online" if mode == "online" else "local"
@@ -784,6 +794,13 @@ class QuicBrasletWindow(QMainWindow):
                 "Для запуска WinDivert требуется запуск от имени администратора.",
             )
             return
+        if self._stop_in_flight:
+            # Wait for in-flight async stop to finish before binding WinDivert / loopback ports
+            self._pending_start_cb = self._start_engine
+            if self.state != "reconnecting":
+                self.state = "connecting"
+            self._apply_theme_and_sync(animate_ring=True)
+            return
 
         self._engine_gen += 1
         gen = self._engine_gen
@@ -831,6 +848,20 @@ class QuicBrasletWindow(QMainWindow):
             self._apply_theme_and_sync(animate_ring=True)
 
         if eng is None:
+            if blocking:
+                prev_t = self._stop_thread
+                if prev_t is not None and prev_t.is_alive():
+                    prev_t.join(timeout=5.0)
+                self._stop_in_flight = False
+                self._stop_thread = None
+                cb = self._pending_start_cb
+                self._pending_start_cb = None
+                if cb is not None:
+                    cb()
+                return
+            if self._stop_in_flight:
+                # Keep pending callback queued until active background stop completes
+                return
             cb = self._pending_start_cb
             self._pending_start_cb = None
             if cb is not None:
@@ -838,6 +869,11 @@ class QuicBrasletWindow(QMainWindow):
             return
 
         if blocking:
+            prev_t = self._stop_thread
+            if prev_t is not None and prev_t.is_alive():
+                prev_t.join(timeout=5.0)
+            self._stop_in_flight = False
+            self._stop_thread = None
             try:
                 eng.stop()
             except Exception:
@@ -848,21 +884,29 @@ class QuicBrasletWindow(QMainWindow):
                 cb()
             return
 
+        prev_t = self._stop_thread
         self._stop_gen += 1
         sgen = self._stop_gen
+        self._stop_in_flight = True
 
         def _bg_stop() -> None:
+            if prev_t is not None and prev_t.is_alive():
+                prev_t.join(timeout=5.0)
             try:
                 eng.stop()
             except Exception:
                 pass
             self.sig.stop_done.emit(sgen)
 
-        threading.Thread(target=_bg_stop, daemon=True, name="engine-stop").start()
+        t = threading.Thread(target=_bg_stop, daemon=True, name="engine-stop")
+        self._stop_thread = t
+        t.start()
 
     def _on_stop_done(self, sgen: int) -> None:
         if sgen != self._stop_gen:
             return
+        self._stop_in_flight = False
+        self._stop_thread = None
         cb = self._pending_start_cb
         self._pending_start_cb = None
         if cb is not None:
@@ -1041,10 +1085,27 @@ class QuicBrasletWindow(QMainWindow):
             on_add=lambda: self._open_profile_editor(None),
             on_edit=self._open_profile_editor,
             on_apply=self._apply_server_profile,
+            on_import=self._on_profile_imported,
             probe_fn=self._probe_fn,
         )
         p.show_back = show_back
         return p
+
+    def _on_profile_imported(self, prof: ServerProfile) -> None:
+        existing = next(
+            (p for p in self.cfg.profiles if not p.builtin and p.eu_endpoint.lower() == prof.eu_endpoint.lower()),
+            None,
+        )
+        if existing is not None:
+            prof.id = existing.id
+        self.cfg.upsert_profile(prof)
+        self.cfg.select_profile(prof.id)
+        self._save_cfg()
+        if isinstance(self.sheet.current_page(), ServersPanel):
+            was_back = self.sheet.current_page().show_back  # type: ignore[union-attr]
+            self.sheet.replace_top(self._make_servers_panel(show_back=was_back))
+        self._apply_theme_and_sync(animate_ring=False)
+        self._show_toast(f"Сервер «{prof.name}» добавлен", force=True)
 
     def _open_profile_editor(self, profile_id: str | None) -> None:
         prof = self.cfg.get_profile(profile_id) if profile_id else None
@@ -1068,6 +1129,7 @@ class QuicBrasletWindow(QMainWindow):
             or old.msk_endpoint != prof.msk_endpoint
             or old.token != prof.token
             or old.use_tls != prof.use_tls
+            or old.server_spki_pin != prof.server_spki_pin
         )
         self.cfg.upsert_profile(prof)
         if was_active_in_session and not network_fields_changed:
@@ -1132,14 +1194,14 @@ class QuicBrasletWindow(QMainWindow):
             self._prev_working_profile_id = self.running_profile_id
             self.cfg.select_profile(profile_id)
             self._save_cfg()
-            self.sheet.force_close()
+            self.sheet.force_close(animate=True)
             self._reconnect_current()
             return
 
         self.cfg.select_profile(profile_id)
         self._save_cfg()
         self._show_toast(f"Выбран профиль «{prof.name}»")
-        self.sheet.force_close()
+        self.sheet.force_close(animate=True)
         self._apply_theme_and_sync(animate_ring=False)
 
     def _on_services_saved(self, patch: dict[str, Any]) -> None:

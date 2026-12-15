@@ -852,6 +852,9 @@ class TokenSniBridge:
         bridge_domains: tuple[str, ...] | None = None,
         spki_pins: tuple[str, ...] = (),
         extra_listen_ips: tuple[str, ...] = (),
+        ip_host_lookup: Any = None,
+        binary_ports: tuple[int, ...] = (9339,),
+        on_bridge_unreachable: Any = None,
     ) -> None:
         self.listen_ip = listen_ip
         self.extra_listen_ips = tuple(ip for ip in extra_listen_ips if ip and ip != listen_ip)
@@ -864,9 +867,13 @@ class TokenSniBridge:
         self._relay_resolver = relay_resolver
         self.tcp_bridge_disabled = tcp_bridge_disabled
         self._bridge_domains = tuple(d.lower().lstrip(".") for d in bridge_domains) if bridge_domains is not None else None
+        self._ip_host_lookup = ip_host_lookup
+        self._binary_ports = frozenset(int(p) for p in binary_ports)
+        self._on_bridge_unreachable = on_bridge_unreachable
         self._listen_lock = threading.Lock()
         self._ports: tuple[int, ...] = (443, 80)
         self._bound_ips: set[str] = set()
+        self._bound_endpoints: set[tuple[str, int]] = set()
         self._shards: list[_AcceptShard] = []
         self._socks_list: list[socket.socket] = []
         self._active_lock = threading.Lock()
@@ -885,18 +892,21 @@ class TokenSniBridge:
     def _spawn_client(self, cli: socket.socket, port: int) -> None:
         threading.Thread(target=self._handle_client, args=(cli, port), daemon=True).start()
 
-    def ensure_listen_ip(self, ip: str, raise_on_primary: bool = False) -> bool:
+    def ensure_listen_ip(self, ip: str, raise_on_primary: bool = False, extra_ports: tuple[int, ...] = ()) -> bool:
         """Bind and start accepting connections on an additional local loopback IP (thread-safe)."""
         if not ip:
             return False
         with self._listen_lock:
             if not self._running:
                 return False
-            if ip in self._bound_ips:
+            base_ports = self._ports or (443, 80)
+            target_ports = tuple(dict.fromkeys((*base_ports, *(int(p) for p in extra_ports if int(p) > 0))))
+            missing_ports = [p for p in target_ports if (ip, p) not in self._bound_endpoints]
+            if not missing_ports:
                 return True
+            already_bound_ip = ip in self._bound_ips
             opened: list[tuple[socket.socket, int]] = []
-            ports = self._ports or (443, 80)
-            for idx, port in enumerate(ports):
+            for idx, port in enumerate(missing_ports):
                 srv: socket.socket | None = None
                 try:
                     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -911,7 +921,7 @@ class TokenSniBridge:
                             srv.close()
                         except Exception:
                             pass
-                    if idx == 0:
+                    if not already_bound_ip and idx == 0:
                         for s_old, _ in opened:
                             try:
                                 s_old.close()
@@ -921,7 +931,7 @@ class TokenSniBridge:
                             raise
                         return False
             if not opened:
-                return False
+                return already_bound_ip
             shard: _AcceptShard | None = None
             for cand in reversed(self._shards):
                 if cand.count() + len(opened) <= _AcceptShard.MAX_SOCKS:
@@ -938,8 +948,9 @@ class TokenSniBridge:
                     name=f"sni-shard-{shard_idx}",
                 ).start()
             shard.add_many(opened)
-            for srv, _ in opened:
+            for srv, p_bound in opened:
                 self._socks_list.append(srv)
+                self._bound_endpoints.add((ip, p_bound))
             self._bound_ips.add(ip)
             return True
 
@@ -961,6 +972,7 @@ class TokenSniBridge:
             self._shards.clear()
             self._socks_list.clear()
             self._bound_ips.clear()
+            self._bound_endpoints.clear()
         for shard in shards:
             try:
                 shard.close()
@@ -1109,6 +1121,13 @@ class TokenSniBridge:
                 if not sni:
                     return
                 target_host = sni
+            elif port in self._binary_ports:
+                # Non-TLS binary protocols (e.g. Supercell TCP:9339) identify target via per-host loopback IP
+                local_ip = cli.getsockname()[0]
+                target_host = str(self._ip_host_lookup(local_ip) or "").lower().strip().rstrip(".") if self._ip_host_lookup else ""
+                if not target_host:
+                    return
+                initial = b""
             else:
                 cli.settimeout(4.0)
                 buf = bytearray()
@@ -1146,9 +1165,12 @@ class TokenSniBridge:
                 resp = _recv_line(up)
                 if resp.startswith("OK"):
                     resolved_ip = resp.split(" ", 1)[1] if " " in resp else ""
-                elif "TCP_BRIDGE_DISABLED" in resp or "DOMAIN_FORBIDDEN" in resp:
+                elif "TCP_BRIDGE_DISABLED" in resp or "DOMAIN_FORBIDDEN" in resp or "PORT_FORBIDDEN" in resp:
                     if "TCP_BRIDGE_DISABLED" in resp:
                         self.tcp_bridge_disabled = True
+                    elif "PORT_FORBIDDEN" in resp and port == 9339 and "port9339_warn" not in self._seen_hosts:
+                        self._seen_hosts.add("port9339_warn")
+                        safe_log("[ИНФО] Сервер не разрешил порт 9339 (обновите helper_server.py: --tcp-ports 80,443,9339)", self._log_cb)
                     use_local_fallback = True
                     try:
                         up.close()
@@ -1156,6 +1178,22 @@ class TokenSniBridge:
                         pass
                     up = None
                 else:
+                    if (
+                        ("DNS_FAILED" in resp or "CONNECT_FAILED" in resp)
+                        and target_host.endswith(".googlevideo.com")
+                        and self._on_bridge_unreachable is not None
+                    ):
+                        try:
+                            self._on_bridge_unreachable(target_host)
+                        except Exception:
+                            pass
+                        warn_key = f"unreach:{target_host}"
+                        if len(self._seen_hosts) < 2048 and warn_key not in self._seen_hosts:
+                            self._seen_hosts.add(warn_key)
+                            safe_log(
+                                f"[TCP-МОСТ] {target_host} недоступен через EU ({resp}) -> перевод на локальный обход",
+                                self._log_cb,
+                            )
                     return
 
             if use_local_fallback:
@@ -1173,12 +1211,13 @@ class TokenSniBridge:
                     safe_log(f"[ЛОКАЛ-TCP] {target_host}:{port} -> TLS-разрез ({direct_ip})", self._log_cb)
                 up.settimeout(None)
                 cli.settimeout(None)
-                if port == 443:
-                    self._send_local_tls_split(up, initial, target_host)
-                else:
-                    up.sendall(initial)
-                self.local_fallback_bytes += len(initial)
-                self.local_tx_bytes += len(initial)
+                if initial:
+                    if port == 443:
+                        self._send_local_tls_split(up, initial, target_host)
+                    else:
+                        up.sendall(initial)
+                    self.local_fallback_bytes += len(initial)
+                    self.local_tx_bytes += len(initial)
                 tx_cb = self._add_local_tx
                 rx_cb = self._add_local_rx
             else:
@@ -1194,9 +1233,35 @@ class TokenSniBridge:
                 cli.settimeout(None)
                 _tune_high_throughput_socket(cli)
                 _tune_high_throughput_socket(up)
-                up.sendall(initial)
-                self.total_bytes += len(initial)
-                self.tx_bytes += len(initial)
+                if initial:
+                    up.sendall(initial)
+                    self.total_bytes += len(initial)
+                    self.tx_bytes += len(initial)
+                    # Russian ISP-hosted GGC caches accept TCP SYN from EU helper but silently drop EU TLS ClientHello.
+                    # Verify first ServerHello bytes arrive within 3.5s so stale ISP GGCs switch cleanly to local PAWS!
+                    if port == 443 and target_host.endswith(".googlevideo.com"):
+                        up.settimeout(3.5)
+                        try:
+                            first_rx = up.recv(16384)
+                        except OSError:
+                            first_rx = b""
+                        if not first_rx:
+                            if self._on_bridge_unreachable is not None:
+                                try:
+                                    self._on_bridge_unreachable(target_host)
+                                except Exception:
+                                    pass
+                            warn_key = f"silent:{target_host}"
+                            if len(self._seen_hosts) < 2048 and warn_key not in self._seen_hosts:
+                                self._seen_hosts.add(warn_key)
+                                safe_log(
+                                    f"[TCP-МОСТ] {target_host} не ответил на TLS через EU -> перевод на локальный обход",
+                                    self._log_cb,
+                                )
+                            return
+                        up.settimeout(None)
+                        cli.sendall(first_rx)
+                        self._add_bridge_rx(len(first_rx))
                 tx_cb = self._add_bridge_tx
                 rx_cb = self._add_bridge_rx
 

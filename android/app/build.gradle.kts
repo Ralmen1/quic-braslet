@@ -9,11 +9,15 @@ android {
 
     defaultConfig {
         applicationId = "com.quicbraslet.android"
-        minSdk = 29
+        minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "1.6.0"
+        versionCode = 29
+        versionName = "1.6.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        resourceConfigurations += listOf("ru", "en")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -34,7 +38,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val hasReleaseKey = !System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank() &&
                 !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
                 !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&

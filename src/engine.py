@@ -20,12 +20,13 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from . import quic_core as q
-from .config import AppConfig, parse_endpoint
+from .config import SERVICE_DOMAIN_GROUPS, AppConfig, parse_endpoint
 from .quic_proxy import (
     GEO_FORCE_RELAY_ONLY_SUFFIXES,
     GOOGLE_ANYCAST_SUFFIXES,
     QuicBoosterProxy,
     extract_crypto_from_quic_initial,
+    extract_ggc_cluster_key,
     extract_sni_from_reasm,
 )
 from .relay_client import (
@@ -44,6 +45,9 @@ LOCAL_TCP_ONLY_IP = "127.0.0.4"      # Fallback Zero-MITM TCP-only loopback IP (
 QUIC_LOOPBACK_PREFIX = "127.32."     # Per-host QUIC-Braslet pool (prevents HTTP/3 connection coalescing)
 TCP_ONLY_LOOPBACK_PREFIX = "127.64." # Per-host TCP-only pool (prevents HTTP/2 connection coalescing)
 DISCORD_VOICE_DEC_REPEATS = 6
+DISCORD_VOICE_MAX_TRIGGERS_PER_FLOW = 3
+DISCORD_VOICE_FLOW_IDLE_RESET_S = 30.0
+SUPERCELL_GAME_PORT = 9339
 
 # Multi-domain mega-SAN TLS certificate families (RFC 9113 sec 9.1.1 coalescing guard)
 _CERT_FAMILY_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -202,6 +206,10 @@ class LoopbackIpAllocator:
             self._ip_recent_families.setdefault(chosen_ip, {})[fam] = now
             return chosen_ip
 
+    def resolve_ip(self, ip: str) -> str | None:
+        with self._lock:
+            return self._ip_to_host.get(ip)
+
 # Unicast QUIC-Braslet domains that migrate cleanly even with a single EU helper (no MSK helper needed)
 UNICAST_BRASLET_QUIC_SUFFIXES = (
     "googlevideo.com",
@@ -257,6 +265,11 @@ DEFAULT_TCP_BRIDGE_SUFFIXES = (
     "discord.gg",
     "discordapp.com",
     "discordapp.net",
+)
+
+# Voice/realtime TLS signaling on alternative ports (2053/2083/2087/2096/8443):
+# never redirect to 127.64.x.y TCP-bridge (:443/:80); keep on direct local PAWS+SNI for lower ping and all ports.
+DIRECT_LOCAL_TCP_ONLY_SUFFIXES = (
     "discord.media",
 )
 
@@ -449,7 +462,9 @@ assert ctypes.sizeof(WinDivertAddress) == 80
 WINDIVERT_LAYER_NETWORK = 0
 WINDIVERT_FLAG_NONE = 0
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+FLAG_OUTBOUND = 1 << 17
 FLAG_IPV6 = 1 << 20
+FLAG_TCP_CHECKSUM = 1 << 22
 
 
 def clone_addr(src: WinDivertAddress) -> WinDivertAddress:
@@ -546,6 +561,91 @@ def build_ipv6_udp_packet(
     ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, udp_len, 17, hop_limit, src_ip16, dst_ip16)
     udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
     return bytearray(ip6_hdr + udp_hdr + payload)
+
+
+def _internet_checksum(data: bytes) -> int:
+    if len(data) & 1:
+        data = data + b"\x00"
+    total = 0
+    for i in range(0, len(data), 2):
+        total += (data[i] << 8) | data[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def build_ipv4_icmp_port_unreachable(orig_pkt: bytes, ip_id: int = 0x5432) -> bytearray | None:
+    """Build RFC 792 ICMPv4 Type 3 Code 3 (Port Unreachable) to abort dropped QUIC instantly in browsers."""
+    if len(orig_pkt) < 28 or (orig_pkt[0] >> 4) != 4 or orig_pkt[9] != 17:
+        return None
+    ihl = (orig_pkt[0] & 0x0F) * 4
+    if ihl < 20 or len(orig_pkt) < ihl + 8:
+        return None
+    orig_src = orig_pkt[12:16]
+    orig_dst = orig_pkt[16:20]
+    quoted = orig_pkt[: ihl + 8]
+    icmp_zero = struct.pack("!BBHI", 3, 3, 0, 0) + quoted
+    icmp_ck = _internet_checksum(icmp_zero)
+    icmp_pkt = struct.pack("!BBHI", 3, 3, icmp_ck, 0) + quoted
+    total_len = 20 + len(icmp_pkt)
+    ip_hdr = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0x00, total_len, ip_id & 0xFFFF, 0x4000, 64, 1, 0,
+        orig_dst, orig_src,
+    )
+    return bytearray(ip_hdr + icmp_pkt)
+
+
+def parse_ipv4_tcp_truncated_tls_header(pkt: bytes) -> tuple[int, int, str, int, str, int, bytes] | None:
+    """Detect segment #1 of a multi-segment TLS ClientHello (e.g. Chrome MLKEM768 + PermuteExtensions)
+    whose SNI was pushed past MSS (~1460B) into TCP segment #2."""
+    if len(pkt) < 60 or (pkt[0] >> 4) != 4 or pkt[9] != 6:
+        return None
+    total_len = struct.unpack("!H", pkt[2:4])[0]
+    frag = struct.unpack("!H", pkt[6:8])[0]
+    if (frag & 0x3FFF) != 0 or total_len > len(pkt):
+        return None
+    ihl = (pkt[0] & 0x0F) * 4
+    if ihl < 20 or total_len < ihl + 20:
+        return None
+    tcp_hdr_len = ((pkt[ihl + 12] >> 4) & 0x0F) * 4
+    if tcp_hdr_len < 20 or total_len < ihl + tcp_hdr_len + 45:
+        return None
+    payload = pkt[ihl + tcp_hdr_len : total_len]
+    if payload[0] != 0x16 or payload[5] != 0x01:
+        return None
+    declared_rec_len = struct.unpack("!H", payload[3:5])[0]
+    if declared_rec_len < 42 or (5 + declared_rec_len) <= len(payload):
+        return None
+    src_ip = socket.inet_ntoa(pkt[12:16])
+    dst_ip = socket.inet_ntoa(pkt[16:20])
+    src_port, dst_port = struct.unpack("!HH", pkt[ihl : ihl + 4])
+    return ihl, tcp_hdr_len, src_ip, src_port, dst_ip, dst_port, payload
+
+
+def _compute_extra_sld_cut(sni: str, payload: bytes, sni_mid: int) -> int | None:
+    """For 3-label domains where sni_mid cuts the leading subdomain (e.g. youtubei.googleapis.com),
+    also return a second cut inside the SLD (googleapis) so 3/4-way split breaks both."""
+    parsed = parse_sni_with_offset(payload[5:])
+    if parsed is None:
+        return None
+    host, rel_off, slen = parsed
+    labels = host.rstrip(".").split(".")
+    if len(labels) < 3 or not labels[-2]:
+        return None
+    pos = 5 + rel_off
+    multi_part = (
+        len(labels) >= 3
+        and f"{labels[-2]}.{labels[-1]}" in _MULTI_PART_PUBLIC_SUFFIXES
+    )
+    target_idx = len(labels) - 3 if multi_part else len(labels) - 2
+    if target_idx <= 0:
+        return None
+    sld_start = sum(len(lbl) + 1 for lbl in labels[:target_idx])
+    sld_mid = pos + sld_start + max(1, len(labels[target_idx]) // 2)
+    if sni_mid + 2 < sld_mid < len(payload) - 1:
+        return sld_mid
+    return None
 
 
 def parse_ipv4_tcp_tls(pkt: bytes) -> tuple[int, int, str, int, str, int, bytes, str, int] | None:
@@ -645,12 +745,31 @@ def build_ipv6_tcp_rst_ack_packet(orig_pkt: bytes) -> bytearray | None:
 
 
 _FAKE_TLS_RECORD_CACHE: dict[str, bytes] = {}
+BADACK_FUTURE_DELTA = 66000
+
+
+def _build_tcp_fake_client_hello(fake_sni: str) -> bytes:
+    """Build a standard TCP TLS 1.3 ClientHello (strictly without QUIC 0x0039 transport params)."""
+    sni_b = fake_sni.encode("ascii")
+    ext_sni = struct.pack("!HHH", 0x0000, len(sni_b) + 5, len(sni_b) + 3) + b"\x00" + struct.pack("!H", len(sni_b)) + sni_b
+    ext_ver = struct.pack("!HHBH", 0x002B, 3, 2, 0x0304)
+    ext_grp = struct.pack("!HHHH", 0x000A, 4, 2, 0x001D)
+    ext_sig = struct.pack("!HHHHHH", 0x000D, 8, 6, 0x0403, 0x0804, 0x0401)
+    alpn_list = b"\x02h2\x08http/1.1"
+    ext_alpn = struct.pack("!HHH", 0x0010, len(alpn_list) + 2, len(alpn_list)) + alpn_list
+    pub = X25519PrivateKey.generate().public_key().public_bytes_raw()
+    ks_entry = struct.pack("!HH", 0x001D, len(pub)) + pub
+    ext_ks = struct.pack("!HHH", 0x0033, len(ks_entry) + 2, len(ks_entry)) + ks_entry
+    exts = ext_sni + ext_ver + ext_grp + ext_sig + ext_alpn + ext_ks
+    ciphers = struct.pack("!HHHH", 6, 0x1301, 0x1302, 0x1303)
+    body = b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32) + ciphers + b"\x01\x00" + struct.pack("!H", len(exts)) + exts
+    return b"\x01" + struct.pack("!I", len(body))[1:] + body
 
 
 def get_fake_tls_record(fake_sni: str) -> bytes:
     rec = _FAKE_TLS_RECORD_CACHE.get(fake_sni)
     if rec is None:
-        ch, _, _ = q.build_tls13_client_hello(fake_sni, os.urandom(8), X25519PrivateKey.generate())
+        ch = _build_tcp_fake_client_hello(fake_sni)
         rec = b"\x16\x03\x01" + struct.pack("!H", len(ch)) + ch
         _FAKE_TLS_RECORD_CACHE[fake_sni] = rec
     return rec
@@ -692,6 +811,7 @@ def _build_ipv4_tcp_segment(
     flags: int | None = None,
     ttl: int | None = None,
     tcp_opts: bytes | None = None,
+    ack: int | None = None,
 ) -> bytearray:
     ip_hdr = bytearray(orig_pkt[:ihl])
     tcp_hdr = bytearray(orig_pkt[ihl : ihl + thl])
@@ -703,10 +823,338 @@ def _build_ipv4_tcp_segment(
         ip_hdr[8] = ttl & 0xFF
     struct.pack_into("!H", ip_hdr, 10, 0)
     struct.pack_into("!I", tcp_hdr, 4, seq & 0xFFFFFFFF)
+    if ack is not None:
+        struct.pack_into("!I", tcp_hdr, 8, ack & 0xFFFFFFFF)
     if flags is not None:
         tcp_hdr[13] = flags & 0xFF
     struct.pack_into("!H", tcp_hdr, 16, 0)
     return bytearray(ip_hdr + tcp_hdr + new_payload)
+
+
+LOCAL_TCP_STRATEGIES: tuple[str, ...] = (
+    "PAWS_FAKE_SNI",
+    "MULTIDISORDER_3",
+    "BADSEQ_FAKE_SNI",
+    "BADSUM_FAKE_SNI",
+    "BADACK_FAKE_SNI",
+    "TTL_AUTO_FAKE_DISORDER",
+)
+
+
+def _estimate_hops_from_ttl(ttl: int) -> int | None:
+    if ttl <= 0 or ttl > 255:
+        return None
+    if ttl <= 64:
+        hops = 64 - ttl
+    elif ttl <= 128:
+        hops = 128 - ttl
+    else:
+        hops = 255 - ttl
+    return hops if 1 <= hops <= 32 else None
+
+
+def _strategy_domain_key(sni: str) -> str:
+    h = sni.lower().strip().rstrip(".")
+    parts = h.split(".")
+    if len(parts) >= 3 and f"{parts[-2]}.{parts[-1]}" in _MULTI_PART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return h
+
+
+def build_local_tcp_strategy_packets(
+    strategy: str,
+    orig_pkt: bytes,
+    ihl: int,
+    thl: int,
+    payload: bytes,
+    sni: str,
+    sni_mid: int,
+    next_ip_id: Any,
+    auto_ttl: int = 6,
+) -> list[tuple[bytearray, bool]]:
+    """Build pure-Python local DPI bypass segments for the given strategy.
+
+    Returns a list of (packet_bytes, corrupt_tcp_checksum) tuples.
+    All strategies strictly preserve sum(len(real_segments)) == len(payload).
+    """
+    if strategy == "PAWS_FAKE_SNI" or strategy not in LOCAL_TCP_STRATEGIES:
+        pkts = build_paws_fake_and_sni_split_packets(
+            orig_pkt, ihl, thl, payload, sni, sni_mid, next_ip_id, auto_ttl=auto_ttl
+        )
+        return [(p, False) for p in pkts]
+
+    orig_seq, orig_ack = struct.unpack("!II", orig_pkt[ihl + 4 : ihl + 12])
+    orig_flags = orig_pkt[ihl + 13]
+    is_google_like = domain_matches(
+        sni, ("youtube.com", "youtu.be", "ytimg.com", "ggpht.com", "googlevideo.com", "discord.media")
+    )
+    fake_sni = "www.google.com" if is_google_like else "ya.ru"
+    fake_rec = get_fake_tls_record(fake_sni)
+    if sni_mid <= 3 and len(payload) > 64:
+        cut_points = [2, len(payload) // 2]
+    else:
+        split_hdr = 2 if sni_mid > 3 else max(1, sni_mid // 2)
+        extra_sld_cut = _compute_extra_sld_cut(sni, payload, sni_mid)
+        cut_points = [split_hdr, sni_mid]
+        if extra_sld_cut is not None:
+            cut_points.append(extra_sld_cut)
+
+    def _slice_parts(reverse: bool = False) -> list[tuple[int, bytes, int]]:
+        pts = sorted({p for p in cut_points if 0 < p < len(payload)})
+        bounds = [0, *pts, len(payload)]
+        raw_parts: list[tuple[int, bytes, int]] = []
+        last_i = len(bounds) - 2
+        for idx_b in range(len(bounds) - 1):
+            a, b = bounds[idx_b], bounds[idx_b + 1]
+            if b > a:
+                flg = (orig_flags | 0x18) if idx_b == last_i else ((orig_flags & ~0x08) | 0x10)
+                raw_parts.append((a, payload[a:b], flg))
+        return list(reversed(raw_parts)) if reverse else raw_parts
+
+    if strategy == "BADACK_FAKE_SNI":
+        # Future ACK (orig_ack + 66000, past SND.NXT): unconditionally discarded by RFC 793 / Linux tcp_ack()
+        # (unlike orig_ack - 66000, which can sit inside a server's large MAX.SND.WND and deliver fake bytes to TLS!)
+        pkt_fake = _build_ipv4_tcp_segment(
+            orig_pkt, ihl, thl, fake_rec,
+            seq=orig_seq,
+            ack=(orig_ack + BADACK_FUTURE_DELTA) & 0xFFFFFFFF,
+            ip_id=next_ip_id(),
+            flags=orig_flags,
+        )
+        out_pkts: list[tuple[bytearray, bool]] = [(pkt_fake, False)]
+        for off, seg, flg in _slice_parts(reverse=False):
+            out_pkts.append((_build_ipv4_tcp_segment(orig_pkt, ihl, thl, seg, seq=(orig_seq + off) & 0xFFFFFFFF, ip_id=next_ip_id(), flags=flg), False))
+        return out_pkts
+
+    if strategy == "MULTIDISORDER_3":
+        # Pure fake-free multi-part out-of-order split (tail -> mid -> hdr): ideal for strict CDNs / Meta Proxygen
+        return [
+            (_build_ipv4_tcp_segment(orig_pkt, ihl, thl, seg, seq=(orig_seq + off) & 0xFFFFFFFF, ip_id=next_ip_id(), flags=flg), False)
+            for off, seg, flg in _slice_parts(reverse=True)
+        ]
+
+    if strategy == "BADSEQ_FAKE_SNI":
+        # Classic zapret2 badseq fake (seq - 10000, ack intact) + multi-cut TLS/SNI split
+        pkt_fake = _build_ipv4_tcp_segment(
+            orig_pkt, ihl, thl, fake_rec,
+            seq=(orig_seq - 10000) & 0xFFFFFFFF,
+            ack=orig_ack,
+            ip_id=next_ip_id(),
+            flags=orig_flags,
+        )
+        out_pkts = [(pkt_fake, False)]
+        for off, seg, flg in _slice_parts(reverse=False):
+            out_pkts.append((_build_ipv4_tcp_segment(orig_pkt, ihl, thl, seg, seq=(orig_seq + off) & 0xFFFFFFFF, ip_id=next_ip_id(), flags=flg), False))
+        return out_pkts
+
+    if strategy == "BADSUM_FAKE_SNI":
+        # Fake ClientHello with corrupted TCP checksum (dropped by target NIC/kernel, parsed by DPI) + mid-SNI split
+        pkt_fake = _build_ipv4_tcp_segment(orig_pkt, ihl, thl, fake_rec, seq=orig_seq, ip_id=next_ip_id(), flags=orig_flags)
+        s1, s2 = payload[:sni_mid], payload[sni_mid:]
+        p1 = _build_ipv4_tcp_segment(orig_pkt, ihl, thl, s1, seq=orig_seq, ip_id=next_ip_id(), flags=(orig_flags & ~0x08) | 0x10)
+        p2 = _build_ipv4_tcp_segment(orig_pkt, ihl, thl, s2, seq=(orig_seq + sni_mid) & 0xFFFFFFFF, ip_id=next_ip_id(), flags=orig_flags | 0x18)
+        return [(pkt_fake, True), (p1, False), (p2, False)]
+
+    # TTL_AUTO_FAKE_DISORDER: adaptive hop-limited fake + out-of-order mid-SNI split.
+    # For nearby servers (<= 4 hops, e.g. local ISP GGC or strict mobile carriers like MegaFon where TTL 1-2 is dropped),
+    # skip low-TTL fake completely and use pure out-of-order mid-SNI disorder so fake never reaches the server.
+    s1, s2 = payload[:sni_mid], payload[sni_mid:]
+    p2 = _build_ipv4_tcp_segment(orig_pkt, ihl, thl, s2, seq=(orig_seq + sni_mid) & 0xFFFFFFFF, ip_id=next_ip_id(), flags=orig_flags | 0x18)
+    p1 = _build_ipv4_tcp_segment(orig_pkt, ihl, thl, s1, seq=orig_seq, ip_id=next_ip_id(), flags=(orig_flags & ~0x08) | 0x10)
+    if int(auto_ttl) < 3:
+        return [(p2, False), (p1, False)]
+    clamped_ttl = max(3, min(10, int(auto_ttl)))
+    pkt_fake = _build_ipv4_tcp_segment(
+        orig_pkt, ihl, thl, fake_rec, seq=orig_seq, ip_id=next_ip_id(), flags=orig_flags, ttl=clamped_ttl,
+    )
+    return [(pkt_fake, False), (p2, False), (p1, False)]
+
+
+class LocalTcpStrategyManager:
+    """Lightweight TCP handshake conntrack + circular strategy failover (inspired by zapret2)."""
+
+    FLOW_TTL_S = 20.0
+    RETRANSMIT_WINDOW_S = 12.0
+    RST_FAIL_WINDOW_S = 3.0
+    CONFIRM_TTL_S = 1800.0
+    MAX_FLOWS = 2048
+    MAX_DOMAINS = 512
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # (src_ip, src_port, dst_ip, dst_port) -> dict
+        self._flows: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+        # domain_key -> dict(idx, confirmed, confirmed_at, fails, est_hops)
+        self._domains: dict[str, dict[str, Any]] = {}
+        self.last_est_hops: int | None = None
+        self.total_switches = 0
+        self.total_confirmed = 0
+
+    def _get_domain_state(self, dkey: str) -> dict[str, Any]:
+        st = self._domains.get(dkey)
+        if st is None:
+            if len(self._domains) >= self.MAX_DOMAINS:
+                self._domains.pop(next(iter(self._domains)), None)
+            st = {"idx": 0, "confirmed": False, "confirmed_at": 0.0, "fails": 0, "est_hops": None}
+            self._domains[dkey] = st
+        return st
+
+    def _auto_ttl_for(self, st: dict[str, Any]) -> int:
+        hops = st.get("est_hops") or self.last_est_hops
+        if isinstance(hops, int) and hops >= 5:
+            return max(3, min(10, hops - 2))
+        if isinstance(hops, int) and 2 <= hops <= 4:
+            return max(1, hops - 1)
+        return 6
+
+    def on_outbound_client_hello(
+        self,
+        src_ip: str,
+        src_port: int,
+        dst_ip: str,
+        dst_port: int,
+        seq: int,
+        sni: str,
+        now: float | None = None,
+    ) -> tuple[str, int, bool]:
+        """Select strategy for an outbound ClientHello; auto-rotates safely on TCP retransmit."""
+        t = time.perf_counter() if now is None else now
+        dkey = _strategy_domain_key(sni)
+        fkey = (src_ip, src_port, dst_ip, dst_port)
+        switched = False
+        with self._lock:
+            st = self._get_domain_state(dkey)
+            if st["confirmed"] and (t - st["confirmed_at"]) > self.CONFIRM_TTL_S:
+                st["confirmed"] = False
+            prev = self._flows.get(fkey)
+            flow_idx = int(st["idx"]) % len(LOCAL_TCP_STRATEGIES)
+            fail_counted = False
+            if (
+                prev is not None
+                and not prev["confirmed"]
+                and prev["seq"] == seq
+                and (t - prev["sent_at"]) <= self.RETRANSMIT_WINDOW_S
+            ):
+                fail_counted = bool(prev.get("fail_counted", False))
+                if not st["confirmed"]:
+                    # Unconfirmed domain: rotate domain strategy immediately if no sibling already moved it
+                    if st["idx"] == prev["idx"]:
+                        next_idx = (prev["idx"] + 1) % len(LOCAL_TCP_STRATEGIES)
+                        st["idx"] = next_idx
+                        st["confirmed"] = False
+                        st["fails"] = 0
+                        switched = True
+                        self.total_switches += 1
+                    flow_idx = int(st["idx"]) % len(LOCAL_TCP_STRATEGIES)
+                else:
+                    # Confirmed domain (e.g. healthy googlevideo.com): one dead/IP-blocked CDN node tries
+                    # alternate strategies on its own retransmits without poisoning healthy nodes until 2 distinct flows fail.
+                    flow_idx = (prev["idx"] + 1) % len(LOCAL_TCP_STRATEGIES)
+                    if not fail_counted and st["idx"] == prev["idx"]:
+                        fail_counted = True
+                        st["fails"] += 1
+                        if st["fails"] >= 2:
+                            st["idx"] = (st["idx"] + 1) % len(LOCAL_TCP_STRATEGIES)
+                            st["confirmed"] = False
+                            st["fails"] = 0
+                            switched = True
+                            self.total_switches += 1
+                            flow_idx = int(st["idx"]) % len(LOCAL_TCP_STRATEGIES)
+            if len(self._flows) >= self.MAX_FLOWS and fkey not in self._flows:
+                self._cleanup_locked(t)
+                if len(self._flows) >= self.MAX_FLOWS:
+                    self._flows.pop(next(iter(self._flows)), None)
+            self._flows[fkey] = {
+                "sni": sni,
+                "dkey": dkey,
+                "seq": seq,
+                "idx": flow_idx,
+                "sent_at": t,
+                "confirmed": False,
+                "rst_seen": False,
+                "fail_counted": fail_counted,
+            }
+            return LOCAL_TCP_STRATEGIES[flow_idx], self._auto_ttl_for(st), switched
+
+    def on_inbound_tcp(self, pkt_bytes: bytes, now: float | None = None) -> tuple[str, str, str] | None:
+        """Inspect inbound RST, TLS Alert, or TLS ServerHello for tracked local TCP handshakes.
+
+        Returns (event_kind, sni, detail) when a strategy switches or confirms, else None.
+        """
+        if len(pkt_bytes) < 40 or (pkt_bytes[0] >> 4) != 4 or pkt_bytes[9] != 6:
+            return None
+        ihl = (pkt_bytes[0] & 0x0F) * 4
+        if ihl < 20 or len(pkt_bytes) < ihl + 20:
+            return None
+        thl = ((pkt_bytes[ihl + 12] >> 4) & 0x0F) * 4
+        if thl < 20 or len(pkt_bytes) < ihl + thl:
+            return None
+        srv_port, cli_port = struct.unpack("!HH", pkt_bytes[ihl : ihl + 4])
+        flags = pkt_bytes[ihl + 13]
+        srv_ip = socket.inet_ntoa(pkt_bytes[12:16])
+        cli_ip = socket.inet_ntoa(pkt_bytes[16:20])
+        fkey = (cli_ip, cli_port, srv_ip, srv_port)
+        t = time.perf_counter() if now is None else now
+
+        with self._lock:
+            flow = self._flows.get(fkey)
+            if flow is None or flow["confirmed"]:
+                return None
+            st = self._get_domain_state(flow["dkey"])
+
+            total_len = struct.unpack("!H", pkt_bytes[2:4])[0]
+            end_pos = min(len(pkt_bytes), total_len)
+            payload = pkt_bytes[ihl + thl : end_pos]
+            is_rst = (flags & 0x04) != 0
+            is_tls_alert = len(payload) >= 7 and payload[0] == 0x15
+
+            # 1) Inbound TCP RST or immediate TLS Alert (e.g. fake packet rejected by server) -> rotate strategy
+            if is_rst or is_tls_alert:
+                if flow["rst_seen"] or (t - flow["sent_at"]) > self.RST_FAIL_WINDOW_S:
+                    return None
+                flow["rst_seen"] = True
+                if st["idx"] == flow["idx"]:
+                    if not flow.get("fail_counted", False):
+                        flow["fail_counted"] = True
+                        st["fails"] += 1
+                    if not st["confirmed"] or st["fails"] >= 2:
+                        st["idx"] = (st["idx"] + 1) % len(LOCAL_TCP_STRATEGIES)
+                        st["confirmed"] = False
+                        st["fails"] = 0
+                        self.total_switches += 1
+                        ev_name = "alert_switch" if is_tls_alert and not is_rst else "rst_switch"
+                        return (ev_name, flow["sni"], LOCAL_TCP_STRATEGIES[st["idx"]])
+                return None
+
+            # 2) Inbound TLS ServerHello (0x16 ... 0x02) -> confirm strategy & learn path hop count
+            if len(payload) >= 6 and payload[0] == 0x16 and payload[5] == 0x02:
+                flow["confirmed"] = True
+                was_confirmed = bool(st["confirmed"])
+                st["idx"] = flow["idx"]
+                st["confirmed"] = True
+                st["confirmed_at"] = t
+                st["fails"] = 0
+                hops = _estimate_hops_from_ttl(pkt_bytes[8])
+                if hops is not None:
+                    st["est_hops"] = hops
+                    self.last_est_hops = hops
+                self.total_confirmed += 1
+                if not was_confirmed and flow["idx"] > 0:
+                    hop_txt = f", ~{hops} хопов" if hops is not None else ""
+                    return ("confirmed", flow["sni"], f"{LOCAL_TCP_STRATEGIES[flow['idx']]}{hop_txt}")
+            return None
+
+    def _cleanup_locked(self, now: float) -> None:
+        cutoff = now - self.FLOW_TTL_S
+        for k in [k for k, v in self._flows.items() if v["sent_at"] < cutoff]:
+            self._flows.pop(k, None)
+
+    def cleanup(self, now: float | None = None) -> None:
+        t = time.perf_counter() if now is None else now
+        with self._lock:
+            self._cleanup_locked(t)
 
 
 def build_paws_fake_and_sni_split_packets(
@@ -717,13 +1165,17 @@ def build_paws_fake_and_sni_split_packets(
     sni: str,
     sni_mid: int,
     next_ip_id: Any,
+    auto_ttl: int = 6,
 ) -> list[bytearray]:
-    """Pure-Python Local DPI bypass: RFC 7323 PAWS timestamp fake + mid-SNI split."""
-    orig_seq = struct.unpack("!I", orig_pkt[ihl + 4 : ihl + 8])[0]
+    """Pure-Python Local DPI bypass: RFC 7323 PAWS timestamp fake (or BADSEQ if no TS) + mid-SNI split."""
+    orig_seq, orig_ack = struct.unpack("!II", orig_pkt[ihl + 4 : ihl + 12])
     orig_flags = orig_pkt[ihl + 13]
     orig_opts = orig_pkt[ihl + 20 : ihl + thl]
     fake_opts, has_ts = _shift_tcp_timestamp_opt(orig_opts, delta=-600000)
-    fake_ttl = None if has_ts else 5
+    # If router/OS stripped TCP Timestamps, fall back to safe hop-independent BADSEQ (seq - 10000),
+    # which is guaranteed outside RCV.NXT so servers never deliver fake bytes into TLS.
+    fake_ttl = None
+    fake_seq = orig_seq if has_ts else ((orig_seq - 10000) & 0xFFFFFFFF)
 
     is_google_like = domain_matches(
         sni, ("youtube.com", "youtu.be", "ytimg.com", "ggpht.com", "googlevideo.com", "discord.media")
@@ -733,7 +1185,7 @@ def build_paws_fake_and_sni_split_packets(
 
     pkt_fake_full = _build_ipv4_tcp_segment(
         orig_pkt, ihl, thl, fake_rec,
-        seq=orig_seq, ip_id=0 if is_google_like else next_ip_id(),
+        seq=fake_seq, ip_id=0 if is_google_like else next_ip_id(),
         flags=orig_flags, ttl=fake_ttl, tcp_opts=fake_opts,
     )
     seg1 = payload[:sni_mid]
@@ -746,7 +1198,8 @@ def build_paws_fake_and_sni_split_packets(
     decoy_tail = (fake_sni.encode("ascii") * ((len(seg2) // max(1, len(fake_sni))) + 1))[: min(len(seg2), 48)]
     pkt_fake_tail = _build_ipv4_tcp_segment(
         orig_pkt, ihl, thl, decoy_tail,
-        seq=(orig_seq + sni_mid) & 0xFFFFFFFF, ip_id=next_ip_id(),
+        seq=((orig_seq + sni_mid) if has_ts else (orig_seq - 10000 + sni_mid)) & 0xFFFFFFFF,
+        ip_id=next_ip_id(),
         flags=orig_flags, ttl=fake_ttl, tcp_opts=fake_opts,
     )
     pkt_real_2 = _build_ipv4_tcp_segment(
@@ -782,6 +1235,62 @@ def parse_dns_question(payload: bytes) -> tuple[bytes, str, int, int, int, int] 
         return None
     qtype, qclass = struct.unpack("!HH", payload[pos : pos + 4])
     return txid, ".".join(labels).lower(), qtype, qclass, pos + 4, arcount
+
+
+def parse_dns_a_answers(payload: bytes) -> tuple[str, list[str]] | None:
+    """Passively extract (qname, [ipv4_answers]) from a standard DNS response (supports CNAME chains)."""
+    n = len(payload)
+    if n < 28:
+        return None
+    flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHH", payload[2:12])
+    if (flags & 0x8000) == 0 or (flags & 0x000F) != 0 or qdcount != 1 or ancount == 0:
+        return None
+    pos = 12
+    labels: list[str] = []
+    while pos < n:
+        llen = payload[pos]
+        pos += 1
+        if llen == 0:
+            break
+        if (llen & 0xC0) != 0 or pos + llen > n:
+            return None
+        labels.append(payload[pos : pos + llen].decode("ascii", "ignore"))
+        pos += llen
+    if not labels or pos + 4 > n:
+        return None
+    _qtype, qclass = struct.unpack("!HH", payload[pos : pos + 4])
+    if qclass != 1:
+        return None
+    pos += 4
+    qname = ".".join(labels).lower().rstrip(".")
+    ips: list[str] = []
+    for _ in range(min(ancount, 32)):
+        # Skip compressed/uncompressed answer owner NAME
+        steps = 0
+        while pos < n and steps < 64:
+            b = payload[pos]
+            if b == 0:
+                pos += 1
+                break
+            if (b & 0xC0) == 0xC0:
+                pos += 2
+                break
+            if (b & 0xC0) != 0:
+                return (qname, ips) if ips else None
+            pos += 1 + b
+            steps += 1
+        if pos + 10 > n:
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", payload[pos : pos + 10])
+        pos += 10
+        if pos + rdlen > n:
+            break
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            first_oct = payload[pos]
+            if first_oct not in (0, 127):
+                ips.append(socket.inet_ntoa(payload[pos : pos + 4]))
+        pos += rdlen
+    return (qname, ips) if ips else None
 
 
 def build_dns_https_h3_response(query_payload: bytes, q_end: int, has_edns: bool = False) -> bytes:
@@ -828,30 +1337,49 @@ TG_DIVERT_CLAUSE = (
     b"))))"
 )
 
+INBOUND_TCP_TRACK_CLAUSE = (
+    b"(inbound and !loopback and ip and "
+    b"(tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and "
+    b"(tcp.Rst or (tcp.PayloadLength >= 7 and tcp.PayloadLength <= 40 and tcp.Payload[0] == 21 and tcp.Payload[1] == 3) or "
+    b"(tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 2)))"
+)
+
+INBOUND_DNS_TRACK_CLAUSE = (
+    b"(inbound and !loopback and ip and udp.SrcPort == 53 and udp.PayloadLength >= 28)"
+)
+
 DIVERT_FILTER_ONLINE = (
-    b"outbound and !loopback and ("
+    b"(outbound and !loopback and ("
     b"udp.DstPort == 53 or "
     b"udp.DstPort == 443 or "
-    b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
+    b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344)) "
+    b"and udp.PayloadLength >= 20 and udp.Payload[0] == 0 and udp.Payload[1] == 1) or "
     + TG_DIVERT_CLAUSE
     + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
     b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or "
     b"(ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
-    b")"
+    b")) or "
+    + INBOUND_TCP_TRACK_CLAUSE
+    + b" or "
+    + INBOUND_DNS_TRACK_CLAUSE
 )
 
 DIVERT_FILTER_LOCAL = (
-    b"outbound and !loopback and ("
+    b"(outbound and !loopback and ("
     b"udp.DstPort == 53 or "
     b"udp.DstPort == 443 or "
-    b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344))) or "
+    b"(ip and ((udp.DstPort >= 50000 and udp.DstPort <= 50100) or (udp.DstPort >= 19294 and udp.DstPort <= 19344)) "
+    b"and udp.PayloadLength >= 20 and udp.Payload[0] == 0 and udp.Payload[1] == 1) or "
     + TG_DIVERT_CLAUSE
     + b" or "
     b"(ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) "
     b"and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or "
     b"(ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1)"
-    b")"
+    b")) or "
+    + INBOUND_TCP_TRACK_CLAUSE
+    + b" or "
+    + INBOUND_DNS_TRACK_CLAUSE
 )
 
 
@@ -907,6 +1435,7 @@ class BrasletEngine:
         self.handle: int | None = None
         self._send_lock = threading.Lock()
         self._stop_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._ip_id = 100
         self._running = False
@@ -920,13 +1449,17 @@ class BrasletEngine:
         self.tg_bridge: TelegramWsServer | None = None
 
         self._discord_voice_seen: set[str] = set()
+        self._discord_voice_flows: dict[tuple[str, int, str, int], tuple[int, float]] = {}
         self._local_tcp_seen: set[str] = set()
+        self._ip_sni_cache: dict[str, tuple[str, float]] = {}
+        self._tcp_strategy_mgr = LocalTcpStrategyManager()
         self._stale_rst_attempts: dict[tuple[str, str], tuple[int, float]] = {}
         self._doh_warned: set[str] = set()
         self._local_quic_pending: dict[tuple[str, int, str, int], tuple[q.StreamReassembler, float]] = {}
-        self._local_quic_drop_flows: dict[tuple[str, int, str, int], float] = {}
+        self._local_quic_drop_flows: dict[tuple[str, int, str, int], tuple[float, int]] = {}
         self._dynamic_quic_domains: dict[str, float] = {}
         self._quic_incompatible_domains: dict[str, float] = {}
+        self._bridge_bypass_hosts: dict[str, float] = {}
         self._tg_orig_port: dict[tuple[str, int], int] = {}
         self._quic_ip_pool: LoopbackIpAllocator | None = LoopbackIpAllocator(32, LOCAL_LOOPBACK_IP, max_ips=128)
         self._tcp_ip_pool: LoopbackIpAllocator | None = LoopbackIpAllocator(64, LOCAL_TCP_ONLY_IP, max_ips=256)
@@ -945,31 +1478,83 @@ class BrasletEngine:
 
     def _is_quic_incompatible(self, host: str, now: float | None = None) -> bool:
         h = host.lower().rstrip(".")
-        ts = self._quic_incompatible_domains.get(h)
-        if ts is None:
-            return False
         t = time.perf_counter() if now is None else now
-        if t - ts < QuicBoosterProxy.INCOMPATIBLE_TTL_S:
-            return True
-        self._quic_incompatible_domains.pop(h, None)
-        return False
+        with self._state_lock:
+            ts = self._quic_incompatible_domains.get(h)
+            if ts is not None:
+                if t - ts < QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+                    return True
+                self._quic_incompatible_domains.pop(h, None)
+            ck = extract_ggc_cluster_key(h)
+            if ck is not None:
+                cts = self._quic_incompatible_domains.get(ck)
+                if cts is not None:
+                    if t - cts < QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+                        return True
+                    self._quic_incompatible_domains.pop(ck, None)
+            if h.endswith(".googlevideo.com") or h.endswith(".xn--ngstr-lra8j.com"):
+                wts = self._quic_incompatible_domains.get("*.googlevideo.com")
+                if wts is not None:
+                    if t - wts < QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+                        return True
+                    self._quic_incompatible_domains.pop("*.googlevideo.com", None)
+            return False
+
+    def _is_bridge_bypassed(self, host: str, now: float | None = None) -> bool:
+        h = host.lower().rstrip(".")
+        t = time.perf_counter() if now is None else now
+        with self._state_lock:
+            ts = self._bridge_bypass_hosts.get(h)
+            if ts is not None:
+                if t - ts < 180.0:
+                    return True
+                self._bridge_bypass_hosts.pop(h, None)
+            ck = extract_ggc_cluster_key(h)
+            if ck is not None:
+                cts = self._bridge_bypass_hosts.get(ck)
+                if cts is not None:
+                    if t - cts < 180.0:
+                        return True
+                    self._bridge_bypass_hosts.pop(ck, None)
+            return False
+
+    def _mark_bridge_unreachable(self, host: str) -> None:
+        h = host.lower().rstrip(".")
+        if not h:
+            return
+        now = time.perf_counter()
+        ck = extract_ggc_cluster_key(h)
+        with self._state_lock:
+            if len(self._bridge_bypass_hosts) >= 256:
+                self._bridge_bypass_hosts.clear()
+            self._bridge_bypass_hosts[h] = now
+            self._quic_incompatible_domains[h] = now
+            if ck is not None:
+                self._bridge_bypass_hosts[ck] = now
+                self._quic_incompatible_domains[ck] = now
 
     def _mark_quic_incompatible(self, host: str) -> None:
         h = host.lower().rstrip(".")
         if not h:
             return
-        if len(self._quic_incompatible_domains) >= 512:
-            self._quic_incompatible_domains.clear()
-        self._quic_incompatible_domains[h] = time.perf_counter()
-        self._dynamic_quic_domains.pop(h, None)
+        now = time.perf_counter()
+        with self._state_lock:
+            if len(self._quic_incompatible_domains) >= 512:
+                self._quic_incompatible_domains.clear()
+            self._quic_incompatible_domains[h] = now
+            self._dynamic_quic_domains.pop(h, None)
 
     def _register_dynamic_quic_domain(self, host: str) -> bool:
         h = host.lower().rstrip(".")
-        if not h or h in self._dynamic_quic_domains or self._is_quic_incompatible(h):
+        if not h or self._is_quic_incompatible(h):
             return False
-        if len(self._dynamic_quic_domains) >= 256:
-            self._dynamic_quic_domains.pop(next(iter(self._dynamic_quic_domains)), None)
-        self._dynamic_quic_domains[h] = time.perf_counter()
+        now = time.perf_counter()
+        with self._state_lock:
+            if h in self._dynamic_quic_domains:
+                return False
+            if len(self._dynamic_quic_domains) >= 256:
+                self._dynamic_quic_domains.pop(next(iter(self._dynamic_quic_domains)), None)
+            self._dynamic_quic_domains[h] = now
         self._log(f"[ДИНАМ-QUIC] {h} -> подключён к QUIC-Браслету (RFC 9000)")
         return True
 
@@ -982,6 +1567,8 @@ class BrasletEngine:
     def _is_eligible_dynamic_quic(self, host: str) -> bool:
         h = host.lower().rstrip(".")
         if not h or "." not in h or self._is_helper_host(h) or is_local_infra_or_direct(h):
+            return False
+        if domain_matches(h, DIRECT_LOCAL_TCP_ONLY_SUFFIXES):
             return False
         if h in GOOGLE_SEARCH_BYPASS_SKIP or domain_matches(h, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES):
             return False
@@ -998,6 +1585,8 @@ class BrasletEngine:
             return False
         h = host.lower().rstrip(".")
         if not h or self._is_helper_host(h) or is_local_infra_or_direct(h):
+            return False
+        if domain_matches(h, DIRECT_LOCAL_TCP_ONLY_SUFFIXES):
             return False
         if self._is_quic_incompatible(h) or domain_matches(h, GEO_FORCE_RELAY_ONLY_SUFFIXES):
             return False
@@ -1019,11 +1608,12 @@ class BrasletEngine:
             return True
         if self.relay_msk is not None and is_braslet_domain(h):
             return True
-        ts = self._dynamic_quic_domains.get(h)
-        if ts is not None:
-            if (time.perf_counter() - ts) < 1800.0:
-                return True
-            self._dynamic_quic_domains.pop(h, None)
+        with self._state_lock:
+            ts = self._dynamic_quic_domains.get(h)
+            if ts is not None:
+                if (time.perf_counter() - ts) < 1800.0:
+                    return True
+                self._dynamic_quic_domains.pop(h, None)
         return False
 
     def _should_use_tcp_only_dns(self, host: str) -> bool:
@@ -1032,11 +1622,26 @@ class BrasletEngine:
         h = host.lower().rstrip(".")
         if not h or self._is_helper_host(h) or is_local_infra_or_direct(h):
             return False
+        if domain_matches(h, DIRECT_LOCAL_TCP_ONLY_SUFFIXES):
+            return False
+        if self._is_bridge_bypassed(h):
+            return False
         if self.public_hybrid:
             return bool(self.public_eu_domains) and domain_matches(h, self.public_eu_domains)
         if self.route_all_apps:
             return not domain_matches(h, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES)
         return is_managed_domain(h, self.extra_domains, active_domains=self.active_tcp_domains)
+
+    def _lookup_loopback_host(self, ip: str) -> str | None:
+        tcp_pool = getattr(self, "_tcp_ip_pool", None)
+        if tcp_pool is not None:
+            host = tcp_pool.resolve_ip(ip)
+            if host:
+                return host
+        quic_pool = getattr(self, "_quic_ip_pool", None)
+        if quic_pool is not None:
+            return quic_pool.resolve_ip(ip)
+        return None
 
     def _log(self, msg: str) -> None:
         safe_log(msg, self._log_cb)
@@ -1045,15 +1650,23 @@ class BrasletEngine:
         self._ip_id = (self._ip_id + 1) & 0xFFFF
         return self._ip_id
 
-    def _inject_packet(self, pkt: bytearray, addr: WinDivertAddress, calc_cksum: bool = True) -> None:
+    def _inject_packet(
+        self, pkt: bytearray, addr: WinDivertAddress, calc_cksum: bool = True, bad_tcp_cksum: bool = False
+    ) -> None:
         if not self.handle or not self._running:
             return
+        send_addr = clone_addr(addr) if bad_tcp_cksum else addr
         buf = (ctypes.c_ubyte * len(pkt)).from_buffer(pkt)
-        if calc_cksum:
-            self.dll.WinDivertHelperCalcChecksums(buf, len(pkt), ctypes.byref(addr), 0)
+        if calc_cksum or bad_tcp_cksum:
+            self.dll.WinDivertHelperCalcChecksums(buf, len(pkt), ctypes.byref(send_addr), 0)
+        if bad_tcp_cksum and len(pkt) >= 40 and (pkt[0] >> 4) == 4 and pkt[9] == 6:
+            ihl = (pkt[0] & 0x0F) * 4
+            if ihl >= 20 and len(pkt) >= ihl + 18:
+                pkt[ihl + 16] ^= 0xFF
+                send_addr.Flags &= ~FLAG_TCP_CHECKSUM
         with self._send_lock:
             if self.handle and self._running:
-                self.dll.WinDivertSend(self.handle, buf, len(pkt), None, ctypes.byref(addr))
+                self.dll.WinDivertSend(self.handle, buf, len(pkt), None, ctypes.byref(send_addr))
 
     def _pass_outbound(self, raw_buf: ctypes.Array, pkt_len: int, addr: WinDivertAddress) -> None:
         with self._send_lock:
@@ -1205,8 +1818,10 @@ class BrasletEngine:
             bridge_domains=self.config.active_public_ai_domains() if self.config.is_using_public_helper() else None,
             spki_pins=spki_pins,
             extra_listen_ips=(LOCAL_TCP_ONLY_IP,),
+            ip_host_lookup=self._lookup_loopback_host,
+            on_bridge_unreachable=self._mark_bridge_unreachable,
         )
-        self.sni_bridge.start()
+        self.sni_bridge.start(ports=(443, 80))
         iface = (self.quic_proxy.bind_ip if self.quic_proxy else "") or "auto"
         self._log(f"      Движок готов (прямой интерфейс: {iface}, без MITM).")
 
@@ -1374,6 +1989,16 @@ class BrasletEngine:
                 continue
             try:
                 pkt_bytes = bytes(raw_buf[:n])
+                # Inbound branch: strictly passive observation (TCP RST/ServerHello + DNS A cache) -> always pass through
+                if (addr.Flags & FLAG_OUTBOUND) == 0:
+                    if len(pkt_bytes) >= 20 and (pkt_bytes[0] >> 4) == 4:
+                        if pkt_bytes[9] == 6:
+                            self._observe_inbound_tcp(pkt_bytes)
+                        elif pkt_bytes[9] == 17:
+                            self._observe_inbound_dns_v4(pkt_bytes)
+                    self._pass_outbound(raw_buf, n, addr)
+                    continue
+
                 ip_ver = pkt_bytes[0] >> 4
 
                 if ip_ver == 6:
@@ -1415,7 +2040,7 @@ class BrasletEngine:
                         self._pass_outbound(raw_buf, n, addr)
                         continue
                     if dst_port == 443:
-                        if self._handle_local_quic_udp(src_ip, src_port, dst_ip, dst_port, payload):
+                        if self._handle_local_quic_udp(src_ip, src_port, dst_ip, dst_port, payload, orig_pkt=pkt_bytes, out_addr=addr):
                             continue
                         self._pass_outbound(raw_buf, n, addr)
                         continue
@@ -1464,7 +2089,17 @@ class BrasletEngine:
         sb = getattr(self, "sni_bridge", None)
         if sb is None:
             return pool.allocate(host, bind_fn=None)
-        return pool.allocate(host, bind_fn=sb.ensure_listen_ip)
+        needs_supercell_port = (
+            not self.public_hybrid
+            and (self.route_all_apps or self.config.enable_supercell)
+            and domain_matches(host, SERVICE_DOMAIN_GROUPS["supercell"])
+        )
+        extra_ports = (SUPERCELL_GAME_PORT,) if needs_supercell_port else ()
+        ip = pool.allocate(host, bind_fn=lambda cand_ip: sb.ensure_listen_ip(cand_ip, extra_ports=extra_ports))
+        if extra_ports:
+            # Also ensure port 9339 is bound if an already-bound LRU loopback IP was reused
+            sb.ensure_listen_ip(ip, extra_ports=extra_ports)
+        return ip
 
     def _is_online_loopback_domain(self, host: str) -> bool:
         if self.mode != "online" or is_local_infra_or_direct(host) or self._is_helper_host(host):
@@ -1540,44 +2175,83 @@ class BrasletEngine:
         self._inject_packet(resp_pkt, make_inbound_addr(out_addr, is_ipv6=True))
         return True
 
+    def _drop_local_quic_flow(
+        self,
+        key: tuple[str, int, str, int],
+        now: float,
+        orig_pkt: bytes | None = None,
+        out_addr: WinDivertAddress | None = None,
+    ) -> bool:
+        send_icmp = False
+        with self._state_lock:
+            prev = self._local_quic_drop_flows.get(key)
+            icmp_cnt = prev[1] if prev is not None else 0
+            if orig_pkt is not None and out_addr is not None and icmp_cnt < 3:
+                icmp_cnt += 1
+                send_icmp = True
+            self._local_quic_drop_flows[key] = (now, icmp_cnt)
+        self.total_local_quic_drops += 1
+        if send_icmp and orig_pkt is not None and out_addr is not None:
+            icmp_pkt = build_ipv4_icmp_port_unreachable(orig_pkt, self._next_ip_id())
+            if icmp_pkt is not None:
+                self._inject_packet(icmp_pkt, make_inbound_addr(out_addr, is_ipv6=False), calc_cksum=True)
+        return True
+
     def _handle_local_quic_udp(
-        self, src_ip: str, src_port: int, dst_ip: str, dst_port: int, payload: bytes
+        self,
+        src_ip: str,
+        src_port: int,
+        dst_ip: str,
+        dst_port: int,
+        payload: bytes,
+        orig_pkt: bytes | None = None,
+        out_addr: WinDivertAddress | None = None,
     ) -> bool:
         if not payload:
             return False
         now = time.perf_counter()
         key = (src_ip, src_port, dst_ip, dst_port)
-        if key in self._local_quic_drop_flows:
-            self._local_quic_drop_flows[key] = now
-            self.total_local_quic_drops += 1
-            return True
+        with self._state_lock:
+            already_dropped = key in self._local_quic_drop_flows
+        if already_dropped:
+            return self._drop_local_quic_flow(key, now, orig_pkt=orig_pkt, out_addr=out_addr)
         if not (payload[0] & 0x80):
             return False
         chunks = extract_crypto_from_quic_initial(payload)
         if not chunks:
             return False
-        pend = self._local_quic_pending.get(key)
+        with self._state_lock:
+            pend = self._local_quic_pending.get(key)
         reasm = pend[0] if pend else q.StreamReassembler()
         for off, cdata in chunks:
             reasm.add(off, cdata)
         sni = extract_sni_from_reasm(reasm)
         if not sni:
-            self._local_quic_pending[key] = (reasm, now)
+            # In Local mode, if passive DNS already confirmed dst_ip belongs exclusively to a bypassed foreign domain
+            # (e.g. rr*.googlevideo.com), abort QUIC on Initial packet #1 immediately instead of leaking packet #1.
+            if self.mode == "local" and orig_pkt is not None:
+                cached_sni = self._lookup_bypass_sni_for_ip(dst_ip, now)
+                if cached_sni and is_local_tcp_bypass(cached_sni):
+                    with self._state_lock:
+                        self._local_quic_pending.pop(key, None)
+                    return self._drop_local_quic_flow(key, now, orig_pkt=orig_pkt, out_addr=out_addr)
+            with self._state_lock:
+                self._local_quic_pending[key] = (reasm, now)
             return False
-        self._local_quic_pending.pop(key, None)
+        with self._state_lock:
+            self._local_quic_pending.pop(key, None)
+        if orig_pkt is not None and not self._is_helper_host(sni):
+            # Also feed IP->SNI cache from QUIC Initials (helps even when Chrome uses Secure DNS / DoH!)
+            self._record_ip_sni(dst_ip, sni, is_local_tcp_bypass(sni), now)
         if self._is_helper_host(sni) or is_local_infra_or_direct(sni):
             return False
         if self.mode == "online" and not self._is_online_loopback_domain(sni) and self._is_eligible_dynamic_quic(sni):
             # Dynamically promote newly discovered foreign HTTP/3 domains to QUIC-Braslet (127.0.0.3)
             # and drop this direct Initial so next connection / DNS lookup routes through RFC 9000 migration.
             self._register_dynamic_quic_domain(sni)
-            self._local_quic_drop_flows[key] = now
-            self.total_local_quic_drops += 1
-            return True
+            return self._drop_local_quic_flow(key, now, orig_pkt=orig_pkt, out_addr=out_addr)
         if is_local_tcp_bypass(sni) or (self.mode == "online" and self._is_online_loopback_domain(sni)):
-            self._local_quic_drop_flows[key] = now
-            self.total_local_quic_drops += 1
-            return True
+            return self._drop_local_quic_flow(key, now, orig_pkt=orig_pkt, out_addr=out_addr)
         return False
 
     def _handle_telegram_tcp_reflect(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
@@ -1612,23 +2286,97 @@ class BrasletEngine:
 
         return False
 
-    def _handle_local_tcp_bypass(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
-        parsed = parse_ipv4_tcp_tls(pkt_bytes)
+    def _observe_inbound_tcp(self, pkt_bytes: bytes) -> None:
+        res = self._tcp_strategy_mgr.on_inbound_tcp(pkt_bytes)
+        if res is None:
+            return
+        kind, sni, detail = res
+        if kind == "rst_switch":
+            self._log(f"[АВТО-СТРАТЕГИЯ] {sni}: сброс RST -> переключаю на {detail}")
+        elif kind == "alert_switch":
+            self._log(f"[АВТО-СТРАТЕГИЯ] {sni}: TLS Alert -> переключаю на {detail}")
+        elif kind == "confirmed":
+            self._log(f"[АВТО-СТРАТЕГИЯ] {sni}: подтверждена {detail}")
+
+    def _observe_inbound_dns_v4(self, pkt_bytes: bytes) -> None:
+        p4 = parse_ipv4_udp(pkt_bytes)
+        if p4 is None:
+            return
+        _src_ip, src_port, _dst_ip, _dst_port, payload = p4
+        if src_port != 53:
+            return
+        parsed = parse_dns_a_answers(payload)
         if parsed is None:
-            return False
-        ihl, thl, _sip, _sp, dst_ip, _dp, payload, sni, sni_mid = parsed
-        if not is_local_tcp_bypass(sni):
-            return False
-        pkts = build_paws_fake_and_sni_split_packets(
-            pkt_bytes, ihl, thl, payload, sni, sni_mid, self._next_ip_id
+            return
+        qname, ips = parsed
+        if not qname:
+            return
+        bypass_ok = (not self._is_helper_host(qname)) and is_local_tcp_bypass(qname)
+        now = time.perf_counter()
+        for ip in ips:
+            self._record_ip_sni(ip, qname, bypass_ok, now)
+
+    def _record_ip_sni(self, dst_ip: str, sni: str, bypass_ok: bool, now: float) -> None:
+        with self._state_lock:
+            if len(self._ip_sni_cache) >= 512 and dst_ip not in self._ip_sni_cache:
+                self._ip_sni_cache.pop(next(iter(self._ip_sni_cache)), None)
+            prev = self._ip_sni_cache.get(dst_ip)
+            if not bypass_ok:
+                # Mark shared/excluded IPs with empty sentinel so truncated MLKEM768 fallback never touches RU/banks/Google Search
+                self._ip_sni_cache[dst_ip] = ("", now)
+                return
+            if prev is not None and prev[0] == "" and (now - prev[1]) < 600.0:
+                return
+            self._ip_sni_cache[dst_ip] = (sni, now)
+
+    def _lookup_bypass_sni_for_ip(self, dst_ip: str, now: float) -> str | None:
+        with self._state_lock:
+            entry = self._ip_sni_cache.get(dst_ip)
+            if entry is None:
+                return None
+            cached_sni, ts = entry
+            if (now - ts) > 600.0:
+                self._ip_sni_cache.pop(dst_ip, None)
+                return None
+            return cached_sni or None
+
+    def _handle_local_tcp_bypass(self, pkt_bytes: bytes, out_addr: WinDivertAddress) -> bool:
+        now = time.perf_counter()
+        parsed = parse_ipv4_tcp_tls(pkt_bytes)
+        if parsed is not None:
+            ihl, thl, sip, sp, dst_ip, dp, payload, sni, sni_mid = parsed
+            bypass_ok = (not self._is_helper_host(sni)) and is_local_tcp_bypass(sni)
+            self._record_ip_sni(dst_ip, sni, bypass_ok, now)
+            if not bypass_ok:
+                return False
+        else:
+            # Chrome 130-145 X25519MLKEM768 + PermuteExtensions can push SNI past byte 1460 into TCP segment #2.
+            # If this dst_ip is a freshly verified bypassed foreign host (never RU/banks/Twitch), break segment #1 too.
+            trunc = parse_ipv4_tcp_truncated_tls_header(pkt_bytes)
+            if trunc is None:
+                return False
+            ihl, thl, sip, sp, dst_ip, dp, payload = trunc
+            cached_sni = self._lookup_bypass_sni_for_ip(dst_ip, now)
+            if not cached_sni or not is_local_tcp_bypass(cached_sni):
+                return False
+            sni = cached_sni
+            sni_mid = 2 if len(payload) > 4 else 1
+        seq = struct.unpack("!I", pkt_bytes[ihl + 4 : ihl + 8])[0]
+        strategy, auto_ttl, switched = self._tcp_strategy_mgr.on_outbound_client_hello(
+            sip, sp, dst_ip, dp, seq, sni
+        )
+        pkts = build_local_tcp_strategy_packets(
+            strategy, pkt_bytes, ihl, thl, payload, sni, sni_mid, self._next_ip_id, auto_ttl=auto_ttl
         )
         send_addr = clone_addr(out_addr)
-        for p in pkts:
-            self._inject_packet(p, send_addr, calc_cksum=True)
+        for p, bad_ck in pkts:
+            self._inject_packet(p, send_addr, calc_cksum=True, bad_tcp_cksum=bad_ck)
         self.total_local_tcp_splits += 1
-        if len(self._local_tcp_seen) < 2048 and sni not in self._local_tcp_seen:
+        if switched:
+            self._log(f"[АВТО-СТРАТЕГИЯ] {sni} ({dst_ip}): ретрансмит -> переключаю на {strategy}")
+        elif len(self._local_tcp_seen) < 2048 and sni not in self._local_tcp_seen:
             self._local_tcp_seen.add(sni)
-            self._log(f"[ЛОКАЛ-TCP] {sni} ({dst_ip}) -> PAWS + разрез SNI")
+            self._log(f"[ЛОКАЛ-TCP] {sni} ({dst_ip}) -> {strategy}")
         return True
 
     def _handle_discord_voice_udp(
@@ -1636,6 +2384,21 @@ class BrasletEngine:
     ) -> None:
         if not is_discord_voice_discovery_or_stun(payload):
             return
+        now = time.perf_counter()
+        flow_key = (src_ip, src_port, dst_ip, dst_port)
+        count, last_ts = self._discord_voice_flows.get(flow_key, (0, 0.0))
+        if now - last_ts > DISCORD_VOICE_FLOW_IDLE_RESET_S:
+            count = 0
+        if count >= DISCORD_VOICE_MAX_TRIGGERS_PER_FLOW:
+            self._discord_voice_flows[flow_key] = (count, now)
+            return
+        if len(self._discord_voice_flows) >= 512:
+            cutoff = now - DISCORD_VOICE_FLOW_IDLE_RESET_S * 2.0
+            self._discord_voice_flows = {k: v for k, v in self._discord_voice_flows.items() if v[1] > cutoff}
+            if len(self._discord_voice_flows) >= 512:
+                self._discord_voice_flows.clear()
+        self._discord_voice_flows[flow_key] = (count + 1, now)
+
         decoy = build_discord_voice_decoy()
         send_addr = clone_addr(out_addr)
         for _ in range(DISCORD_VOICE_DEC_REPEATS):
@@ -1708,16 +2471,27 @@ class BrasletEngine:
     def _maintenance_loop(self) -> None:
         while self._running:
             time.sleep(1.0)
-            now = time.perf_counter()
-            for k, (_, ts) in list(self._local_quic_pending.items()):
-                if now - ts > 5.0:
-                    self._local_quic_pending.pop(k, None)
-            for k, ts in list(self._local_quic_drop_flows.items()):
-                if now - ts > 30.0:
-                    self._local_quic_drop_flows.pop(k, None)
-            for k, ts in list(self._quic_incompatible_domains.items()):
-                if now - ts > QuicBoosterProxy.INCOMPATIBLE_TTL_S:
-                    self._quic_incompatible_domains.pop(k, None)
-            for k, ts in list(self._dynamic_quic_domains.items()):
-                if now - ts > 1800.0:
-                    self._dynamic_quic_domains.pop(k, None)
+            try:
+                now = time.perf_counter()
+                self._tcp_strategy_mgr.cleanup(now)
+                with self._state_lock:
+                    for k, (_, ts) in list(self._local_quic_pending.items()):
+                        if now - ts > 5.0:
+                            self._local_quic_pending.pop(k, None)
+                    for k, (ts, _) in list(self._local_quic_drop_flows.items()):
+                        if now - ts > 30.0:
+                            self._local_quic_drop_flows.pop(k, None)
+                    for k, ts in list(self._quic_incompatible_domains.items()):
+                        if now - ts > QuicBoosterProxy.INCOMPATIBLE_TTL_S:
+                            self._quic_incompatible_domains.pop(k, None)
+                    for k, ts in list(self._bridge_bypass_hosts.items()):
+                        if now - ts > 180.0:
+                            self._bridge_bypass_hosts.pop(k, None)
+                    for k, ts in list(self._dynamic_quic_domains.items()):
+                        if now - ts > 1800.0:
+                            self._dynamic_quic_domains.pop(k, None)
+                    for k, (_, ts) in list(self._ip_sni_cache.items()):
+                        if now - ts > 600.0:
+                            self._ip_sni_cache.pop(k, None)
+            except Exception:
+                pass

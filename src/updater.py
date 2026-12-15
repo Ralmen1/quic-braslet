@@ -175,53 +175,57 @@ def download_update_zip(
     part_path = base / f"QuicBraslet-{info.version}-{os.getpid()}.zip.part"
     final_path = base / f"QuicBraslet-{info.version}.zip"
 
-    expected_sha256: str | None = None
-    if info.sha256_url:
-        sreq = urllib.request.Request(
-            info.sha256_url,
-            headers={"User-Agent": f"QuicBraslet-Windows-Updater/{APP_VERSION}"},
-        )
-        with urllib.request.urlopen(sreq, timeout=10.0) as sresp:
-            if sresp.status == 200:
-                expected_sha256 = parse_sha256sums(sresp.read().decode("utf-8", "ignore"), info.asset_name)
+    if not info.sha256_url:
+        raise RuntimeError("В релизе отсутствует SHA256SUMS.txt — установка без проверки SHA-256 запрещена.")
+
+    sreq = urllib.request.Request(
+        info.sha256_url,
+        headers={"User-Agent": f"QuicBraslet-Windows-Updater/{APP_VERSION}"},
+    )
+    with urllib.request.urlopen(sreq, timeout=10.0) as sresp:
+        if sresp.status != 200:
+            raise RuntimeError(f"Не удалось скачать SHA256SUMS.txt (HTTP {sresp.status}).")
+        expected_sha256 = parse_sha256sums(sresp.read().decode("utf-8", "ignore"), info.asset_name)
+    if not expected_sha256:
+        raise RuntimeError(f"В SHA256SUMS.txt не найдена контрольная сумма для {info.asset_name}.")
 
     req = urllib.request.Request(
         info.zip_url,
         headers={"User-Agent": f"QuicBraslet-Windows-Updater/{APP_VERSION}"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        total = int(resp.headers.get("Content-Length") or info.zip_size or 0)
-        got = 0
-        with part_path.open("wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                got += len(chunk)
-                if progress_cb:
-                    progress_cb(got, max(total, got))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            total = int(resp.headers.get("Content-Length") or info.zip_size or 0)
+            got = 0
+            with part_path.open("wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+                    if progress_cb:
+                        progress_cb(got, max(total, got))
 
-    if expected_sha256:
         actual = compute_file_sha256(part_path)
         if actual != expected_sha256:
-            part_path.unlink(missing_ok=True)
             raise RuntimeError("Контрольная сумма SHA-256 архива обновления не совпала.")
 
-    if not zipfile.is_zipfile(part_path):
+        if not zipfile.is_zipfile(part_path):
+            raise RuntimeError("Скачанный архив обновления повреждён.")
+
+        with zipfile.ZipFile(part_path, "r") as zf:
+            names = [n.lower() for n in zf.namelist()]
+            if not any(n.endswith("quicbraslet.exe") for n in names):
+                raise RuntimeError("В архиве обновления не найден QuicBraslet.exe.")
+
+        if final_path.exists():
+            final_path.unlink()
+        part_path.replace(final_path)
+        return final_path
+    except Exception:
         part_path.unlink(missing_ok=True)
-        raise RuntimeError("Скачанный архив обновления повреждён.")
-
-    with zipfile.ZipFile(part_path, "r") as zf:
-        names = [n.lower() for n in zf.namelist()]
-        if not any(n.endswith("quicbraslet.exe") for n in names):
-            part_path.unlink(missing_ok=True)
-            raise RuntimeError("В архиве обновления не найден QuicBraslet.exe.")
-
-    if final_path.exists():
-        final_path.unlink()
-    part_path.replace(final_path)
-    return final_path
+        raise
 
 
 def extract_update_safely(zip_path: Path, stage_dir: Path) -> Path:
@@ -291,6 +295,7 @@ def write_windows_update_script(
         f"sc stop WinDivert >> \"{log_path}\" 2>&1\r\n"
         f"sc stop WinDivert14 >> \"{log_path}\" 2>&1\r\n"
         f"robocopy \"{app_dir}\" \"{backup_dir}\" /E /XF WinDivert64.sys /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
+        "if errorlevel 8 goto :backup_failed\r\n"
         f"robocopy \"{payload_dir}\" \"{app_dir}\" /E /IS /IT /XF WinDivert64.sys /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
         "if errorlevel 8 goto :rollback\r\n"
         f"if exist \"{payload_dir}\\bin\\WinDivert64.sys\" robocopy \"{payload_dir}\\bin\" \"{app_dir}\\bin\" WinDivert64.sys /R:3 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
@@ -299,13 +304,25 @@ def write_windows_update_script(
         f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
         "exit /b 0\r\n"
-        ":rollback\r\n"
-        f"echo [%date% %time%] Robocopy failed (errorlevel %errorlevel%), rolling back>> \"{log_path}\"\r\n"
-        f"robocopy \"{backup_dir}\" \"{app_dir}\" /E /IS /IT /XF WinDivert64.sys /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
+        ":backup_failed\r\n"
+        f"echo [%date% %time%] Backup robocopy failed (errorlevel %errorlevel%), aborting without touching app_dir>> \"{log_path}\"\r\n"
         f"start \"\" \"{exe_path}\"\r\n"
         f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
         "exit /b 1\r\n"
+        ":rollback\r\n"
+        f"echo [%date% %time%] Robocopy failed (errorlevel %errorlevel%), rolling back>> \"{log_path}\"\r\n"
+        f"robocopy \"{backup_dir}\" \"{app_dir}\" /E /IS /IT /XF WinDivert64.sys /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS >> \"{log_path}\" 2>&1\r\n"
+        "if errorlevel 8 goto :rollback_failed\r\n"
+        f"echo [%date% %time%] Rollback OK>> \"{log_path}\"\r\n"
+        f"start \"\" \"{exe_path}\"\r\n"
+        f"rmdir /S /Q \"{stage_root}\" >nul 2>&1\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
+        "exit /b 1\r\n"
+        ":rollback_failed\r\n"
+        f"echo [%date% %time%] Rollback FAILED (errorlevel %errorlevel%), preserving backup at {backup_dir}>> \"{log_path}\"\r\n"
+        f"start \"\" \"{exe_path}\"\r\n"
+        "exit /b 2\r\n"
     )
     script_path.write_text(bat, encoding="utf-8")
     return script_path

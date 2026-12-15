@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -33,6 +34,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -44,6 +46,7 @@ import com.quicbraslet.android.core.UiFormatters
 import com.quicbraslet.android.core.UpdateInfo
 import com.quicbraslet.android.core.UpdateManager
 import com.quicbraslet.android.vpn.BrasletVpnService
+import com.quicbraslet.android.widget.BrasletTileService
 import com.quicbraslet.android.widget.BrasletWidgetProvider
 import java.io.File
 import java.util.Locale
@@ -98,7 +101,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lblToast: TextView
     private lateinit var btnToastClose: TextView
     private var lastToastText = ""
-    private val hideToastRunnable = Runnable { toastCard.visibility = View.GONE }
+    private var toastAnimGen = 0
+    private var lastDisplayedState = ""
+    private val hideToastRunnable = Runnable { hideToastAnimated() }
 
     private lateinit var sheetHost: SheetHostController
     private var ringPreviewRef: SwissRingButtonView? = null
@@ -193,6 +198,11 @@ class MainActivity : AppCompatActivity() {
         })
 
         refreshUi()
+        btnPower.post {
+            if (!btnPower.isInTouchMode && !sheetHost.isOpen()) {
+                btnPower.requestFocus()
+            }
+        }
         if (BrasletConfig.lastLoadError.isNotEmpty()) {
             showToast("Ошибка чтения настроек", force = true)
         }
@@ -206,6 +216,7 @@ class MainActivity : AppCompatActivity() {
         if (intent?.getBooleanExtra(BrasletWidgetProvider.EXTRA_WIDGET_CONNECT, false) == true) {
             startWithConsentCheck()
         }
+        handleIncomingProfileUri(intent)
         val fromNotif = intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false) == true
         checkUpdatesAsync(manual = false, forceDialog = fromNotif)
     }
@@ -256,6 +267,7 @@ class MainActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(BrasletWidgetProvider.EXTRA_WIDGET_CONNECT, false)) {
             startWithConsentCheck()
         }
+        handleIncomingProfileUri(intent)
         if (intent.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATE, false)) {
             val cached = UpdateManager.latestAvailable
             if (cached != null) showUpdateDialog(cached)
@@ -290,6 +302,12 @@ class MainActivity : AppCompatActivity() {
         BrasletWidgetProvider.updateAllWidgets(this)
     }
 
+    private fun isTelevisionDevice(): Boolean {
+        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    }
+
     private fun buildRootView(): View {
         rootFrame = FrameLayout(this)
 
@@ -300,9 +318,15 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        val isWideScreen = resources.configuration.screenWidthDp >= 640
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = FrameLayout.LayoutParams(
+                if (isWideScreen) dp(520) else FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL
+            )
         }
         rootContent = root
         rootScroll.addView(root)
@@ -341,6 +365,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(6) }
             contentDescription = "Сменить тему"
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.88f)
             setOnClickListener { toggleTheme() }
         }
@@ -348,6 +373,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(6) }
             contentDescription = "Консоль"
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.88f)
             setOnClickListener { openConsoleSheet() }
         }
@@ -355,6 +381,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
             contentDescription = "Настройки"
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.88f)
             setOnClickListener { openSettingsMenuSheet() }
         }
@@ -367,6 +394,9 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(8), dp(10), dp(8))
             visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            attachPressAnimation(this, 0.975f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
@@ -401,6 +431,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(12), dp(6))
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.96f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -465,12 +496,16 @@ class MainActivity : AppCompatActivity() {
         btnLocal = TextView(this).apply {
             text = "Локальный"; textSize = 13.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(2) }
+            isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.96f)
             setOnClickListener { selectMode(BrasletConfig.MODE_LOCAL) }
         }
         btnOnline = TextView(this).apply {
             text = "Онлайн"; textSize = 13.5f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginStart = dp(2) }
+            isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.96f)
             setOnClickListener { selectMode(BrasletConfig.MODE_ONLINE) }
         }
@@ -487,6 +522,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(8), dp(4), dp(6))
             isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.97f)
             setOnClickListener { openStatsSheet() }
         }
@@ -527,18 +563,36 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(8), dp(12), dp(8))
             visibility = View.GONE
+            isClickable = true
+            isFocusable = true
             attachPressAnimation(this, 0.96f)
             setOnClickListener { openStatsSheet() }
         }
         root.addView(btnStatsCompact)
 
-        // Nested Bottom Sheet Host
-        sheetHost = SheetHostController(this) {
-            ringPreviewRef = null
-            lastPaletteKey = ""
-            refreshUi()
-            syncRingTicker()
-        }
+        // Nested Bottom Sheet Host (locks D-pad focus inside open sheet on TV/keyboard!)
+        sheetHost = SheetHostController(
+            context = this,
+            onClosed = {
+                ringPreviewRef = null
+                lastPaletteKey = ""
+                refreshUi()
+                syncRingTicker()
+                if (!btnPower.isInTouchMode) btnPower.requestFocus()
+            },
+            onOpenStateChanged = { open ->
+                rootScroll.descendantFocusability = if (open) {
+                    android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                } else {
+                    android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS
+                }
+                rootScroll.importantForAccessibility = if (open) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                }
+            },
+        )
         rootFrame.addView(sheetHost.overlayRoot)
 
         // Top Floating Compact Toast Overlay (~2.3s)
@@ -566,7 +620,9 @@ class MainActivity : AppCompatActivity() {
             text = "×"
             textSize = 16f
             setPadding(dp(6), 0, dp(4), 0)
-            setOnClickListener { toastCard.visibility = View.GONE }
+            isClickable = true
+            attachPressAnimation(this, 0.85f)
+            setOnClickListener { hideToastAnimated() }
         }
         toastCard.addView(toastIcon); toastCard.addView(lblToast); toastCard.addView(btnToastClose)
         rootFrame.addView(toastCard)
@@ -588,17 +644,63 @@ class MainActivity : AppCompatActivity() {
         val clean = msg.trim()
         if (clean.isEmpty()) return
         if (!force && !isResumedState) return
-        if (toastCard.visibility == View.VISIBLE && lastToastText == clean) {
+        val wasVisible = toastCard.visibility == View.VISIBLE
+        if (wasVisible && lastToastText == clean && toastCard.alpha > 0.9f) {
             handler.removeCallbacks(hideToastRunnable)
             handler.postDelayed(hideToastRunnable, 2300L)
             return
         }
+        toastAnimGen++
         lastToastText = clean
         lblToast.text = clean
-        toastCard.visibility = View.VISIBLE
+        toastCard.animate().cancel()
         toastCard.bringToFront()
+        if (isReducedMotionEnabled(this)) {
+            toastCard.alpha = 1f
+            toastCard.translationY = 0f
+            toastCard.visibility = View.VISIBLE
+        } else {
+            if (!wasVisible) {
+                toastCard.alpha = 0f
+                toastCard.translationY = -dp(28).toFloat()
+                toastCard.visibility = View.VISIBLE
+            }
+            toastCard.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(240L)
+                .setInterpolator(SwissMotion.EASE_OUT_EXPO)
+                .start()
+        }
         handler.removeCallbacks(hideToastRunnable)
         handler.postDelayed(hideToastRunnable, 2300L)
+    }
+
+    private fun hideToastAnimated() {
+        handler.removeCallbacks(hideToastRunnable)
+        if (toastCard.visibility != View.VISIBLE) return
+        toastAnimGen++
+        val myGen = toastAnimGen
+        toastCard.animate().cancel()
+        if (isReducedMotionEnabled(this)) {
+            toastCard.visibility = View.GONE
+            toastCard.alpha = 1f
+            toastCard.translationY = 0f
+            return
+        }
+        toastCard.animate()
+            .alpha(0f)
+            .translationY(-dp(24).toFloat())
+            .setDuration(180L)
+            .setInterpolator(SwissMotion.EASE_IN_OUT)
+            .withEndAction {
+                if (toastAnimGen == myGen) {
+                    toastCard.visibility = View.GONE
+                    toastCard.alpha = 1f
+                    toastCard.translationY = 0f
+                }
+            }
+            .start()
     }
 
     private fun onRuntimeStateUpdated() {
@@ -621,12 +723,13 @@ class MainActivity : AppCompatActivity() {
                     if (rollbackId != null && rollbackId != cfg.activeProfileId && cfg.getProfile(rollbackId) != null) {
                         saveCfg(cfg.withSelectedProfile(rollbackId))
                         val prevName = cfg.activeProfile().name
-                        AlertDialog.Builder(this)
-                            .setTitle("Ошибка применения профиля")
-                            .setMessage("Не удалось подключиться:\n${RuntimeStats.lastError ?: ""}\n\nВозвращён профиль «$prevName». Восстановить сеанс?")
-                            .setNegativeButton("Отмена", null)
-                            .setPositiveButton("Восстановить") { _, _ -> startWithConsentCheck() }
-                            .show()
+                        SwissMotion.showAnimated(
+                            AlertDialog.Builder(this)
+                                .setTitle("Ошибка применения профиля")
+                                .setMessage("Не удалось подключиться:\n${RuntimeStats.lastError ?: ""}\n\nВозвращён профиль «$prevName». Восстановить сеанс?")
+                                .setNegativeButton("Отмена", null)
+                                .setPositiveButton("Восстановить") { _, _ -> startWithConsentCheck() }
+                        )
                     } else {
                         showToast("Ошибка: ${RuntimeStats.lastError ?: "сбой подключения"}", force = true)
                     }
@@ -644,6 +747,14 @@ class MainActivity : AppCompatActivity() {
         saveCfg(cfg.copy(theme = next))
         lastPaletteKey = ""
         refreshUi()
+        if (!isReducedMotionEnabled(this)) {
+            btnTheme.animate().cancel()
+            btnTheme.rotation = -90f
+            btnTheme.animate().rotation(0f).setDuration(280L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
+            rootScroll.animate().cancel()
+            rootScroll.alpha = 0.88f
+            rootScroll.animate().alpha(1f).setDuration(190L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
+        }
     }
 
     private fun updateSegPill(animate: Boolean) {
@@ -657,7 +768,7 @@ class MainActivity : AppCompatActivity() {
         val targetX = if (cfg.mode == BrasletConfig.MODE_ONLINE) (pillW + gap).toFloat() else 0f
         segPill.animate().cancel()
         if (animate && !isReducedMotionEnabled(this)) {
-            segPill.animate().translationX(targetX).setDuration(210L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+            segPill.animate().translationX(targetX).setDuration(240L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
         } else {
             segPill.translationX = targetX
         }
@@ -704,8 +815,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startWithConsentCheck() {
-        val intent = VpnService.prepare(this)
-        if (intent != null) vpnConsentLauncher.launch(intent) else launchVpnService()
+        val intent = try {
+            VpnService.prepare(this)
+        } catch (e: Exception) {
+            showToast("Система не поддерживает Android VPN (${e.javaClass.simpleName})", force = true)
+            return
+        }
+        if (intent != null) {
+            try {
+                vpnConsentLauncher.launch(intent)
+            } catch (_: Exception) {
+                showToast("Не удалось открыть системное окно VPN на этом устройстве", force = true)
+            }
+        } else {
+            launchVpnService()
+        }
     }
 
     private fun launchVpnService() {
@@ -770,9 +894,17 @@ class MainActivity : AppCompatActivity() {
         applyPalette()
         devBadge.visibility = if (cfg.debugMode) View.VISIBLE else View.GONE
         val isOnlineMode = cfg.mode == BrasletConfig.MODE_ONLINE
+        val modeChanged = lastAnimatedMode.isNotEmpty() && lastAnimatedMode != cfg.mode
         if (lastAnimatedMode != cfg.mode) updateSegPill(animate = lastAnimatedMode.isNotEmpty())
-        btnOnline.setTextColor(Color.parseColor(if (isOnlineMode) pal.primaryText else pal.muted))
-        btnLocal.setTextColor(Color.parseColor(if (isOnlineMode) pal.muted else pal.primaryText))
+        val onlineCol = Color.parseColor(if (isOnlineMode) pal.primaryText else pal.muted)
+        val localCol = Color.parseColor(if (isOnlineMode) pal.muted else pal.primaryText)
+        if (modeChanged) {
+            SwissMotion.animateTextColor(btnOnline, onlineCol, 220L)
+            SwissMotion.animateTextColor(btnLocal, localCol, 220L)
+        } else {
+            btnOnline.setTextColor(onlineCol)
+            btnLocal.setTextColor(localCol)
+        }
 
         val st = RuntimeStats.state
         val savedProf = cfg.activeProfile()
@@ -785,7 +917,18 @@ class MainActivity : AppCompatActivity() {
             else -> Triple(pal.muted, "Отключено", if (isOnlineMode) savedProf.name else "Локально")
         }
         statusDot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor(dotHex)) }
-        lblStatusPill.text = "$word · $target"
+        val newPillText = "$word · $target"
+        val statusChanged = lastDisplayedState.isNotEmpty() && lastDisplayedState != st
+        lastDisplayedState = st
+        lblStatusPill.text = newPillText
+        if (statusChanged && !isReducedMotionEnabled(this)) {
+            statusDot.scaleX = 0.65f
+            statusDot.scaleY = 0.65f
+            SwissMotion.animateScale(statusDot, 1f, 250L, SwissMotion.EASE_OUT_BACK)
+            lblStatusPill.animate().cancel()
+            lblStatusPill.alpha = 0.55f
+            lblStatusPill.animate().alpha(1f).setDuration(190L).setInterpolator(SwissMotion.EASE_OUT_EXPO).start()
+        }
 
         btnPower.applyAppearance(st, pal, cfg.ringWidth, cfg.ringGlow, animateColor = true)
 
@@ -850,7 +993,53 @@ class MainActivity : AppCompatActivity() {
             onAdd = { openProfileEditorSheet(null) },
             onEdit = { pid -> openProfileEditorSheet(pid) },
             onApply = { pid -> applyServerProfile(pid) },
+            onQuickPaste = { prof -> importProfile(prof, selectAndNotify = true) },
         )
+    }
+
+    private fun handleIncomingProfileUri(incoming: Intent?) {
+        val data = incoming?.data ?: return
+        if (!BrasletConfig.PROFILE_URI_SCHEME.equals(data.scheme, ignoreCase = true)) return
+        incoming.data = null
+        val (prof, err) = BrasletConfig.parseProfileUri(data.toString())
+        if (prof == null) {
+            showToast(err.ifEmpty { "Некорректная ссылка профиля" }, force = true)
+            return
+        }
+        val secInfo = buildString {
+            append(if (prof.effectiveUseTls()) "TLS" else "TCP")
+            if (prof.serverSpkiPin.isNotEmpty()) append(" + SPKI-пин")
+        }
+        SwissMotion.showAnimated(
+            AlertDialog.Builder(this)
+                .setTitle("Импорт сервера")
+                .setMessage("Добавить сервер «${prof.name}»?\nАдрес: ${prof.euEndpoint}\nЗащита: $secInfo")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Импортировать") { _, _ ->
+                    importProfile(prof, selectAndNotify = true)
+                }
+        )
+    }
+
+    private fun importProfile(prof: ServerProfile, selectAndNotify: Boolean) {
+        val existingByEndpoint = cfg.profiles.firstOrNull {
+            !it.builtin && it.euEndpoint.equals(prof.euEndpoint, ignoreCase = true)
+        }
+        val merged = if (existingByEndpoint != null) {
+            prof.copy(id = existingByEndpoint.id)
+        } else {
+            prof
+        }
+        val updated = cfg.withUpsertedProfile(merged).withSelectedProfile(merged.id)
+        saveCfg(updated)
+        if (sheetHost.currentPage()?.title == "Серверы") {
+            val sb = sheetHost.currentPage()?.showBack == true
+            sheetHost.replaceTop(makeServersPage(sb))
+        }
+        refreshUi()
+        if (selectAndNotify) {
+            showToast("Сервер «${merged.name}» импортирован", force = true)
+        }
     }
 
     private fun openProfileEditorSheet(profileId: String?) {
@@ -886,15 +1075,16 @@ class MainActivity : AppCompatActivity() {
         }
         refreshUi()
         if (wasRunning && netChanged) {
-            AlertDialog.Builder(this)
-                .setTitle("Применить изменения")
-                .setMessage("Параметры активного профиля изменены. Переподключиться сейчас?")
-                .setNegativeButton("Позже", null)
-                .setPositiveButton("Переподключиться") { _, _ ->
-                    stopVpnService()
-                    handler.postDelayed({ startWithConsentCheck() }, 350L)
-                }
-                .show()
+            SwissMotion.showAnimated(
+                AlertDialog.Builder(this)
+                    .setTitle("Применить изменения")
+                    .setMessage("Параметры активного профиля изменены. Переподключиться сейчас?")
+                    .setNegativeButton("Позже", null)
+                    .setPositiveButton("Переподключиться") { _, _ ->
+                        stopVpnService()
+                        handler.postDelayed({ startWithConsentCheck() }, 350L)
+                    }
+            )
         }
     }
 
@@ -909,15 +1099,16 @@ class MainActivity : AppCompatActivity() {
         }
         refreshUi()
         if (wasRunning) {
-            AlertDialog.Builder(this)
-                .setTitle("Активный профиль удалён")
-                .setMessage("Переподключиться через «Встроенный EU» сейчас?")
-                .setNegativeButton("Позже", null)
-                .setPositiveButton("Переподключиться") { _, _ ->
-                    stopVpnService()
-                    handler.postDelayed({ startWithConsentCheck() }, 350L)
-                }
-                .show()
+            SwissMotion.showAnimated(
+                AlertDialog.Builder(this)
+                    .setTitle("Активный профиль удалён")
+                    .setMessage("Переподключиться через «Встроенный EU» сейчас?")
+                    .setNegativeButton("Позже", null)
+                    .setPositiveButton("Переподключиться") { _, _ ->
+                        stopVpnService()
+                        handler.postDelayed({ startWithConsentCheck() }, 350L)
+                    }
+            )
         }
     }
 
@@ -925,18 +1116,19 @@ class MainActivity : AppCompatActivity() {
         val prof = cfg.getProfile(pid) ?: return
         if (!prof.isValid()) return
         if (RuntimeStats.state == RuntimeStats.STATE_ONLINE && RuntimeStats.activeProfileId != pid) {
-            AlertDialog.Builder(this)
-                .setTitle("Смена сервера")
-                .setMessage("Сейчас активен онлайн-сеанс («${RuntimeStats.activeProfileName}»).\nПереподключиться к «${prof.name}»?")
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Переподключиться") { _, _ ->
-                    pendingSwitchFromProfileId = RuntimeStats.activeProfileId ?: prevWorkingProfileId
-                    saveCfg(cfg.withSelectedProfile(pid))
-                    sheetHost.forceClose()
-                    stopVpnService()
-                    handler.postDelayed({ startWithConsentCheck() }, 350L)
-                }
-                .show()
+            SwissMotion.showAnimated(
+                AlertDialog.Builder(this)
+                    .setTitle("Смена сервера")
+                    .setMessage("Сейчас активен онлайн-сеанс («${RuntimeStats.activeProfileName}»).\nПереподключиться к «${prof.name}»?")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Переподключиться") { _, _ ->
+                        pendingSwitchFromProfileId = RuntimeStats.activeProfileId ?: prevWorkingProfileId
+                        saveCfg(cfg.withSelectedProfile(pid))
+                        sheetHost.forceClose()
+                        stopVpnService()
+                        handler.postDelayed({ startWithConsentCheck() }, 350L)
+                    }
+            )
             return
         }
         saveCfg(cfg.withSelectedProfile(pid))
@@ -962,15 +1154,16 @@ class MainActivity : AppCompatActivity() {
                     }
                     refreshUi()
                     if (RuntimeStats.state == RuntimeStats.STATE_ONLINE) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Применить правила доменов")
-                            .setMessage("Переподключить онлайн-сеанс сейчас?")
-                            .setNegativeButton("Позже", null)
-                            .setPositiveButton("Переподключиться") { _, _ ->
-                                stopVpnService()
-                                handler.postDelayed({ startWithConsentCheck() }, 350L)
-                            }
-                            .show()
+                        SwissMotion.showAnimated(
+                            AlertDialog.Builder(this)
+                                .setTitle("Применить правила доменов")
+                                .setMessage("Переподключить онлайн-сеанс сейчас?")
+                                .setNegativeButton("Позже", null)
+                                .setPositiveButton("Переподключиться") { _, _ ->
+                                    stopVpnService()
+                                    handler.postDelayed({ startWithConsentCheck() }, 350L)
+                                }
+                        )
                     }
                 }
             )
@@ -993,11 +1186,31 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             "display" -> sheetHost.pushPage(
-                SwissSheetFactory.buildDisplayPage(this, cfg, pal) { patch ->
-                    saveCfg(patch(cfg))
-                    lastPaletteKey = ""
-                    refreshUi()
-                }
+                SwissSheetFactory.buildDisplayPage(
+                    ctx = this,
+                    cfg = cfg,
+                    pal = pal,
+                    onConfigPatched = { patch ->
+                        saveCfg(patch(cfg))
+                        lastPaletteKey = ""
+                        refreshUi()
+                    },
+                    onAddQuickTile = if (isTelevisionDevice()) null else {
+                        {
+                            BrasletTileService.requestAddTile(this) { outcome ->
+                                when (outcome) {
+                                    BrasletTileService.Companion.TileAddOutcome.ADDED ->
+                                        showToast("Плитка добавлена в шторку", force = true)
+                                    BrasletTileService.Companion.TileAddOutcome.ALREADY_ADDED ->
+                                        showToast("Плитка уже есть в шторке", force = true)
+                                    BrasletTileService.Companion.TileAddOutcome.DISMISSED -> Unit
+                                    BrasletTileService.Companion.TileAddOutcome.UNSUPPORTED ->
+                                        showToast("Открой шторку -> Изменить -> добавь QUIC-Браслет", force = true)
+                                }
+                            }
+                        }
+                    },
+                )
             )
             "alerts" -> sheetHost.pushPage(
                 SwissSheetFactory.buildAlertsPage(
@@ -1044,9 +1257,17 @@ class MainActivity : AppCompatActivity() {
         val info = UpdateManager.latestAvailable
         val shouldShow = info != null && UpdateManager.compareVersions(info.version, currentVersion) > 0
         val newVis = if (shouldShow) View.VISIBLE else View.GONE
-        if (shouldShow && info != null) lblUpdateBanner.text = "Доступна v${info.version}"
+        if (shouldShow) lblUpdateBanner.text = "Доступна v${info!!.version}"
         if (updateBanner.visibility != newVis) {
-            TransitionManager.beginDelayedTransition(rootContent, AutoTransition().apply { duration = 200L })
+            if (!isReducedMotionEnabled(this)) {
+                TransitionManager.beginDelayedTransition(
+                    rootContent,
+                    AutoTransition().apply {
+                        duration = 220L
+                        interpolator = SwissMotion.EASE_OUT_EXPO
+                    }
+                )
+            }
             updateBanner.visibility = newVis
         }
     }
@@ -1089,13 +1310,14 @@ class MainActivity : AppCompatActivity() {
             append("Новая версия v").append(info.version).append(" (").append(sizeStr).append(").")
             if (info.notes.isNotBlank()) append("\n\n").append(info.notes)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Обновление v${info.version}")
-            .setMessage(msg)
-            .setOnDismissListener { updateDialogOpen = false }
-            .setNegativeButton("Позже", null)
-            .setPositiveButton("Обновить") { _, _ -> startApkDownloadAndInstall(info) }
-            .show()
+        SwissMotion.showAnimated(
+            AlertDialog.Builder(this)
+                .setTitle("Обновление v${info.version}")
+                .setMessage(msg)
+                .setOnDismissListener { updateDialogOpen = false }
+                .setNegativeButton("Позже", null)
+                .setPositiveButton("Обновить") { _, _ -> startApkDownloadAndInstall(info) }
+        )
     }
 
     private fun startApkDownloadAndInstall(info: UpdateInfo) {
@@ -1152,8 +1374,8 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Ошибка проверки APK: пакет не совпадает с QuicBraslet.", Toast.LENGTH_LONG).show()
             return
         }
-        val curCode = try { packageManager.getPackageInfo(packageName, 0).longVersionCode } catch (_: Exception) { 0L }
-        val newCode = pkgInfo.longVersionCode
+        val curCode = try { PackageInfoCompat.getLongVersionCode(packageManager.getPackageInfo(packageName, 0)) } catch (_: Exception) { 0L }
+        val newCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
         if (curCode > 0L && newCode <= curCode) {
             try { apkFile.delete() } catch (_: Exception) {}
             Toast.makeText(this, "APK не новее текущей сборки.", Toast.LENGTH_LONG).show()
@@ -1161,14 +1383,15 @@ class MainActivity : AppCompatActivity() {
         }
         if (!packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
-            AlertDialog.Builder(this)
-                .setTitle("Разрешить установку")
-                .setMessage("Включи разрешение на установку обновлений для QuicBraslet и вернись назад.")
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Настройки") { _, _ ->
-                    installPermLauncher.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-                }
-                .show()
+            SwissMotion.showAnimated(
+                AlertDialog.Builder(this)
+                    .setTitle("Разрешить установку")
+                    .setMessage("Включи разрешение на установку обновлений для QuicBraslet и вернись назад.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Настройки") { _, _ ->
+                        installPermLauncher.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    }
+            )
             return
         }
         launchApkInstaller(apkFile)

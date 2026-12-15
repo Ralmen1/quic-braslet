@@ -83,8 +83,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Fetch official hev-socks5-tunnel.aar v2.21.0 (verified SHA-256)
-        run: python3 scripts/fetch_android_deps.py
+      - name: Build official hev-socks5-tunnel.aar v2.21.0 (API 26+, verified source SHA-256)
+        run: |
+          if [ -z "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -z "${ANDROID_NDK_HOME:-}" ] && [ ! -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]; then
+            yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973"
+          fi
+          python3 scripts/fetch_android_deps.py
 
       - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4

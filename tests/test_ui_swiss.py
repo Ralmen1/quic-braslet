@@ -479,12 +479,11 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
 
             from PyQt6.QtWidgets import QLineEdit, QMessageBox
 
-            assert ed.in_token.echoMode() == QLineEdit.EchoMode.Password
+            assert ed.in_uri.echoMode() == QLineEdit.EchoMode.Password
             ed._btn_eye.click()
-            assert ed.in_token.echoMode() == QLineEdit.EchoMode.Normal
+            assert ed.in_uri.echoMode() == QLineEdit.EchoMode.Normal
+            ed.in_uri.setText("quicbraslet://v1?eu=bad-auth.example.net:8443&token=dummy_secret_editor_token_77&tls=1")
             ed.in_name.setText("Очень длинное имя профиля Европа 01")
-            ed.in_eu.setText("bad-auth.example.net:8443")
-            ed.in_token.setText("dummy_secret_editor_token_77")
             assert ed.has_unsaved_changes()
 
             # Start probe #0 (blocks), then cancel via starting probe #1 -> probe #0 cancelled/stale ignored!
@@ -501,7 +500,7 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
             # Save new custom profile & verify auto-remask on leave
             ed._save()
             _process_events_ms(app, 60)
-            assert ed.in_token.echoMode() == QLineEdit.EchoMode.Password
+            assert ed.in_uri.echoMode() == QLineEdit.EchoMode.Password
             custom_prof = next(p for p in win.cfg.profiles if not p.builtin)
 
             # D) Rename custom profile while connected to Builtin EU -> does NOT restart session!
@@ -818,7 +817,85 @@ def test_per_profile_services_panel_and_display_autostart() -> None:
     sp_priv.deleteLater()
     dp.deleteLater()
     app.processEvents()
-    print("[PASS] 11/11 Per-profile ServicesPanel (builtin read-only vs custom All sites) & Display autostart toggle")
+    print("[PASS] 11/12 Per-profile ServicesPanel (builtin read-only vs custom All sites) & Display autostart toggle")
+
+
+def test_interrupt_safe_sheet_and_toast_animations() -> None:
+    """Stress rapid open/push/back/replace/close & toast bursts with real Qt animations enabled."""
+    app = _setup_qt_offscreen()
+    from PyQt6.QtWidgets import QWidget
+    from src import gui_panels as gp_mod
+    from src.gui_panels import BaseSheetPage, SheetOverlay
+    from src.gui_widgets import ToastOverlay, get_palette
+
+    class _DummyPage(BaseSheetPage):
+        def __init__(self, title: str, back: bool = True) -> None:
+            super().__init__()
+            self.title = title
+            self.show_back = back
+            self.setMinimumHeight(140)
+
+    orig_allow = gp_mod._allow_qt_motion
+    gp_mod._allow_qt_motion = lambda: True
+    host = QWidget()
+    host.resize(394, 520)
+    host.show()
+    try:
+        pal = get_palette("dark")
+        sheet = SheetOverlay(host)
+        sheet.set_palette(pal)
+        toast = ToastOverlay(host)
+        toast.set_palette(pal)
+
+        # Rapid navigation & reopen mid-close must never leave stuck closing state or crash
+        sheet.open_root(_DummyPage("Меню", back=False))
+        _process_events_ms(app, 30)
+        sheet.push_page(_DummyPage("Серверы"))
+        sheet.push_page(_DummyPage("Профиль"))
+        _process_events_ms(app, 30)
+        sheet.request_back()
+        sheet.replace_top(_DummyPage("Серверы 2"))
+        _process_events_ms(app, 30)
+        sheet.request_close()
+        _process_events_ms(app, 40)
+        # Re-open while closing animation is in flight
+        sheet.open_root(_DummyPage("Консоль", back=False))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (sheet._sheet_anim.state() != sheet._sheet_anim.State.Stopped):
+            app.processEvents()
+            time.sleep(0.01)
+        assert sheet.isVisible() and not sheet._closing
+        assert sheet.current_page() is not None and sheet.current_page().title == "Консоль"
+        sheet.request_close()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and sheet.isVisible():
+            app.processEvents()
+            time.sleep(0.01)
+        assert not sheet.isVisible() and not sheet._closing
+
+        # Toast burst + hide + immediate re-show mid-hide
+        toast.show_toast("Первое уведомление", duration_ms=120)
+        _process_events_ms(app, 50)
+        toast.hide_animated()
+        _process_events_ms(app, 40)
+        toast.show_toast("Второе уведомление", duration_ms=400)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (toast._anim.state() != toast._anim.State.Stopped):
+            app.processEvents()
+            time.sleep(0.01)
+        assert toast.isVisible() and not toast._closing
+        toast.hide_animated()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and toast.isVisible():
+            app.processEvents()
+            time.sleep(0.01)
+        assert not toast.isVisible()
+    finally:
+        gp_mod._allow_qt_motion = orig_allow
+        host.close()
+        host.deleteLater()
+        app.processEvents()
+    print("[PASS] 12/12 Interrupt-safe SheetOverlay & ToastOverlay rapid animation transitions")
 
 
 if __name__ == "__main__":
@@ -827,10 +904,11 @@ if __name__ == "__main__":
     test_config_v1_to_v2_migration_corrupt_and_dpapi()
     test_profile_validation_crud_and_domains()
     test_secret_redaction_log_filters_and_error_classification()
+    test_interrupt_safe_sheet_and_toast_animations()
     test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets()
     test_windows_dpi_scaling_no_clipping()
     test_long_name_elide_and_esc_unsaved_guard()
     test_probe_live_local_server_and_cancel()
     test_telegram_ws_ipv6_first_candidate_order()
     test_per_profile_services_panel_and_display_autostart()
-    print("\nALL 11 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")
+    print("\nALL 12 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")

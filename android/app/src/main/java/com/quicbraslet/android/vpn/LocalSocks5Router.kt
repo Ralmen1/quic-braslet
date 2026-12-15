@@ -59,16 +59,37 @@ class LocalSocks5Router(
     private val activeDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
     private val seenLogs = ConcurrentHashMap.newKeySet<String>()
     private val dnsCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val localIpv4Cache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val quicIncompatibleUntilMs = ConcurrentHashMap<String, Long>()
     private val nextFid = AtomicInteger(1)
     private val nextCid = AtomicInteger(1)
     private val seenDebugUdp = ConcurrentHashMap.newKeySet<String>()
     private val strategyCache = ConcurrentHashMap<String, BypassStrategy>()
     private val tlsRecOobWins = AtomicInteger(0)
+    private val ggcQuicDirectValidated = AtomicInteger(0)
+    private val ggcQuicFailCount = AtomicInteger(0)
     private val fallbackWinDomains = ConcurrentHashMap<BypassStrategy, MutableSet<String>>()
     private val deadIpv4UntilMs = ConcurrentHashMap<String, Long>()
+    private val deadIpv6UntilMs = ConcurrentHashMap<String, Long>()
     private val healthyGoogleIpv4s = CopyOnWriteArrayList<String>()
+    private val healthyInstagramIpv4s = CopyOnWriteArrayList<String>()
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
+
+    private fun isPublicIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        val c = parts[2].toIntOrNull() ?: return false
+        val d = parts[3].toIntOrNull() ?: return false
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+        if (a == 0 || a == 10 || a == 127 || a >= 224) return false
+        if (a == 100 && b in 64..127) return false
+        if (a == 169 && b == 254) return false
+        if (a == 172 && b in 16..31) return false
+        if (a == 192 && b == 168) return false
+        return true
+    }
 
     private fun isHelperHost(host: String): Boolean = host.lowercase().trimEnd('.') in helperHosts
 
@@ -84,28 +105,55 @@ class LocalSocks5Router(
 
     private fun isQuicIncompatible(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
-        val until = quicIncompatibleUntilMs[h] ?: return false
-        if (System.currentTimeMillis() < until) return true
-        quicIncompatibleUntilMs.remove(h, until)
+        val now = System.currentTimeMillis()
+        val until = quicIncompatibleUntilMs[h]
+        if (until != null) {
+            if (now < until) return true
+            quicIncompatibleUntilMs.remove(h, until)
+        }
+        val ck = ggcClusterKey(h)
+        if (ck != null) {
+            val cUntil = quicIncompatibleUntilMs[ck]
+            if (cUntil != null) {
+                if (now < cUntil) return true
+                quicIncompatibleUntilMs.remove(ck, cUntil)
+            }
+        }
+        if (h.endsWith(".googlevideo.com") || h.endsWith(".xn--ngstr-lra8j.com")) {
+            val wildUntil = quicIncompatibleUntilMs["*.googlevideo.com"]
+            if (wildUntil != null) {
+                if (now < wildUntil) return true
+                quicIncompatibleUntilMs.remove("*.googlevideo.com", wildUntil)
+            }
+        }
         return false
     }
 
-    private fun markQuicIncompatible(host: String, ttlMs: Long = 600_000L) {
+    private fun markQuicIncompatible(host: String, ttlMs: Long = 600_000L, markCluster: Boolean = false) {
         val h = host.lowercase().trimEnd('.')
         if (h.isEmpty()) return
         if (quicIncompatibleUntilMs.size > 512) quicIncompatibleUntilMs.clear()
-        quicIncompatibleUntilMs[h] = System.currentTimeMillis() + ttlMs
+        val exp = System.currentTimeMillis() + ttlMs
+        quicIncompatibleUntilMs[h] = exp
+        if (markCluster) {
+            ggcClusterKey(h)?.let { ck -> quicIncompatibleUntilMs[ck] = exp }
+        }
     }
 
     fun onNetworkChanged() {
         strategyCache.clear()
         tlsRecOobWins.set(0)
+        ggcQuicDirectValidated.set(0)
+        ggcQuicFailCount.set(0)
         fallbackWinDomains.clear()
         deadIpv4UntilMs.clear()
+        deadIpv6UntilMs.clear()
         healthyGoogleIpv4s.clear()
+        healthyInstagramIpv4s.clear()
         quicIncompatibleUntilMs.clear()
         lastFallbackWinner = null
         dnsCache.clear()
+        localIpv4Cache.clear()
         seenDebugUdp.clear()
         TelegramWsBridge.clearDirectTgBlocked()
         if (isDebug()) RuntimeStats.debug("[DEV-NET] Сеть изменилась -> сброс кэша стратегий и DNS")
@@ -161,7 +209,7 @@ class LocalSocks5Router(
         return seenDebugUdp.add(key)
     }
 
-    private enum class BypassStrategy {
+    internal enum class BypassStrategy {
         TLSREC_OOB,     // Multi-record TLS split across subdomain+SLD + TCP OOB (safe, no TTL=1)
         TLSREC_NO_OOB,  // Clean multi-record TLS split across subdomain+SLD without OOB (safe, no TTL=1)
         TCPSPLIT_HDR2,  // Plain TCP split inside 5B TLS header [0..2] + subdomain/SLD cuts (safe, no TTL=1)
@@ -170,10 +218,7 @@ class LocalSocks5Router(
         DISORDER_MID,   // Non-root TCP Disorder (TTL=1 on part1) without OOB (last resort)
     }
 
-    private fun isDisorderStrategy(strat: BypassStrategy): Boolean =
-        strat == BypassStrategy.DISOOB_MID ||
-            strat == BypassStrategy.TLSREC_DISOOB ||
-            strat == BypassStrategy.DISORDER_MID
+    private fun isDisorderStrategy(strat: BypassStrategy): Boolean = Companion.isDisorderStrategy(strat)
 
     private fun isDeadIpv4(ip: String): Boolean {
         val until = deadIpv4UntilMs[ip] ?: return false
@@ -187,6 +232,111 @@ class LocalSocks5Router(
         if (deadIpv4UntilMs.size > 512) deadIpv4UntilMs.clear()
         deadIpv4UntilMs[ip] = System.currentTimeMillis() + ttlMs
         healthyGoogleIpv4s.remove(ip)
+        healthyInstagramIpv4s.remove(ip)
+    }
+
+    private fun isDeadIpv6(ip: String): Boolean {
+        if (!ip.contains(':')) return false
+        val until = deadIpv6UntilMs[ip] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        deadIpv6UntilMs.remove(ip, until)
+        return false
+    }
+
+    private fun markDeadIpv6(ip: String, ttlMs: Long = 120_000L) {
+        if (!ip.contains(':')) return
+        if (deadIpv6UntilMs.size > 512) deadIpv6UntilMs.clear()
+        deadIpv6UntilMs[ip] = System.currentTimeMillis() + ttlMs
+    }
+
+    private fun resolveIpv4ViaDoT(host: String): List<String> {
+        val query = DnsParser.buildAQuery(host) ?: return emptyList()
+        val factory = try {
+            javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        for (srv in listOf("8.8.8.8", "1.1.1.1")) {
+            var raw: Socket? = null
+            var ssl: javax.net.ssl.SSLSocket? = null
+            try {
+                raw = Socket()
+                if (!trackSocket(raw)) return emptyList()
+                protectSocket(raw)
+                raw.tcpNoDelay = true
+                raw.connect(InetSocketAddress(srv, 853), 1500)
+                ssl = factory.createSocket(raw, srv, 853, true) as javax.net.ssl.SSLSocket
+                ssl.soTimeout = 1500
+                ssl.startHandshake()
+                val out = ssl.outputStream
+                out.write((query.size ushr 8) and 0xFF)
+                out.write(query.size and 0xFF)
+                out.write(query)
+                out.flush()
+                val inp = ssl.inputStream
+                val lenHdr = readExact(inp, 2) ?: continue
+                val respLen = ((lenHdr[0].toInt() and 0xFF) shl 8) or (lenHdr[1].toInt() and 0xFF)
+                if (respLen < 12 || respLen > 4096) continue
+                val resp = readExact(inp, respLen) ?: continue
+                val ips = DnsParser.parseAAnswers(resp).filter { isPublicIpv4(it) }
+                if (ips.isNotEmpty()) return ips
+            } catch (_: Exception) {
+            } finally {
+                try { ssl?.close() } catch (_: Exception) {}
+                untrackSocket(raw)
+            }
+        }
+        return emptyList()
+    }
+
+    private fun resolveLocalIpv4ForSni(sni: String): String? {
+        val h = sni.lowercase().trimEnd('.')
+        if (h.isEmpty() || !h.contains('.')) return null
+        val now = System.currentTimeMillis()
+        localIpv4Cache[h]?.let { (ip, ts) ->
+            if (now - ts < 180_000L && !isDeadIpv4(ip)) return ip
+        }
+        var fallbackIp: String? = null
+        val addrs = try {
+            InetAddress.getAllByName(h)
+        } catch (_: Exception) {
+            null
+        }
+        if (addrs != null) {
+            for (a in addrs) {
+                if (a is Inet4Address) {
+                    val ip = a.hostAddress ?: continue
+                    if (!isPublicIpv4(ip)) continue
+                    if (!isDeadIpv4(ip)) {
+                        if (localIpv4Cache.size > 512) localIpv4Cache.clear()
+                        localIpv4Cache[h] = ip to now
+                        return ip
+                    }
+                    if (fallbackIp == null) fallbackIp = ip
+                }
+            }
+        }
+        // Carrier ISP DNS (used by disallowed VPN app) often poisons/blocks instagram.com, x.com, etc.
+        // Fall back to encrypted DoT (8.8.8.8 / 1.1.1.1 TCP:853) or EU helper DNS in Online mode!
+        val dotIps = resolveIpv4ViaDoT(h)
+        for (ip in dotIps) {
+            if (!isDeadIpv4(ip)) {
+                if (localIpv4Cache.size > 512) localIpv4Cache.clear()
+                localIpv4Cache[h] = ip to now
+                return ip
+            }
+            if (fallbackIp == null) fallbackIp = ip
+        }
+        val eu = relayEu
+        if (eu != null && config.mode == BrasletConfig.MODE_ONLINE) {
+            val remoteIp = resolveRemoteIpv4(h, eu)
+            if (remoteIp != null && isPublicIpv4(remoteIp) && !isDeadIpv4(remoteIp)) {
+                if (localIpv4Cache.size > 512) localIpv4Cache.clear()
+                localIpv4Cache[h] = remoteIp to now
+                return remoteIp
+            }
+        }
+        return fallbackIp
     }
 
     private fun recordHealthyGoogleIpv4(ip: String) {
@@ -231,13 +381,30 @@ class LocalSocks5Router(
         return fallbackPool.firstOrNull()
     }
 
-    private fun strategyKey(sni: String): String {
-        val h = sni.lowercase().trimEnd('.')
-        for (shared in listOf(".googlevideo.com", ".cdninstagram.com", ".fbcdn.net", ".ytimg.com", ".ggpht.com", ".twimg.com")) {
-            if (h.endsWith(shared)) return "*$shared"
+    private fun recordHealthyInstagramIpv4(ip: String) {
+        if (ip.contains(':') || !isPublicIpv4(ip)) return
+        deadIpv4UntilMs.remove(ip)
+        if (ip !in healthyInstagramIpv4s) {
+            healthyInstagramIpv4s.add(0, ip)
+            while (healthyInstagramIpv4s.size > 8) {
+                try { healthyInstagramIpv4s.removeAt(healthyInstagramIpv4s.size - 1) } catch (_: Exception) { break }
+            }
         }
-        return h
     }
+
+    private fun pickAlternateInstagramIpv4(sni: String, tried: Set<String>): String? {
+        for (ip in healthyInstagramIpv4s) {
+            if (ip !in tried && !isDeadIpv4(ip)) return ip
+        }
+        val hostsToResolve = listOf(sni, "i.instagram.com", "graph.instagram.com", "edge-chat.instagram.com")
+        for (h in hostsToResolve) {
+            val cached = resolveLocalIpv4ForSni(h)
+            if (cached != null && cached !in tried && !isDeadIpv4(cached)) return cached
+        }
+        return null
+    }
+
+    private fun strategyKey(sni: String): String = Companion.strategyKey(sni)
 
     private fun setSocketTtl(sock: Socket, isIpv6: Boolean, ttl: Int, cid: Int): Boolean {
         return try {
@@ -482,10 +649,12 @@ class LocalSocks5Router(
                     return
                 }
                 val isGoogleV4 = !isIpv6 && !isTg && dstPort == 443 && DomainRouter.isGoogleIpv4(dstHost)
-                val deadKnown = !isIpv6 && !isTg && dstPort == 443 && isDeadIpv4(dstHost)
+                val isMetaV4 = !isIpv6 && !isTg && dstPort == 443 && DomainRouter.isMetaIpv4(dstHost)
+                val canDefer443Failover = !isTg && dstPort == 443 && (isIpv6 || isGoogleV4 || isMetaV4)
+                val deadKnown = !isTg && dstPort == 443 && (if (isIpv6) isDeadIpv6(dstHost) else isDeadIpv4(dstHost))
                 var skipInitialConnect = false
                 if (deadKnown) {
-                    if (isGoogleV4) {
+                    if (canDefer443Failover) {
                         skipInitialConnect = true
                     } else {
                         if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAST-FAIL dead-ip $dstHost:443 ($ipVer)")
@@ -524,10 +693,10 @@ class LocalSocks5Router(
                         }
                         untrackSocket(up)
                         up = null
-                        if (!isIpv6 && dstPort == 443) {
-                            markDeadIpv4(dstHost)
+                        if (dstPort == 443) {
+                            if (isIpv6) markDeadIpv6(dstHost) else markDeadIpv4(dstHost)
                         }
-                        if (isGoogleV4) {
+                        if (canDefer443Failover) {
                             skipInitialConnect = true
                         } else {
                             try {
@@ -542,8 +711,9 @@ class LocalSocks5Router(
                 out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 out.flush()
 
-                // Non-443 ports (including 80, 5222, 8443) and Telegram DC IPs (raw MTProto / Fake-TLS) pass untouched
-                if (dstPort != 443 || isTg) {
+                // Non-TLS ports (including 80, 5222) and Telegram DC IPs (raw MTProto / Fake-TLS) pass untouched
+                val isTlsPort = (dstPort == 443 || dstPort in ALT_TLS_PORTS)
+                if (!isTlsPort || isTg) {
                     action = if (isTg) "TG-DIRECT" else "DIRECT-$dstPort"
                     if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] OPEN $dstHost:$dstPort ($ipVer) act=$action conn=${connMs}ms")
                     cli.soTimeout = 0
@@ -641,8 +811,44 @@ class LocalSocks5Router(
                 return
             }
 
-            // 2) ONLINE MODE: for HTTP/HTTPS/Telegram ports, accept immediately so we can route Telegram DC or inspect TLS SNI
-            if (dstPort == 443 || dstPort == 80 || (dstPort == 5222 && config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost))) {
+            // 2) ONLINE MODE: Supercell games (Brawl Stars / Clash Royale / Clash of Clans) TCP:9339 on personal server
+            if (dstPort == SUPERCELL_GAME_PORT && !isPublicHelper && !tcpBridgeDisabled && !isIpv6 &&
+                (routeAllApps || config.enableSupercell) && !isHelperHost(dstHost) &&
+                (isPublicIpv4(dstHost) || (!isLocalInfraOrDirect(dstHost) && dstHost.contains('.')))
+            ) {
+                try {
+                    action = "BRIDGE-SUPERCELL"
+                    val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
+                        euHost, euPort, config.token.trim(), effectiveUseTls, dstHost, dstPort, protectSocket, spkiPins
+                    )
+                    if (!trackSocket(bridgeSock)) return
+                    up = bridgeSock
+                    out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    out.flush()
+                    cli.soTimeout = 0
+                    RuntimeStats.tcpBridgeConns.incrementAndGet()
+                    if (addSeenLog("tcp:sc:$dstHost")) {
+                        RuntimeStats.log("[TCP-МОСТ] $dstHost:$dstPort -> Supercell EU ($resolvedIp)")
+                    }
+                    val ps = if (dbg) PipeStats() else null
+                    pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = false)
+                    if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+                    return
+                } catch (e: Exception) {
+                    val msg = e.message ?: ""
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR supercell bridge $dstHost:$dstPort: ${errStr(e)}")
+                    if (msg.contains("PORT_FORBIDDEN") && addSeenLog("warn:port9339")) {
+                        RuntimeStats.log("[ИНФО] Сервер не разрешил порт 9339 (обновите helper_server.py: --tcp-ports 80,443,9339)")
+                    } else if (msg.contains("TCP_BRIDGE_DISABLED")) {
+                        tcpBridgeDisabled = true
+                    }
+                    // Fall through cleanly to direct socket below
+                }
+            }
+
+            // 2b) ONLINE MODE: for HTTP/HTTPS/ALT-TLS/Telegram ports, accept immediately so we can route Telegram DC or inspect TLS SNI
+            val isAltTlsPort = dstPort in ALT_TLS_PORTS
+            if (dstPort == 443 || dstPort == 80 || isAltTlsPort || (dstPort == 5222 && config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost))) {
                 val isTgIp = config.enableTelegram && DomainRouter.isTelegramDcIp(dstHost)
                 if (isTgIp) {
                     action = "BRIDGE-TG"
@@ -675,24 +881,45 @@ class LocalSocks5Router(
                 out.flush()
                 cli.soTimeout = 6000
                 val firstBuf = readInitialClientChunk(inp)
-                if (firstBuf == null || firstBuf.isEmpty()) {
-                    if (dbg) {
-                        RuntimeStats.debug(
-                            "[DEV-TCP#$cid] ONLINE-INIT-${if (firstBuf == null) "EOF" else "TIMEOUT"} $dstHost:$dstPort ($ipVer)"
-                        )
-                    }
+                if (firstBuf == null) {
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ONLINE-INIT-EOF $dstHost:$dstPort ($ipVer)")
                     return
                 }
                 cli.soTimeout = 0
+                if (firstBuf.isEmpty()) {
+                    if (!isAltTlsPort) {
+                        if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ONLINE-INIT-TIMEOUT $dstHost:$dstPort ($ipVer)")
+                        return
+                    }
+                    // Allow server-first non-TLS protocols on alt ports (e.g. 8443) to pass through directly
+                    up = Socket()
+                    if (!trackSocket(up)) return
+                    protectSocket(up)
+                    up.tcpNoDelay = true
+                    try {
+                        up.connect(InetSocketAddress(dstHost, dstPort), 5000)
+                    } catch (_: Exception) {
+                        return
+                    }
+                    action = "PASS-TIMEOUT-$dstPort"
+                    val ps = if (dbg) PipeStats() else null
+                    pipeBidirectional(cli, up, null, ps, captureRxHex = false)
+                    if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
+                    return
+                }
 
-                val tls = if (dstPort == 443) TlsSniParser.parseTlsRecord(firstBuf) else null
+                val tls = if (dstPort == 443 || isAltTlsPort) TlsSniParser.parseTlsRecord(firstBuf) else null
                 val httpHost = if (dstPort == 80) parseHttpHost(firstBuf) else null
                 val sni = tls?.sni ?: httpHost ?: ""
                 if (sni.isNotEmpty()) label = sni
 
-                // Keep YouTube player API (youtubei.googleapis.com) on local Russian IP first (with Google IPv4
-                // failover + BRIDGE-FALLBACK below) so YouTube assigns local Russian GGC video nodes instead of EU 173.194.x.x!
-                val preferLocalForGeo = sni.equals("youtubei.googleapis.com", ignoreCase = true)
+                // Keep youtubei.googleapis.com local ONLY on public helper (where googlevideo.com runs locally
+                // at 0 server bytes) so YouTube assigns Russian ISP GGC nodes. On a personal EU server where
+                // googlevideo.com is bridged via EU, keep youtubei.googleapis.com on EU too so YouTube assigns
+                // reachable EU GGC nodes instead of Russian ISP GGCs that drop EU traffic.
+                val preferLocalForGeo = (isPublicHelper && sni.equals("youtubei.googleapis.com", ignoreCase = true)) ||
+                    isAltTlsPort ||
+                    DomainRouter.domainMatches(sni, listOf("discord.media"))
                 val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && !isLocalInfraOrDirect(sni) && !preferLocalForGeo && (
                     if (isPublicHelper) DomainRouter.domainMatches(sni, activePublicAiDomains)
                     else if (routeAllApps) true
@@ -716,6 +943,33 @@ class LocalSocks5Router(
                         upOut.flush()
                         RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
                         val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
+                        // Russian ISP-hosted GGC caches accept TCP SYN from EU helper but silently drop EU TLS ClientHello.
+                        // Probe first ServerHello chunk (3.0s) for *.googlevideo.com so stale ISP GGCs fall back cleanly to local bypass!
+                        if (dstPort == 443 && tls != null && sni.endsWith(".googlevideo.com")) {
+                            val probeBuf = ByteArray(16384)
+                            up.soTimeout = 3000
+                            val pr = try {
+                                up.getInputStream().read(probeBuf)
+                            } catch (_: SocketTimeoutException) {
+                                -1
+                            }
+                            if (pr <= 0) {
+                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] BRIDGE-GGC-SILENT $sni ($resolvedIp) -> fallback local")
+                                untrackSocket(up)
+                                up = null
+                                throw IllegalStateException("GGC_BRIDGE_SILENT")
+                            }
+                            up.soTimeout = 0
+                            out.write(probeBuf, 0, pr)
+                            out.flush()
+                            RuntimeStats.tcpBridgeBytes.addAndGet(pr.toLong())
+                            RuntimeStats.totalRxBytes.addAndGet(pr.toLong())
+                            if (ps != null) {
+                                ps.firstRxAtMs = System.currentTimeMillis()
+                                ps.firstRxHex = hexPreview(probeBuf, pr, 7)
+                                ps.rxBytes += pr
+                            }
+                        }
                         pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = (dstPort == 443))
                         if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                         return
@@ -725,10 +979,11 @@ class LocalSocks5Router(
                         if (msg.contains("TCP_BRIDGE_DISABLED")) {
                             tcpBridgeDisabled = true
                             RuntimeStats.log("[ИНФО] Сервер без TCP-моста -> перехожу на локальный TCP-обход.")
-                        } else if (!msg.contains("DOMAIN_FORBIDDEN")) {
+                        } else if (!msg.contains("DOMAIN_FORBIDDEN") && !msg.contains("DNS_FAILED") && !msg.contains("CONNECT_FAILED") && !msg.contains("GGC_BRIDGE_SILENT")) {
                             throw e
                         }
-                        // On DOMAIN_FORBIDDEN / TCP_BRIDGE_DISABLED, fall through cleanly to direct local bypass!
+                        // On DOMAIN_FORBIDDEN / TCP_BRIDGE_DISABLED / DNS_FAILED / CONNECT_FAILED / GGC_BRIDGE_SILENT
+                        // (e.g. cached Russian ISP GGC unreachable from EU), fall through cleanly to direct local bypass!
                     }
                 }
 
@@ -747,7 +1002,7 @@ class LocalSocks5Router(
                         ps = ps,
                     )
                     if (res == null) {
-                        if (!tcpBridgeDisabled && !shouldUseBridge && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicFallbackDomains))) {
+                        if (!tcpBridgeDisabled && !shouldUseBridge && !isAltTlsPort && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicFallbackDomains))) {
                             try {
                                 val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
                                     euHost, euPort, config.token.trim(), effectiveUseTls, tls.sni, dstPort, protectSocket, spkiPins
@@ -877,53 +1132,61 @@ class LocalSocks5Router(
         ps: PipeStats?,
     ): Pair<Socket, BypassStrategy>? {
         val dbg = isDebug()
-        val ipVer = if (isIpv6) "v6" else "v4"
         val key = strategyKey(sni)
         val noOob = DomainRouter.isNoOobTlsSplit(sni)
-        val baseOrder = if (noOob) {
-            listOf(
-                BypassStrategy.TLSREC_NO_OOB,
-                BypassStrategy.TCPSPLIT_HDR2,
-                BypassStrategy.DISORDER_MID,
-                BypassStrategy.TLSREC_OOB,
-                BypassStrategy.DISOOB_MID,
-                BypassStrategy.TLSREC_DISOOB,
-            )
-        } else {
-            BypassStrategy.values().toList()
-        }
-        val candidates = ArrayList<BypassStrategy>(6)
-        strategyCache[key]?.let { cached ->
-            // Do not keep a disorder strategy cached ahead of safe strategies if TLSREC_OOB works on this network
-            if (!isDisorderStrategy(cached) || tlsRecOobWins.get() == 0) {
-                candidates.add(cached)
+        val isGgcMedia = (key == "*.googlevideo.com")
+        val cachedStrat = strategyCache[key]
+        val candidates = buildStrategyCandidates(
+            noOob = noOob,
+            cachedStrategy = cachedStrat,
+            globalWinner = lastFallbackWinner,
+            tlsRecOobWinCount = tlsRecOobWins.get(),
+            isGgcMedia = isGgcMedia,
+        )
+
+        var activeIsIpv6 = isIpv6
+        var activeDstHost = dstHost
+        var currentUp = initialUp
+        // Mobile carriers (e.g. MegaFon LTE) frequently blackhole IPv6 TCP/TLS to YouTube GGC caches (2a03:d000 / 2a00:1450)
+        // and Meta edges/CDNs (2a03:2880) while IPv4 DISOOB_MID / DISORDER_MID works in ~250-400ms.
+        // Proactively switch GGC, Meta, or known-dead IPv6 to IPv4 so Cronet/TigonMNS never stall for 6s!
+        if (activeIsIpv6 && (sni.endsWith(".googlevideo.com") || sni.endsWith(".xn--ngstr-lra8j.com") || noOob || isDeadIpv6(dstHost))) {
+            val v4 = resolveLocalIpv4ForSni(sni)
+                ?: if (DomainRouter.isInstagramEdgeHost(sni)) pickAlternateInstagramIpv4(sni, emptySet())
+                else if (DomainRouter.isGoogleAnycast(sni)) pickAlternateGoogleIpv4(sni, emptySet())
+                else null
+            if (v4 != null) {
+                untrackSocket(currentUp)
+                currentUp = null
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] V6->V4 $sni ($dstHost -> $v4)")
+                activeDstHost = v4
+                activeIsIpv6 = false
             }
         }
-        lastFallbackWinner?.let { w ->
-            val wIsOob = (w == BypassStrategy.TLSREC_OOB || w == BypassStrategy.DISOOB_MID || w == BypassStrategy.TLSREC_DISOOB)
-            val allowGlobal = !isDisorderStrategy(w) || tlsRecOobWins.get() == 0
-            if (allowGlobal && (!noOob || !wIsOob) && w !in candidates) candidates.add(w)
-        }
-        for (st in baseOrder) {
-            if (st !in candidates) candidates.add(st)
-        }
-
-        val isGoogleAnycastV4 = !isIpv6 && DomainRouter.isGoogleAnycast(sni)
+        var isGoogleAnycastV4 = !activeIsIpv6 && DomainRouter.isGoogleAnycast(sni)
+        var isInstagramEdgeV4 = !activeIsIpv6 && DomainRouter.isInstagramEdgeHost(sni)
         val triedIps = LinkedHashSet<String>()
-        var activeDstHost = dstHost
-        if (initialUp == null && isGoogleAnycastV4 && isDeadIpv4(dstHost)) {
-            triedIps.add(dstHost)
-            val alt = pickAlternateGoogleIpv4(sni, triedIps)
-            if (alt != null) {
-                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni dead=$dstHost -> $alt")
-                activeDstHost = alt
+        if (currentUp == null && isDeadIpv4(activeDstHost)) {
+            if (isGoogleAnycastV4) {
+                triedIps.add(activeDstHost)
+                val alt = pickAlternateGoogleIpv4(sni, triedIps)
+                if (alt != null) {
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni dead=$activeDstHost -> $alt")
+                    activeDstHost = alt
+                }
+            } else if (isInstagramEdgeV4) {
+                triedIps.add(activeDstHost)
+                val alt = pickAlternateInstagramIpv4(sni, triedIps)
+                if (alt != null) {
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] IG-FAILOVER $sni dead=$activeDstHost -> $alt")
+                    activeDstHost = alt
+                }
             }
         }
         triedIps.add(activeDstHost)
 
         val respBuf = ByteArray(16384)
-        var currentUp = initialUp
-        var googleFailovers = 0
+        var edgeFailovers = 0
         for ((idx, strat) in candidates.withIndex()) {
             if (!running) break
             var sock: Socket? = if (idx == 0 && currentUp != null) {
@@ -937,36 +1200,66 @@ class LocalSocks5Router(
                 protectSocket(ns)
                 ns.tcpNoDelay = true
                 try {
-                    ns.connect(InetSocketAddress(activeDstHost, dstPort), 2000)
+                    // 3800ms covers Linux's 3rd TCP SYN retransmit (0s, 1s, 3s) on congested mobile LTE cells
+                    ns.connect(InetSocketAddress(activeDstHost, dstPort), 3800)
                     sock = ns
                 } catch (e: Exception) {
                     untrackSocket(ns)
-                    if (!isIpv6) markDeadIpv4(activeDstHost)
-                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($activeDstHost $ipVer) strat=$strat: ${errStr(e)}")
-                    if (isGoogleAnycastV4 && googleFailovers < 3) {
-                        val alt = pickAlternateGoogleIpv4(sni, triedIps)
-                        if (alt != null) {
-                            googleFailovers++
-                            triedIps.add(alt)
-                            if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni ($activeDstHost -> $alt, try#$googleFailovers)")
-                            activeDstHost = alt
+                    val curVer = if (activeIsIpv6) "v6" else "v4"
+                    if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] ERR retry-connect $sni ($activeDstHost $curVer) strat=$strat: ${errStr(e)}")
+                    if (activeIsIpv6) {
+                        markDeadIpv6(activeDstHost)
+                        val v4 = resolveLocalIpv4ForSni(sni)
+                            ?: if (DomainRouter.isGoogleAnycast(sni)) pickAlternateGoogleIpv4(sni, triedIps)
+                            else if (DomainRouter.isInstagramEdgeHost(sni)) pickAlternateInstagramIpv4(sni, triedIps)
+                            else null
+                        if (v4 != null && v4 !in triedIps) {
+                            triedIps.add(v4)
+                            if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] V6-FAILOVER->V4 $sni ($activeDstHost -> $v4)")
+                            activeDstHost = v4
+                            activeIsIpv6 = false
+                            isGoogleAnycastV4 = DomainRouter.isGoogleAnycast(sni)
+                            isInstagramEdgeV4 = DomainRouter.isInstagramEdgeHost(sni)
                             continue
+                        }
+                    } else {
+                        markDeadIpv4(activeDstHost)
+                        if (isGoogleAnycastV4 && edgeFailovers < 3) {
+                            val alt = pickAlternateGoogleIpv4(sni, triedIps)
+                            if (alt != null) {
+                                edgeFailovers++
+                                triedIps.add(alt)
+                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] GOOGLE-FAILOVER $sni ($activeDstHost -> $alt, try#$edgeFailovers)")
+                                activeDstHost = alt
+                                continue
+                            }
+                        } else if (isInstagramEdgeV4 && edgeFailovers < 2) {
+                            val alt = pickAlternateInstagramIpv4(sni, triedIps)
+                            if (alt != null) {
+                                edgeFailovers++
+                                triedIps.add(alt)
+                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] IG-FAILOVER $sni ($activeDstHost -> $alt, try#$edgeFailovers)")
+                                activeDstHost = alt
+                                continue
+                            }
                         }
                     }
                     return null
                 }
             }
             val activeSock = sock ?: break
+            val curVer = if (activeIsIpv6) "v6" else "v4"
 
             try {
                 if (dbg) {
                     RuntimeStats.debug(
-                        "[DEV-TCP#$cid] TRY $sni ($activeDstHost $ipVer) strat=$strat ch=${firstBuf.size}B cuts=$splitOffsets"
+                        "[DEV-TCP#$cid] TRY $sni ($activeDstHost $curVer) strat=$strat ch=${firstBuf.size}B cuts=$splitOffsets"
                     )
                 }
-                sendWithStrategy(activeSock, activeSock.getOutputStream(), firstBuf, splitOffsets, isIpv6, strat, cid)
+                sendWithStrategy(activeSock, activeSock.getOutputStream(), firstBuf, splitOffsets, activeIsIpv6, strat, cid)
                 val isDisorder = isDisorderStrategy(strat)
-                activeSock.soTimeout = if (isDisorder) 1350 else 1500
+                val isCachedFirst = (idx == 0 && strat == cachedStrat)
+                activeSock.soTimeout = if (isCachedFirst) 1500 else if (isDisorder) 1150 else 1100
                 val r = activeSock.getInputStream().read(respBuf)
                 // Require genuine TLS Handshake record (0x16 0x03 ..) so DPI HTTP 302 block pages or TLS Alerts are NEVER cached as winners!
                 val isTlsServerHello = r >= 5 &&
@@ -974,9 +1267,20 @@ class LocalSocks5Router(
                     (respBuf[1].toInt() and 0xFF) == 0x03
                 if (isTlsServerHello) {
                     activeSock.soTimeout = 0
+                    if (!activeIsIpv6 && isPublicIpv4(activeDstHost)) {
+                        if (localIpv4Cache.size > 512) localIpv4Cache.clear()
+                        localIpv4Cache[sni.lowercase().trimEnd('.')] = activeDstHost to System.currentTimeMillis()
+                    }
                     if (isGoogleAnycastV4) recordHealthyGoogleIpv4(activeDstHost)
+                    if (isInstagramEdgeV4) recordHealthyInstagramIpv4(activeDstHost)
                     if (strategyCache.size > 512) strategyCache.clear()
-                    val prev = strategyCache.put(key, strat)
+                    val prev = strategyCache[key]
+                    // Never let an easier node (e.g. sn-apaapm4g on TLSREC_OOB or a lenient Meta edge on TLSREC_NO_OOB)
+                    // downgrade a proven disorder winner on strict mobile DPI networks!
+                    val keepStrongerDisorder = (isGgcMedia || noOob) && prev != null && isDisorderStrategy(prev) && !isDisorderStrategy(strat)
+                    if (!keepStrongerDisorder) {
+                        strategyCache[key] = strat
+                    }
                     if (strat == BypassStrategy.TLSREC_OOB) {
                         tlsRecOobWins.incrementAndGet()
                         // If a TTL=1 disorder strategy was promoted earlier, clear it once TLSREC_OOB is proven alive
@@ -993,7 +1297,7 @@ class LocalSocks5Router(
                         }
                     }
                     if (dbg && prev != strat) {
-                        RuntimeStats.debug("[DEV-TCP#$cid] WIN $sni ($activeDstHost $ipVer) strat=$strat rx0=${hexPreview(respBuf, r, 7)} (${r}B)")
+                        RuntimeStats.debug("[DEV-TCP#$cid] WIN $sni ($activeDstHost $curVer) strat=$strat rx0=${hexPreview(respBuf, r, 7)} (${r}B)")
                     }
                     if (ps != null) {
                         ps.firstRxAtMs = System.currentTimeMillis()
@@ -1009,14 +1313,35 @@ class LocalSocks5Router(
                     (respBuf[0].toInt() and 0xFF) == 0x15 -> "TLS-ALERT(${hexPreview(respBuf, r, 7)})"
                     else -> "NON-TLS(${hexPreview(respBuf, r, 7)})"
                 }
-                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $ipVer) strat=$strat reason=$failReason -> next")
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $curVer) strat=$strat reason=$failReason -> next")
                 untrackSocket(activeSock)
             } catch (e: Exception) {
-                if (dbg && running) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $ipVer) strat=$strat reason=${errStr(e)} -> next")
+                if (dbg && running) RuntimeStats.debug("[DEV-TCP#$cid] FAIL $sni ($activeDstHost $curVer) strat=$strat reason=${errStr(e)} -> next")
                 untrackSocket(activeSock)
             }
         }
         untrackSocket(currentUp)
+        // If every DPI strategy failed over IPv6 (e.g. carrier IPv6 DPI drop), transparently retry over IPv4 once!
+        if (activeIsIpv6 && running) {
+            markDeadIpv6(activeDstHost)
+            val v4 = resolveLocalIpv4ForSni(sni)
+                ?: if (DomainRouter.isGoogleAnycast(sni)) pickAlternateGoogleIpv4(sni, triedIps) else null
+            if (v4 != null) {
+                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] V6-ALL-STRAT-FAIL->V4 $sni ($activeDstHost -> $v4)")
+                return handshakeWithAutoAdapt(
+                    initialUp = null,
+                    cliOut = cliOut,
+                    dstHost = v4,
+                    dstPort = dstPort,
+                    isIpv6 = false,
+                    firstBuf = firstBuf,
+                    sni = sni,
+                    splitOffsets = splitOffsets,
+                    cid = cid,
+                    ps = ps,
+                )
+            }
+        }
         return null
     }
 
@@ -1298,6 +1623,7 @@ class LocalSocks5Router(
         @Volatile var pingPongEnabled: Boolean,
         @Volatile var stage: String, // IGNITION | DIRECT | RELAY_ONLY
         @Volatile var directSock: DatagramSocket? = null,
+        val createdAt: Long = System.currentTimeMillis(),
         @Volatile var lastActivity: Long = System.currentTimeMillis(),
         @Volatile var lastClientLongAt: Long = System.currentTimeMillis(),
         @Volatile var serverShortSeen: Int = 0,
@@ -1308,6 +1634,7 @@ class LocalSocks5Router(
         @Volatile var directTxSinceRxAt: Long = 0L,
         @Volatile var directTxSinceRxCount: Int = 0,
         @Volatile var directRxTotal: Long = 0L,
+        @Volatile var relayRxBytes: Long = 0L,
         @Volatile var relayBytesTotal: Long = 0L,
         @Volatile var directValidated: Boolean = false,
         @Volatile var pingPongCount: Int = 0,
@@ -1338,6 +1665,7 @@ class LocalSocks5Router(
         val quicFlows = ConcurrentHashMap<String, QuicBrasletFlow>()
         val quicPending = ConcurrentHashMap<String, Triple<MutableList<ByteArray>, QuicInitialParser.StreamReassembler, Long>>()
         val localDropKeys = ConcurrentHashMap<String, Long>()
+        val voiceFlowTriggers = HashMap<String, Pair<Int, Long>>()
         var tunPeer: InetSocketAddress? = null
 
         fun sendBackToTun(srcIp: String, srcPort: Int, payload: ByteArray, len: Int = payload.size) {
@@ -1401,7 +1729,7 @@ class LocalSocks5Router(
             return sess
         }
 
-        fun fallbackFlow(fl: QuicBrasletFlow, reason: String, fKey: String) {
+        fun fallbackFlow(fl: QuicBrasletFlow, reason: String, fKey: String, markCluster: Boolean = false) {
             if (fl.stage == "RELAY_ONLY") return
             fl.stage = "RELAY_ONLY"
             fl.pingPongEnabled = false
@@ -1409,9 +1737,19 @@ class LocalSocks5Router(
             val ds = fl.directSock
             fl.directSock = null
             untrackDatagram(ds)
-            // Cache domain as QUIC-migration incompatible and drop UDP flow so client switches cleanly to TCP 443
-            // instead of stalling on server --max-quic-kb / --max-quic-sec caps.
-            markQuicIncompatible(fl.sni)
+            // Cache domain (and ISP GGC cluster) as QUIC-migration incompatible and drop UDP flow
+            // so client switches cleanly to TCP 443 instead of stalling.
+            val effectiveCluster = markCluster || fl.postHeaderMode
+            markQuicIncompatible(fl.sni, markCluster = effectiveCluster)
+            if (fl.postHeaderMode && ggcQuicDirectValidated.get() == 0) {
+                val fails = ggcQuicFailCount.incrementAndGet()
+                if (fails >= 2) {
+                    markQuicIncompatible("*.googlevideo.com", ttlMs = 1_800_000L, markCluster = false)
+                    if (addSeenLog("quic:ggc-disabled-net")) {
+                        RuntimeStats.log("[АВТООТКАТ->TCP] Сеть блокирует QUIC для видео -> мгновенный локальный TCP (до смены сети)")
+                    }
+                }
+            }
             quicFlows.remove(fKey, fl)
             localDropKeys[fKey] = System.currentTimeMillis()
             if (!fl.relayClosed) {
@@ -1440,7 +1778,10 @@ class LocalSocks5Router(
                                 fl.lastActivity = System.currentTimeMillis()
                                 fl.directTxSinceRxAt = 0L
                                 fl.directTxSinceRxCount = 0
-                                fl.directValidated = true
+                                if (!fl.directValidated) {
+                                    fl.directValidated = true
+                                    if (fl.postHeaderMode) ggcQuicDirectValidated.incrementAndGet()
+                                }
                                 fl.directRxTotal += rp.length
                                 RuntimeStats.directBytes.addAndGet(rp.length.toLong())
                                 RuntimeStats.totalRxBytes.addAndGet(rp.length.toLong())
@@ -1489,6 +1830,44 @@ class LocalSocks5Router(
             }
         }
 
+        var lastMaintAt = System.currentTimeMillis()
+        fun runUdpMaintenance(now: Long) {
+            lastMaintAt = now
+            for ((k, p) in quicPending) {
+                if (now - p.third > 5_000L) quicPending.remove(k)
+            }
+            if (localDropKeys.size > 512) {
+                for ((k, ts) in localDropKeys) {
+                    if (now - ts > 60_000L) localDropKeys.remove(k)
+                }
+            }
+            for ((k, fl) in quicFlows) {
+                if (fl.stage == "IGNITION" && fl.relayRxBytes == 0L && now - fl.createdAt >= 1500L) {
+                    fallbackFlow(fl, "таймаут зажигания 1.5с (узел недоступен через EU)", k, markCluster = true)
+                    continue
+                } else if (fl.stage == "IGNITION" && now - fl.createdAt >= 2500L) {
+                    fallbackFlow(fl, "зависание зажигания 2.5с", k, markCluster = true)
+                    continue
+                } else if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
+                    fallbackFlow(fl, "таймаут прямого пути 1.0с", k, markCluster = true)
+                    continue
+                } else if (fl.stage == "DIRECT" && fl.directTxSinceRxAt > 0L && fl.directTxSinceRxCount >= 3 && now - fl.directTxSinceRxAt >= 2500L) {
+                    fallbackFlow(fl, "зависание прямого пути 2.5с (NAT)", k)
+                    continue
+                }
+                if (now - fl.lastActivity > 180_000L) {
+                    quicFlows.remove(k, fl)
+                    if (!fl.relayClosed) {
+                        fl.relay.closeFlow(fl.fid)
+                        fl.relayClosed = true
+                    }
+                    val ds = fl.directSock
+                    fl.directSock = null
+                    untrackDatagram(ds)
+                }
+            }
+        }
+
         val recvBuf = ByteArray(65535)
         val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
         try {
@@ -1496,34 +1875,12 @@ class LocalSocks5Router(
                 try {
                     udpRelay.receive(recvPkt)
                 } catch (_: SocketTimeoutException) {
-                    // Periodic maintenance on QUIC flows (1.0s silence fallback, 2.5s active TX stall, pending TTL)
-                    val now = System.currentTimeMillis()
-                    for ((k, p) in quicPending) {
-                        if (now - p.third > 5_000L) quicPending.remove(k)
-                    }
-                    if (localDropKeys.size > 512) {
-                        for ((k, ts) in localDropKeys) {
-                            if (now - ts > 60_000L) localDropKeys.remove(k)
-                        }
-                    }
-                    for ((k, fl) in quicFlows) {
-                        if (fl.stage == "DIRECT" && now - fl.switchedAt >= 1000L && fl.directRxTotal == fl.directRxAtSwitch) {
-                            fallbackFlow(fl, "таймаут прямого пути 1.0с", k)
-                        } else if (fl.stage == "DIRECT" && fl.directTxSinceRxAt > 0L && fl.directTxSinceRxCount >= 3 && now - fl.directTxSinceRxAt >= 2500L) {
-                            fallbackFlow(fl, "зависание прямого пути 2.5с (NAT)", k)
-                        }
-                        if (now - fl.lastActivity > 180_000L) {
-                            quicFlows.remove(k, fl)
-                            if (!fl.relayClosed) {
-                                fl.relay.closeFlow(fl.fid)
-                                fl.relayClosed = true
-                            }
-                            val ds = fl.directSock
-                            fl.directSock = null
-                            untrackDatagram(ds)
-                        }
-                    }
+                    runUdpMaintenance(System.currentTimeMillis())
                     continue
+                }
+                val maintNow = System.currentTimeMillis()
+                if (maintNow - lastMaintAt >= 500L) {
+                    runUdpMaintenance(maintNow)
                 }
                 tunPeer = InetSocketAddress(recvPkt.address, recvPkt.port)
                 val len = recvPkt.length
@@ -1555,19 +1912,25 @@ class LocalSocks5Router(
                 if (dstPort == 53) {
                     val q = DnsParser.parseQuestion(payload)
                     if (q != null && q.qclass == 1) {
-                        val suppressAaaa = q.qtype == 28 && config.mode == BrasletConfig.MODE_ONLINE && !isLocalInfraOrDirect(q.qname) && (
-                            if (isPublicHelper || tcpBridgeDisabled) {
-                                DomainRouter.isBrasletDomain(q.qname) && !(relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))
-                            } else if (routeAllApps) {
-                                true
-                            } else {
-                                DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
-                            }
+                        val suppressAaaa = q.qtype == 28 && !isLocalInfraOrDirect(q.qname) && (
+                            (config.mode == BrasletConfig.MODE_LOCAL && (DomainRouter.isPostHeaderVideo(q.qname) || DomainRouter.isNoOobTlsSplit(q.qname))) ||
+                                (config.mode == BrasletConfig.MODE_ONLINE && (
+                                    if (isPublicHelper || tcpBridgeDisabled) {
+                                        (DomainRouter.isBrasletDomain(q.qname) && !(relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))) ||
+                                            DomainRouter.isNoOobTlsSplit(q.qname)
+                                    } else if (routeAllApps) {
+                                        true
+                                    } else {
+                                        DomainRouter.isManagedDomain(q.qname, activeTcpDomains)
+                                    }
+                                ))
                         )
                         val suppressHttps = q.qtype == 65 && !isLocalInfraOrDirect(q.qname) && (
                             (config.mode == BrasletConfig.MODE_LOCAL && DomainRouter.isLocalTcpBypass(q.qname)) ||
                                 (config.mode == BrasletConfig.MODE_ONLINE && (
                                     DomainRouter.domainMatches(q.qname, activePublicAiDomains) ||
+                                        DomainRouter.isForceRelayOnly(q.qname) ||
+                                        DomainRouter.isNoOobTlsSplit(q.qname) ||
                                         isQuicIncompatible(q.qname) ||
                                         (relayMsk == null && DomainRouter.isGoogleAnycast(q.qname))
                                 ))
@@ -1593,18 +1956,31 @@ class LocalSocks5Router(
                     continue
                 }
 
-                // 2) Native Discord Voice bypass (0 bytes on server!)
+                // 2) Native Discord Voice bypass (0 bytes on server, per-flow n3 cutoff so STUN keepalives never stutter voice!)
                 if (DiscordVoiceHelper.isVoicePort(dstPort)) {
                     val sess = getOrOpenDirect(dstIp, dstPort)
                     val addr = InetAddress.getByName(dstIp)
                     if (DiscordVoiceHelper.isDiscoveryOrStun(payload)) {
-                        val decoy = DiscordVoiceHelper.buildDecoyPacket()
-                        repeat(DiscordVoiceHelper.DECOY_REPEATS) {
-                            sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
-                        }
-                        RuntimeStats.voiceBypassed.incrementAndGet()
-                        if (addSeenLog("voice:$dstIp")) {
-                            RuntimeStats.log("[DISCORD-ГОЛОС] Обход голоса ($dstIp:$dstPort) -> локально")
+                        val vKey = "$dstIp:$dstPort"
+                        val nowMs = System.currentTimeMillis()
+                        val isIpDiscovery = payload.size == 74 &&
+                            payload[0].toInt() == 0 && payload[1].toInt() == 1 &&
+                            payload[2].toInt() == 0 && payload[3].toInt() == 0x46
+                        val prev = voiceFlowTriggers[vKey]
+                        val prevCount = if (isIpDiscovery || prev == null || (nowMs - prev.second) > DISCORD_VOICE_IDLE_RESET_MS) 0 else prev.first
+                        if (prevCount < DISCORD_VOICE_MAX_TRIGGERS) {
+                            if (voiceFlowTriggers.size >= 512) voiceFlowTriggers.clear()
+                            voiceFlowTriggers[vKey] = Pair(prevCount + 1, nowMs)
+                            val decoy = DiscordVoiceHelper.buildDecoyPacket()
+                            repeat(DiscordVoiceHelper.DECOY_REPEATS) {
+                                sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
+                            }
+                            RuntimeStats.voiceBypassed.incrementAndGet()
+                            if (addSeenLog("voice:$dstIp")) {
+                                RuntimeStats.log("[DISCORD-ГОЛОС] Обход голоса ($dstIp:$dstPort) -> локально")
+                            }
+                        } else {
+                            voiceFlowTriggers[vKey] = Pair(prevCount, nowMs)
                         }
                     }
                     sess.sock.send(DatagramPacket(payload, payload.size, addr, dstPort))
@@ -1807,6 +2183,7 @@ class LocalSocks5Router(
                                 newFlow.serverShortSeen++
                                 newFlow.serverShortBytesPhase += rx.size
                             }
+                            newFlow.relayRxBytes += rx.size
                             newFlow.relayBytesTotal += rx.size
                             RuntimeStats.relayBytes.addAndGet(rx.size.toLong())
                             RuntimeStats.totalRxBytes.addAndGet(rx.size.toLong())
@@ -1917,5 +2294,98 @@ class LocalSocks5Router(
             off += r
         }
         return b
+    }
+
+    companion object {
+        private val ALT_TLS_PORTS = setOf(2053, 2083, 2087, 2096, 8443)
+        private const val SUPERCELL_GAME_PORT = 9339
+        private const val DISCORD_VOICE_MAX_TRIGGERS = 3
+        private const val DISCORD_VOICE_IDLE_RESET_MS = 30_000L
+
+        internal fun isDisorderStrategy(strat: BypassStrategy): Boolean =
+            strat == BypassStrategy.DISOOB_MID ||
+                strat == BypassStrategy.TLSREC_DISOOB ||
+                strat == BypassStrategy.DISORDER_MID
+
+        internal fun strategyKey(sni: String): String {
+            val h = sni.lowercase().trimEnd('.')
+            // redirector.googlevideo.com sits on Google Frontend (142.251.x.x) and works with TLSREC_NO_OOB,
+            // while GGC media caches (rr*---sn-*.googlevideo.com and xn--ngstr-lra8j.com) often need DISOOB_MID on mobile DPI.
+            if (h == "redirector.googlevideo.com") return h
+            if (h.endsWith(".xn--ngstr-lra8j.com")) return "*.googlevideo.com"
+            for (shared in listOf(".googlevideo.com", ".instagram.com", ".cdninstagram.com", ".fbcdn.net", ".facebook.com", ".facebook.net", ".ytimg.com", ".ggpht.com", ".twimg.com")) {
+                if (h.endsWith(shared)) return "*$shared"
+            }
+            return h
+        }
+
+        internal fun ggcClusterKey(host: String): String? {
+            val h = host.lowercase().trimEnd('.')
+            val suffix = when {
+                h.endsWith(".googlevideo.com") -> ".googlevideo.com"
+                h.endsWith(".xn--ngstr-lra8j.com") -> ".xn--ngstr-lra8j.com"
+                else -> return null
+            }
+            val sub = h.removeSuffix(suffix)
+            val sepIdx = sub.indexOf("---sn-")
+            if (sepIdx < 0) return null
+            val after = sub.substring(sepIdx + 3) // "sn-hxb54vo-304d" or "sn-25glene6"
+            val parts = after.split('-')
+            if (parts.size < 2 || parts[0] != "sn" || parts[1].length < 4) return null
+            return "ggc:${parts[0]}-${parts[1]}"
+        }
+
+        internal fun buildStrategyCandidates(
+            noOob: Boolean,
+            cachedStrategy: BypassStrategy?,
+            globalWinner: BypassStrategy?,
+            tlsRecOobWinCount: Int,
+            isGgcMedia: Boolean = false,
+        ): List<BypassStrategy> {
+            val baseOrder = if (noOob) {
+                // On Meta/Instagram: try safe TLSREC_NO_OOB first (wins on Wi-Fi), then immediately DISORDER_MID
+                // (wins on strict mobile DPI in ~1.4s instead of burning extra retries on TCPSPLIT_HDR2!).
+                listOf(
+                    BypassStrategy.TLSREC_NO_OOB,
+                    BypassStrategy.DISORDER_MID,
+                    BypassStrategy.TCPSPLIT_HDR2,
+                    BypassStrategy.TLSREC_OOB,
+                    BypassStrategy.DISOOB_MID,
+                    BypassStrategy.TLSREC_DISOOB,
+                )
+            } else if (isGgcMedia) {
+                // On YouTube GGC media caches: try safe TLSREC_OOB first (wins on Wi-Fi with 0 TTL=1 packets),
+                // then immediately DISOOB_MID (1.25s discovery on mobile DPI instead of 5.5s across 3 failing splits!).
+                listOf(
+                    BypassStrategy.TLSREC_OOB,
+                    BypassStrategy.DISOOB_MID,
+                    BypassStrategy.TLSREC_NO_OOB,
+                    BypassStrategy.TCPSPLIT_HDR2,
+                    BypassStrategy.TLSREC_DISOOB,
+                    BypassStrategy.DISORDER_MID,
+                )
+            } else {
+                BypassStrategy.values().toList()
+            }
+            val candidates = ArrayList<BypassStrategy>(6)
+            // Always honor a domain's own proven cached winner (even DISOOB_MID on *.googlevideo.com
+            // when unrelated domains passed with TLSREC_OOB!).
+            if (cachedStrategy != null) {
+                candidates.add(cachedStrategy)
+            }
+            if (globalWinner != null && !isGgcMedia) {
+                val wIsOob = (globalWinner == BypassStrategy.TLSREC_OOB ||
+                    globalWinner == BypassStrategy.DISOOB_MID ||
+                    globalWinner == BypassStrategy.TLSREC_DISOOB)
+                val allowGlobal = !isDisorderStrategy(globalWinner) || tlsRecOobWinCount == 0
+                if (allowGlobal && (!noOob || !wIsOob) && globalWinner !in candidates) {
+                    candidates.add(globalWinner)
+                }
+            }
+            for (st in baseOrder) {
+                if (st !in candidates) candidates.add(st)
+            }
+            return candidates
+        }
     }
 }

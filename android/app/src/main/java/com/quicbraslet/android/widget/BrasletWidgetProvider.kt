@@ -105,6 +105,7 @@ class BrasletWidgetProvider : AppWidgetProvider() {
         const val EXTRA_WIDGET_CONNECT = "com.quicbraslet.android.WIDGET_CONNECT"
 
         fun updateAllWidgets(context: Context) {
+            BrasletTileService.requestUpdate(context)
             try {
                 val mgr = AppWidgetManager.getInstance(context) ?: return
                 val cn = ComponentName(context, BrasletWidgetProvider::class.java)

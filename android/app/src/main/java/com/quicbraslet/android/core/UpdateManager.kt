@@ -411,6 +411,14 @@ object UpdateManager {
         destDir: File,
         onProgress: (downloaded: Long, total: Long) -> Unit,
     ): File {
+        if (info.sha256Url.isBlank()) {
+            throw IllegalStateException("В релизе отсутствует SHA256SUMS.txt — установка без проверки SHA-256 запрещена.")
+        }
+        val sumsText = fetchTextFollowingRedirects(info.sha256Url)
+            ?: throw IllegalStateException("Не удалось скачать SHA256SUMS.txt для проверки APK.")
+        val expectedSha256 = parseSha256Sums(sumsText, info.assetName)
+            ?: throw IllegalStateException("В SHA256SUMS.txt не найдена сумма для ${info.assetName}.")
+
         if (!destDir.exists()) destDir.mkdirs()
         // Clean old cached APKs
         destDir.listFiles()?.forEach { f ->
@@ -468,17 +476,11 @@ object UpdateManager {
                     onProgress(got, maxOf(total, got))
                 }
             }
-            // Verify SHA-256 digest against release SHA256SUMS.txt when published
-            if (info.sha256Url.isNotBlank()) {
-                val sumsText = fetchTextFollowingRedirects(info.sha256Url)
-                val expected = if (sumsText != null) parseSha256Sums(sumsText, info.assetName) else null
-                if (expected != null) {
-                    val actual = computeFileSha256(partFile)
-                    if (actual != expected) {
-                        partFile.delete()
-                        throw IllegalStateException("Контрольная сумма SHA-256 APK не совпала.")
-                    }
-                }
+            // Mandatory SHA-256 verification against release SHA256SUMS.txt
+            val actual = computeFileSha256(partFile)
+            if (actual != expectedSha256) {
+                partFile.delete()
+                throw IllegalStateException("Контрольная сумма SHA-256 APK не совпала.")
             }
             // Sanity check ZIP/APK magic header ("PK\x03\x04")
             val hdr = ByteArray(4)
@@ -492,6 +494,9 @@ object UpdateManager {
                 partFile.delete()
             }
             return finalFile
+        } catch (e: Exception) {
+            try { partFile.delete() } catch (_: Exception) {}
+            throw e
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
         }

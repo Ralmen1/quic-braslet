@@ -9,7 +9,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-скачать-и-запустить)
-[![Android](https://img.shields.io/badge/Android-10--15%20%28%D0%B1%D0%B5%D0%B7%20root%29-3fb950?style=for-the-badge)](#android-без-root)
+[![Android](https://img.shields.io/badge/Android-8--15%20%2F%20TV%20%28%D0%B1%D0%B5%D0%B7%20root%29-3fb950?style=for-the-badge)](#android-без-root)
 [![RFC 9000](https://img.shields.io/badge/Protocol-RFC%209000%20QUIC%20Migration-00df9a?style=for-the-badge)](#основа-проекта-техника-рукопожатия-rfc-9000--quicstep--stork)
 [![Zero MITM](https://img.shields.io/badge/Zero--MITM-%D0%91%D0%B5%D0%B7%20%D0%BF%D0%BE%D0%B4%D0%BC%D0%B5%D0%BD%D1%8B%20SSL-3fb950?style=for-the-badge)](SECURITY.md)
 [![License](https://img.shields.io/badge/License-MIT-30363d?style=for-the-badge)](LICENSE)
@@ -124,9 +124,9 @@
 > При выходе новой версии приложение скачивает архив, сверяет SHA-256 по `SHA256SUMS.txt` и обновляется автоматически. Журнал обновлений сохраняется в `%TEMP%\QuicBraslet_updates\last_update.log`.
 
 ### Android (без root)
-1. Скачайте **`QuicBraslet-android.apk`** со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установите на смартфон (Android 10-15, root не требуется).
+1. Скачайте **`QuicBraslet-android.apk`** (`~1.6 МБ`) со страницы **[Releases](https://github.com/Ralmen1/quic-braslet/releases/latest)** и установите на смартфон или ТВ-приставку (Android 8-15 / Android TV, root не требуется).
 2. Подтвердите создание локального системного VPN-профиля (`VpnService` + нативный `hev-socks5-tunnel`).
-3. Выберите **`Онлайн`** или **`Локальный`** и нажмите на кольцо. При желании добавьте виджет `QuicBraslet` на рабочий стол.
+3. Выберите **`Онлайн`** или **`Локальный`** и нажмите на кольцо (на ТВ поддерживается управление с пульта D-pad). При желании добавьте виджет на рабочий стол или плитку в шторку быстрых настроек.
 4. Российские банки (Сбер, Т-Банк, ВТБ, Альфа-Банк и др.), Госуслуги, Ozon, Wildberries, Яндекс и VK автоматически исключены из туннеля.
 
 ### Свой сервер-помощник за 1 минуту (опционально)
@@ -135,11 +135,15 @@
 ```bash
 # 1. Сгенерируйте криптостойкий ASCII-токен (base64url, без кириллицы и пробелов)
 TOKEN=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')
-echo "Ваш токен: $TOKEN"
 
 # 2. Запустите сервер-помощник (самоподписанный TLS-сертификат создастся автоматически)
 python3 server/helper_server.py --listen 0.0.0.0 --port 8443 --token "$TOKEN"
+
+# 3. Выведите готовую ссылку-подписку quicbraslet:// и QR-код (с TLS SPKI-пином)
+python3 server/helper_server.py --port 8443 --token "$TOKEN" --print-uri YOUR_SERVER_IP --uri-name "Мой сервер" --qr
 ```
+
+На телефоне отсканируйте QR-код обычной камерой или нажмите **«Вставить»** в разделе `Серверы` (Windows / Android) для импорта в 1 клик.
 
 Опционально получите SHA-256 SPKI-отпечаток сертификата для жёсткого TLS-пиннинга в клиенте:
 
