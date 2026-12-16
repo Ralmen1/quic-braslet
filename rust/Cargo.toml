@@ -1,0 +1,65 @@
+[package]
+name = "quic-braslet"
+version = "2.0.0-beta.1"
+edition = "2021"
+description = "QuicBraslet native Rust Windows client (RFC 9000 QUIC Migration + SPLIT_0300_0304 + Evo-Engine + StallBreak + DNS-Ignition)"
+license = "MIT"
+
+[[bin]]
+name = "QuicBraslet"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1.11"
+x509-parser = "0.17"
+aes-gcm = "0.10"
+aes = "0.8"
+ctr = "0.9"
+hkdf = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+base64 = "0.22"
+data-encoding = "2.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2.5"
+uuid = { version = "1.12", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libloading = "0.8"
+tao = "0.32"
+wry = "0.50"
+tray-icon = "0.20"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

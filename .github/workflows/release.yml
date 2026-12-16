@@ -23,33 +23,39 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify release tag matches APP_VERSION
+      - name: Setup Rust 1.98.1-x86_64-pc-windows-msvc
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1-x86_64-pc-windows-msvc
+
+      - name: Verify release tag matches rust/Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}".TrimStart("v")
-          $ver = python -c "import src; print(src.APP_VERSION)"
+          $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust/Cargo.toml').read_text('utf-8'))['package']['version'])"
           if ($ver.Trim() -ne $tag) {
-            Write-Error "Version mismatch: APP_VERSION=$ver vs tag=$tag"
+            Write-Error "Version mismatch: rust/Cargo.toml=$ver vs tag=$tag"
             exit 1
           }
-          Write-Host "Windows APP_VERSION $ver matches tag v$tag"
+          Write-Host "Windows Cargo.toml version $ver matches tag v$tag"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install preflight & test dependencies
+        run: pip install pytest cryptography
 
       - name: Fetch official WinDivert 2.2.2 (verified SHA-256)
         run: python scripts/fetch_windivert.py
 
-      - name: Run unit, UI, contract and privacy tests
+      - name: Run Rust unit tests
+        env:
+          __COMPAT_LAYER: RunAsInvoker
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Run preflight source, contract & server tests
         run: python -m preflight auto
 
-      - name: Build portable QuicBraslet.exe
-        run: python scripts/build_exe.py
-
-      - name: Package portable zip
-        shell: pwsh
-        run: Compress-Archive -Path dist/QuicBraslet/* -DestinationPath QuicBraslet-windows-x64.zip -Force
+      - name: Build native Rust QuicBraslet.exe (path-remapped) & package QuicBraslet-windows-x64.zip
+        run: python scripts/package_windows.py --build
 
       - name: Verify Windows ZIP integrity and privacy
         run: python -m preflight scan QuicBraslet-windows-x64.zip
@@ -157,6 +163,8 @@ jobs:
       - name: Create GitHub Release with Windows ZIP + Android APK + SHA256SUMS.txt
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             QuicBraslet-windows-x64.zip
             QuicBraslet-android.apk

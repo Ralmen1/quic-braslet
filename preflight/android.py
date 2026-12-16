@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,9 +14,18 @@ DEFAULT_APK = ROOT / "QuicBraslet-android.apk"
 
 
 def _app_version() -> str:
-    sys.path.insert(0, str(ROOT))
-    import src
-    return src.APP_VERSION
+    cargo_toml = ROOT / "rust" / "Cargo.toml"
+    if cargo_toml.is_file():
+        data = tomllib.loads(cargo_toml.read_text("utf-8"))
+        ver = str(data.get("package", {}).get("version", "")).strip()
+        if ver:
+            return ver
+    legacy_init = ROOT / "src" / "__init__.py"
+    if legacy_init.is_file():
+        sys.path.insert(0, str(ROOT))
+        import src
+        return str(src.APP_VERSION)
+    raise RuntimeError("Could not determine expected app version from rust/Cargo.toml")
 
 
 _SIGNER_SHA256_RE = re.compile(
@@ -73,7 +83,7 @@ def verify_apk(apk: Path, *, fingerprint: str = "", require_release_signing: boo
         raise AssertionError(f"APK versionCode={apk_code} != build.gradle.kts {gradle_codes}")
     expected_ver = _app_version()
     if apk_ver != expected_ver:
-        raise AssertionError(f"APK versionName={apk_ver} != APP_VERSION={expected_ver}")
+        raise AssertionError(f"APK versionName={apk_ver} != rust/Cargo.toml version={expected_ver}")
     if require_release_signing and "application-debuggable" in badging:
         raise AssertionError("release APK has application-debuggable flag")
 

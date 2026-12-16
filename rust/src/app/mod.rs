@@ -1,0 +1,9 @@
+pub mod autostart;
+pub mod config;
+pub mod diagnostics;
+pub mod dpapi;
+pub mod qr;
+pub mod tray;
+pub mod ui_state;
+pub mod updater;
+pub mod webview_ui;

@@ -20,9 +20,36 @@ from src import config, engine, quic_proxy
 from test_suite import _make_dns_query
 
 
+def _parse_rust_str_slice(rust_src: str, name: str) -> list[str]:
+    m = re.search(r"pub\s+const\s+" + re.escape(name) + r"\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rust_src, re.S)
+    assert m is not None, f"Missing {name} in rust/src/net/types.rs"
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def _parse_rust_str_const(rust_src: str, name: str) -> str:
+    m = re.search(r'pub\s+const\s+' + re.escape(name) + r'\s*:\s*&str\s*=\s*"([^"]+)";', rust_src)
+    assert m is not None, f"Missing {name} in rust/src/net/types.rs"
+    return m.group(1)
+
+
+def _parse_rust_nested_map(rust_src: str, name: str) -> dict[str, list[str]]:
+    m = re.search(
+        r"pub\s+const\s+" + re.escape(name) + r"\s*:\s*&\[\(&str,\s*&\[&str\]\)\]\s*=\s*&\[(.*?)\n\];",
+        rust_src,
+        re.S,
+    )
+    assert m is not None, f"Missing {name} in rust/src/net/types.rs"
+    out: dict[str, list[str]] = {}
+    for entry in re.finditer(r'\(\s*"([^"]+)"\s*,\s*&\[(.*?)\]\s*,?\s*\)', m.group(1), re.S):
+        out[entry.group(1)] = re.findall(r'"([^"]+)"', entry.group(2))
+    return out
+
+
 class PreflightContractTests(unittest.TestCase):
     def test_cross_platform_domain_parity(self) -> None:
         kotlin = (ROOT / "android/app/src/main/java/com/quicbraslet/android/core/BrasletConfig.kt").read_text("utf-8")
+        rust_types = (ROOT / "rust/src/net/types.rs").read_text("utf-8")
+
         groups = {"SERVICE_" + k.upper(): values for k, values in config.SERVICE_DOMAIN_GROUPS.items()}
         groups.update(
             GAME_CDN_SKIP=engine.ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES,
@@ -37,8 +64,82 @@ class PreflightContractTests(unittest.TestCase):
             kt_domains = re.findall(r'"([^"]+)"', m.group(1))
             self.assertEqual(sorted(domains), sorted(kt_domains), f"Domain mismatch between Python and Kotlin: {name}")
 
+        # 3-way Rust <-> Python <-> Kotlin parity on service domain groups and core routing lists
+        rust_groups = _parse_rust_nested_map(rust_types, "SERVICE_DOMAIN_GROUPS")
+        self.assertEqual(
+            sorted(config.SERVICE_DOMAIN_GROUPS.keys()),
+            sorted(rust_groups.keys()),
+            "SERVICE_DOMAIN_GROUPS keys mismatch between Python and Rust",
+        )
+        for grp_name, py_domains in config.SERVICE_DOMAIN_GROUPS.items():
+            self.assertEqual(
+                sorted(py_domains),
+                sorted(rust_groups[grp_name]),
+                f"SERVICE_DOMAIN_GROUPS[{grp_name}] mismatch between Python and Rust",
+            )
+
+        rust_to_py_slices = {
+            "ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES": engine.ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES,
+            "LOCAL_INFRA_SKIP_SUFFIXES": engine.LOCAL_INFRA_SKIP_SUFFIXES,
+            "DIRECT_PASSTHROUGH_SUFFIXES": engine.DIRECT_PASSTHROUGH_SUFFIXES,
+            "BRASLET_QUIC_SUFFIXES": engine.BRASLET_QUIC_SUFFIXES,
+            "RU_EXCLUDE_SUFFIXES": engine.RU_EXCLUDE_SUFFIXES,
+            "GOOGLE_SEARCH_BYPASS_SKIP": engine.GOOGLE_SEARCH_BYPASS_SKIP,
+            "UNICAST_BRASLET_QUIC_SUFFIXES": engine.UNICAST_BRASLET_QUIC_SUFFIXES,
+            "DEFAULT_TCP_BRIDGE_SUFFIXES": engine.DEFAULT_TCP_BRIDGE_SUFFIXES,
+            "DIRECT_LOCAL_TCP_ONLY_SUFFIXES": engine.DIRECT_LOCAL_TCP_ONLY_SUFFIXES,
+            "GEO_POST_HEADER_SUFFIXES": quic_proxy.GEO_POST_HEADER_SUFFIXES,
+            "GEO_FORCE_RELAY_ONLY_SUFFIXES": quic_proxy.GEO_FORCE_RELAY_ONLY_SUFFIXES,
+            "GOOGLE_ANYCAST_SUFFIXES": quic_proxy.GOOGLE_ANYCAST_SUFFIXES,
+        }
+        for rust_name, py_vals in rust_to_py_slices.items():
+            rs_vals = _parse_rust_str_slice(rust_types, rust_name)
+            self.assertEqual(sorted(py_vals), sorted(rs_vals), f"Domain mismatch between Python and Rust: {rust_name}")
+
+        # Built-in EU constants parity across Python, Kotlin, and Rust
+        self.assertEqual(_parse_rust_str_const(rust_types, "PUBLIC_EU_ENDPOINT"), config.PUBLIC_EU_ENDPOINT)
+        self.assertEqual(_parse_rust_str_const(rust_types, "PUBLIC_QUIC_TOKEN"), config.PUBLIC_QUIC_TOKEN)
+        self.assertEqual(
+            sorted(_parse_rust_str_slice(rust_types, "PUBLIC_EU_SPKI_PINS")),
+            sorted(config.PUBLIC_EU_SPKI_PINS),
+        )
         for value in (config.PUBLIC_EU_ENDPOINT, config.PUBLIC_QUIC_TOKEN, *config.PUBLIC_EU_SPKI_PINS):
             self.assertIn(f'"{value}"', kotlin, "Built-in EU constant mismatch between Python and Kotlin")
+
+        # v2.0.0 4-Module + STUN parity across Rust <-> Kotlin
+        kt_dns_zone = re.search(r'const\s+val\s+DNS_IGNITION_ZONE\s*=\s*"([^"]+)"', kotlin)
+        self.assertIsNotNone(kt_dns_zone, "Missing DNS_IGNITION_ZONE in BrasletConfig.kt")
+        rs_dns_zone = _parse_rust_str_const(rust_types, "DNS_IGNITION_ZONE")
+        self.assertEqual(rs_dns_zone, "q.rutrakcer.com")
+        self.assertEqual(rs_dns_zone, kt_dns_zone.group(1), "DNS_IGNITION_ZONE mismatch between Rust and Kotlin")
+
+        for rs_name, kt_name in (
+            ("STUN_EXCLUSION_PREFIXES", "STUN_EXCLUSION_PREFIXES"),
+            ("STUN_EXCLUSION_HOSTS", "STUN_EXCLUSION_HOSTS"),
+            ("CF_GEO_STICKY_HOSTS", "CF_GEO_STICKY_H3_HOSTS"),
+            ("CF_GEO_STICKY_EXEMPT_HOSTS", "CF_GEO_STICKY_EXEMPT_DOMAINS"),
+            ("GOOGLE_SEARCH_BYPASS_SKIP", "GOOGLE_SEARCH_SKIP"),
+        ):
+            rs_vals = _parse_rust_str_slice(rust_types, rs_name)
+            m_kt = re.search(r"val\s+" + kt_name + r"\s*=\s*(?:listOf|setOf)\((.*?)\)", kotlin, re.S)
+            self.assertIsNotNone(m_kt, f"Missing {kt_name} in BrasletConfig.kt")
+            kt_vals = re.findall(r'"([^"]+)"', m_kt.group(1))
+            self.assertEqual(sorted(rs_vals), sorted(kt_vals), f"Parity mismatch Rust({rs_name}) <-> Kotlin({kt_name})")
+
+        # ANYCAST_REHOME_MAP parity across Rust <-> Kotlin
+        rs_anycast = _parse_rust_nested_map(rust_types, "ANYCAST_REHOME_MAP")
+        m_kt_any = re.search(r"val\s+ANYCAST_REHOME_MAP\s*:\s*Map<String,\s*List<String>>\s*=\s*mapOf\((.*?)\n\s*\)", kotlin, re.S)
+        self.assertIsNotNone(m_kt_any, "Missing ANYCAST_REHOME_MAP in BrasletConfig.kt")
+        kt_anycast: dict[str, list[str]] = {}
+        for entry in re.finditer(r'"([^"]+)"\s+to\s+listOf\((.*?)\)', m_kt_any.group(1), re.S):
+            kt_anycast[entry.group(1)] = re.findall(r'"([^"]+)"', entry.group(2))
+        self.assertEqual(sorted(rs_anycast.keys()), sorted(kt_anycast.keys()), "ANYCAST_REHOME_MAP hosts mismatch")
+        for host, ips in rs_anycast.items():
+            self.assertEqual(sorted(ips), sorted(kt_anycast[host]), f"ANYCAST_REHOME_MAP IPs mismatch for {host}")
+        self.assertIn("claude.ai", rs_anycast)
+        self.assertNotIn("chatgpt.com", rs_anycast)
+        self.assertIn("104.18.32.47", rs_anycast["claude.ai"])
+        self.assertIn("172.66.0.243", rs_anycast["claude.ai"])
 
     def test_youtube_online_invariants(self) -> None:
         # 1) Built-in EU must never force youtubei.googleapis.com or www.youtube.com via EU
@@ -863,104 +964,107 @@ class PreflightContractTests(unittest.TestCase):
         self.assertTrue(_parse_http_probe_buffer(b"HTTP/1.1 204 No Content\r\nDate: Mon\r\n\r\n", 64)[0])
         self.assertTrue(_parse_http_probe_buffer(long_headers + b"B" * 256, 256)[0])
 
-        # 6) Windows GUI rapid reconnect must never overlap engine #2 start with engine #1 background stop,
-        #    and ProfileEditorPanel._start_probe must pass existing server_spki_pin
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PyQt6.QtWidgets import QApplication
-        from src import gui as gui_mod
-        from src.relay_client import HelperProbeResult
-
-        app = QApplication.instance() or QApplication([])
-        stop_gate = threading.Event()
-        events: list[str] = []
-
-        class _SlowStopEngine:
-            def __init__(self, cfg, log_cb=None):
-                self.cfg = cfg
-                self._id = len([e for e in events if e.startswith("init:")]) + 1
-                events.append(f"init:{self._id}")
-
-            def start_background(self, on_ready=None, on_error=None):
-                events.append(f"start:{self._id}")
-                if on_ready:
-                    threading.Thread(target=lambda: (time.sleep(0.02), on_ready()), daemon=True).start()
-
-            def stop(self):
-                events.append(f"stop_begin:{self._id}")
-                if self._id == 1:
-                    stop_gate.wait(timeout=2.0)
-                events.append(f"stop_end:{self._id}")
-
-            def get_stats(self):
-                return {"uptime_s": 1, "rx_bytes": 0, "tx_bytes": 0, "latency_ms": 10}
-
-        probed_pins: list[tuple[str, ...]] = []
-
-        def _fake_probe(host, port, tok, use_tls=True, timeout=5.0, spki_pins=(), cancel_event=None):
-            probed_pins.append(tuple(spki_pins))
-            return HelperProbeResult(True, "ok", 12, use_tls, True, "OK")
-
-        orig_eng = gui_mod.BrasletEngine
-        orig_load = gui_mod.load_config
-        orig_save = gui_mod.save_config
-        orig_admin = gui_mod.is_windows_admin
+        # 6) Optional PyQt6 GUI rapid reconnect check (skipped cleanly when PyQt6 is absent)
         try:
-            with tempfile.TemporaryDirectory() as td:
-                cfg_p = Path(td) / "settings.json"
-                c0 = config.AppConfig(mode="local")
-                c0.upsert_profile(good_pin_prof)
-                config.save_config(c0, path=cfg_p)
-                gui_mod.BrasletEngine = _SlowStopEngine  # type: ignore[assignment]
-                gui_mod.load_config = lambda: config.load_config(path=cfg_p)  # type: ignore[assignment]
-                gui_mod.save_config = lambda c: config.save_config(c, path=cfg_p)  # type: ignore[assignment]
-                gui_mod.is_windows_admin = lambda: True  # type: ignore[assignment]
+            from PyQt6.QtWidgets import QApplication
+            from src import gui as gui_mod
+            from src.relay_client import HelperProbeResult
+        except ImportError:
+            QApplication = None  # type: ignore[assignment]
+            gui_mod = None  # type: ignore[assignment]
+            HelperProbeResult = None  # type: ignore[assignment]
 
-                win = gui_mod.QuicBrasletWindow(probe_fn=_fake_probe)
-                win._start_engine()
-                for _ in range(25):
+        if QApplication is not None and gui_mod is not None and HelperProbeResult is not None:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            app = QApplication.instance() or QApplication([])
+            stop_gate = threading.Event()
+            events: list[str] = []
+
+            class _SlowStopEngine:
+                def __init__(self, cfg, log_cb=None):
+                    self.cfg = cfg
+                    self._id = len([e for e in events if e.startswith("init:")]) + 1
+                    events.append(f"init:{self._id}")
+
+                def start_background(self, on_ready=None, on_error=None):
+                    events.append(f"start:{self._id}")
+                    if on_ready:
+                        threading.Thread(target=lambda: (time.sleep(0.02), on_ready()), daemon=True).start()
+
+                def stop(self):
+                    events.append(f"stop_begin:{self._id}")
+                    if self._id == 1:
+                        stop_gate.wait(timeout=2.0)
+                    events.append(f"stop_end:{self._id}")
+
+                def get_stats(self):
+                    return {"uptime_s": 1, "rx_bytes": 0, "tx_bytes": 0, "latency_ms": 10}
+
+            probed_pins: list[tuple[str, ...]] = []
+
+            def _fake_probe(host, port, tok, use_tls=True, timeout=5.0, spki_pins=(), cancel_event=None):
+                probed_pins.append(tuple(spki_pins))
+                return HelperProbeResult(True, "ok", 12, use_tls, True, "OK")
+
+            orig_eng = gui_mod.BrasletEngine
+            orig_load = gui_mod.load_config
+            orig_save = gui_mod.save_config
+            orig_admin = gui_mod.is_windows_admin
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    cfg_p = Path(td) / "settings.json"
+                    c0 = config.AppConfig(mode="local")
+                    c0.upsert_profile(good_pin_prof)
+                    config.save_config(c0, path=cfg_p)
+                    gui_mod.BrasletEngine = _SlowStopEngine  # type: ignore[assignment]
+                    gui_mod.load_config = lambda: config.load_config(path=cfg_p)  # type: ignore[assignment]
+                    gui_mod.save_config = lambda c: config.save_config(c, path=cfg_p)  # type: ignore[assignment]
+                    gui_mod.is_windows_admin = lambda: True  # type: ignore[assignment]
+
+                    win = gui_mod.QuicBrasletWindow(probe_fn=_fake_probe)
+                    win._start_engine()
+                    for _ in range(25):
+                        app.processEvents()
+                        if win.state == "connected":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(win.state, "connected")
+
+                    win._reconnect_current()
+                    win._reconnect_current()
                     app.processEvents()
-                    if win.state == "connected":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(win.state, "connected")
+                    time.sleep(0.05)
+                    app.processEvents()
+                    self.assertNotIn("start:2", events, "Engine #2 must NOT start while Engine #1 stop() is still running")
 
-                # Trigger two rapid reconnects while engine #1 stop is blocked on stop_gate
-                win._reconnect_current()
-                win._reconnect_current()
-                app.processEvents()
-                time.sleep(0.05)
-                app.processEvents()
-                self.assertNotIn("start:2", events, "Engine #2 must NOT start while Engine #1 stop() is still running")
+                    stop_gate.set()
+                    for _ in range(40):
+                        app.processEvents()
+                        if "start:2" in events and win.state == "connected":
+                            break
+                        time.sleep(0.02)
+                    self.assertIn("stop_end:1", events)
+                    self.assertIn("start:2", events)
+                    self.assertLess(events.index("stop_end:1"), events.index("start:2"))
 
+                    win._open_profile_editor(good_pin_prof.id)
+                    ed = win.sheet.current_page()
+                    ed._start_probe()  # type: ignore[union-attr]
+                    for _ in range(20):
+                        app.processEvents()
+                        if probed_pins:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(probed_pins, [(good_pin,)])
+
+                    win._stop_engine(blocking=True)
+                    win.close()
+            finally:
                 stop_gate.set()
-                for _ in range(40):
-                    app.processEvents()
-                    if "start:2" in events and win.state == "connected":
-                        break
-                    time.sleep(0.02)
-                self.assertIn("stop_end:1", events)
-                self.assertIn("start:2", events)
-                self.assertLess(events.index("stop_end:1"), events.index("start:2"))
-
-                # ProfileEditorPanel._start_probe must forward existing server_spki_pin
-                win._open_profile_editor(good_pin_prof.id)
-                ed = win.sheet.current_page()
-                ed._start_probe()  # type: ignore[union-attr]
-                for _ in range(20):
-                    app.processEvents()
-                    if probed_pins:
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(probed_pins, [(good_pin,)])
-
-                win._stop_engine(blocking=True)
-                win.close()
-        finally:
-            stop_gate.set()
-            gui_mod.BrasletEngine = orig_eng  # type: ignore[assignment]
-            gui_mod.load_config = orig_load  # type: ignore[assignment]
-            gui_mod.save_config = orig_save  # type: ignore[assignment]
-            gui_mod.is_windows_admin = orig_admin  # type: ignore[assignment]
+                gui_mod.BrasletEngine = orig_eng  # type: ignore[assignment]
+                gui_mod.load_config = orig_load  # type: ignore[assignment]
+                gui_mod.save_config = orig_save  # type: ignore[assignment]
+                gui_mod.is_windows_admin = orig_admin  # type: ignore[assignment]
 
     def test_local_youtube_dns_ip_cache_icmp_quic_abort_and_mlkem_split(self) -> None:
         import os
@@ -1240,18 +1344,161 @@ class PreflightContractTests(unittest.TestCase):
         self.assertGreaterEqual(len(mat), 45)
         self.assertEqual(len(mat), len(mat[0]))
         self.assertTrue(mat[len(mat) - 8][8])
-        # Verify Windows GUI QR pixmap rendering cleanly in offscreen mode
+        # Verify optional Windows PyQt6 QR pixmap rendering cleanly when PyQt6 is installed
+        try:
+            import os
+
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PyQt6.QtWidgets import QApplication
+            from src.gui_panels import render_qr_pixmap
+        except ImportError:
+            QApplication = None  # type: ignore[assignment]
+            render_qr_pixmap = None  # type: ignore[assignment]
+
+        if QApplication is not None and render_qr_pixmap is not None:
+            _app = QApplication.instance() or QApplication([])
+            pm = render_qr_pixmap(uri, target_px=220)
+            self.assertFalse(pm.isNull())
+            self.assertGreaterEqual(pm.width(), 180)
+            self.assertEqual(pm.width(), pm.height())
+
+    def test_scan_artifact_native_windows_zip_rejects_python_and_checks_pe(self) -> None:
+        import zipfile
+        from scripts.fetch_windivert import WINDIVERT_DLL_SHA256, WINDIVERT_SYS_SHA256
+
+        dll_path = ROOT / "bin" / "WinDivert.dll"
+        sys_path = ROOT / "bin" / "WinDivert64.sys"
+        dll_bytes = dll_path.read_bytes() if dll_path.is_file() else b"MZ_FAKE_DLL"
+        sys_bytes = sys_path.read_bytes() if sys_path.is_file() else b"MZ_FAKE_SYS"
+        valid_pe = b"MZ\x90\x00" + b"\x00" * 124 + b"QuicBraslet-native-rust"
+
+        def _make_zip(path: Path, members: dict[str, bytes]) -> None:
+            with zipfile.ZipFile(path, "w") as zf:
+                for name, data in members.items():
+                    zf.writestr(name, data)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_members = {
+                "QuicBraslet.exe": valid_pe,
+                "bin/WinDivert.dll": dll_bytes,
+                "bin/WinDivert64.sys": sys_bytes,
+            }
+
+            # 1) Valid native PE + official WinDivert SHA-256 passes cleanly
+            if (
+                privacy.sha256_bytes(dll_bytes) == WINDIVERT_DLL_SHA256
+                and privacy.sha256_bytes(sys_bytes) == WINDIVERT_SYS_SHA256
+            ):
+                ok_zip = tmp / "valid_native.zip"
+                _make_zip(ok_zip, base_members)
+                self.assertEqual(privacy.scan_artifact(ok_zip), [])
+
+            # 2) Any Python runtime / extension / _internal member inside Windows ZIP MUST be rejected
+            for bad_member, payload in (
+                ("python312.dll", b"MZpython"),
+                ("python3.dll", b"MZpython3"),
+                ("_internal/base_library.zip", b"PK\x03\x04"),
+                ("cryptography/hazmat/_rust.pyd", b"MZpyd"),
+                ("main.pyc", b"\x00\x00\x00\x00"),
+            ):
+                py_zip = tmp / "forbidden_python.zip"
+                _make_zip(py_zip, {**base_members, bad_member: payload})
+                issues = privacy.scan_artifact(py_zip)
+                self.assertTrue(
+                    issues,
+                    f"scan_artifact MUST reject Python artifact {bad_member!r} in Windows ZIP",
+                )
+
+            # 3) Non-PE QuicBraslet.exe (missing MZ magic) MUST be rejected
+            non_pe_zip = tmp / "non_pe.zip"
+            _make_zip(non_pe_zip, {**base_members, "QuicBraslet.exe": b"ELF_NOT_PE"})
+            self.assertTrue(privacy.scan_artifact(non_pe_zip), "Non-MZ QuicBraslet.exe must be rejected")
+
+            # 4) Secret leak inside native QuicBraslet.exe MUST be caught by binary scan
+            leak_zip = tmp / "leak_pe.zip"
+            pem_header = b"\n-----BEGIN " + b"PRIVATE KEY-----\n"
+            _make_zip(
+                leak_zip,
+                {**base_members, "QuicBraslet.exe": valid_pe + pem_header},
+            )
+            self.assertTrue(any("private_key" in x for x in privacy.scan_artifact(leak_zip)))
+
+            # 5) Tampered WinDivert SHA-256 MUST be rejected
+            bad_wd_zip = tmp / "bad_windivert.zip"
+            _make_zip(bad_wd_zip, {**base_members, "bin/WinDivert.dll": b"MZ_TAMPERED"})
+            self.assertTrue(
+                any("windivert_sha256_mismatch" in x for x in privacy.scan_artifact(bad_wd_zip))
+            )
+
+    def test_sha256sums_format_contract(self) -> None:
+        from src import updater
+
+        win_hash = privacy.sha256_bytes(b"windows-zip-sample")
+        apk_hash = privacy.sha256_bytes(b"android-apk-sample")
+        sums = f"{win_hash}  QuicBraslet-windows-x64.zip\n{apk_hash}  QuicBraslet-android.apk\n"
+        line_re = re.compile(r"^[0-9a-f]{64}  (QuicBraslet-windows-x64\.zip|QuicBraslet-android\.apk)$")
+        lines = [ln for ln in sums.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        for ln in lines:
+            self.assertRegex(ln, line_re)
+        self.assertEqual(updater.parse_sha256sums(sums, "QuicBraslet-windows-x64.zip"), win_hash)
+        self.assertEqual(updater.parse_sha256sums(sums, "QuicBraslet-android.apk"), apk_hash)
+        # Reject uppercase or single-space format in strict SHA256SUMS line validation
+        self.assertNotRegex(f"{win_hash.upper()}  QuicBraslet-windows-x64.zip", line_re)
+        self.assertNotRegex(f"{win_hash} QuicBraslet-windows-x64.zip", line_re)
+
+    def test_uri_control_chars_and_multi_dpapi_redaction_regression(self) -> None:
         import os
+        import shutil
+        import subprocess
 
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PyQt6.QtWidgets import QApplication
-        from src.gui_panels import render_qr_pixmap
+        # 1) Python redact_secrets must scrub ALL dpapi: occurrences (never stop after first match)
+        scrubbed_py = config.redact_secrets("first dpapi:AAAA1111 second dpapi:BBBB2222", [])
+        self.assertNotIn("AAAA1111", scrubbed_py)
+        self.assertNotIn("BBBB2222", scrubbed_py)
+        self.assertEqual(scrubbed_py.count("dpapi:[СКРЫТО]"), 2)
 
-        _app = QApplication.instance() or QApplication([])
-        pm = render_qr_pixmap(uri, target_px=220)
-        self.assertFalse(pm.isNull())
-        self.assertGreaterEqual(pm.width(), 180)
-        self.assertEqual(pm.width(), pm.height())
+        # 2) Rust & Kotlin parse_profile_uri must reject ASCII control characters (\x00, \x1b, etc.)
+        rust_cfg = (ROOT / "rust/src/app/config.rs").read_text("utf-8")
+        kotlin_cfg = (ROOT / "android/app/src/main/java/com/quicbraslet/android/core/BrasletConfig.kt").read_text("utf-8")
+        self.assertTrue(
+            any(tok in rust_cfg for tok in ("is_control()", "is_ascii_control()", "< ' '", "< 0x20", "0x1b", "\\u{0000}")),
+            "Rust parse_profile_uri must reject control characters (\\x00, \\x1b)",
+        )
+        self.assertTrue(
+            any(tok in kotlin_cfg for tok in ("isISOControl()", "< ' '", "< 0x20", "code < 32", "\\u001f", "\\u0000")),
+            "Kotlin parseProfileUri must reject control characters (\\x00, \\x1b)",
+        )
+
+        # 3) Rust redact_secrets must advance cursor past [СКРЫТО] so ALL dpapi:/ksgcm: occurrences are scrubbed
+        rust_types = (ROOT / "rust/src/net/types.rs").read_text("utf-8")
+        self.assertNotIn(
+            'if &out[start..end] == "[СКРЫТО]" {\n                break;\n            }',
+            rust_types,
+            "Rust redact_secrets must advance past already-redacted prefix instead of breaking early",
+        )
+        if shutil.which("rustup"):
+            env = {**os.environ, "__COMPAT_LAYER": "RunAsInvoker"}
+            for rust_test in ("test_redact_secrets", "test_profile_uri_parse_export_and_public_rejection"):
+                res = subprocess.run(
+                    [
+                        "rustup",
+                        "run",
+                        "1.98.1-x86_64-pc-windows-msvc",
+                        "cargo",
+                        "test",
+                        "--manifest-path",
+                        str(ROOT / "rust" / "Cargo.toml"),
+                        rust_test,
+                    ],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(res.returncode, 0, f"Rust {rust_test} failed:\n{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":

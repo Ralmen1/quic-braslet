@@ -25,6 +25,7 @@ data class UpdateInfo(
     val htmlUrl: String,
     val sha256Url: String = "",
     val assetName: String = UpdateManager.APK_ASSET_NAME,
+    val isPrerelease: Boolean = false,
 )
 
 data class UpdateCheckResult(
@@ -35,6 +36,7 @@ data class UpdateCheckResult(
 
 object UpdateManager {
     const val REPO_LATEST_API = "https://api.github.com/repos/Ralmen1/quic-braslet/releases/latest"
+    const val REPO_RELEASES_API = "https://api.github.com/repos/Ralmen1/quic-braslet/releases?per_page=10"
     const val APK_ASSET_NAME = "QuicBraslet-android.apk"
     const val CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
     const val EXTRA_OPEN_UPDATE = "com.quicbraslet.android.OPEN_UPDATE"
@@ -49,18 +51,44 @@ object UpdateManager {
     var latestAvailable: UpdateInfo? = null
 
     fun normalizeVersion(raw: String): String {
-        return raw.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+').trim()
+        return raw.trim().trimStart('v', 'V').substringBefore('+').trim()
     }
 
-    /** Returns > 0 if version a > b, < 0 if a < b, 0 if equal. */
+    private fun splitPrerelease(raw: String): String? {
+        val norm = normalizeVersion(raw)
+        val idx = norm.indexOf('-')
+        if (idx < 0) return null
+        val pre = norm.substring(idx + 1).trim().lowercase()
+        return if (pre.isEmpty()) null else pre
+    }
+
+    /** Returns > 0 if version a > b, < 0 if a < b, 0 if equal (SemVer with prerelease support). */
     fun compareVersions(a: String, b: String): Int {
-        val pa = normalizeVersion(a).split(".").map { it.toIntOrNull() ?: 0 }
-        val pb = normalizeVersion(b).split(".").map { it.toIntOrNull() ?: 0 }
-        val n = maxOf(pa.size, pb.size)
+        val ca = normalizeVersion(a).substringBefore('-').split(".").map { it.toIntOrNull() ?: 0 }
+        val cb = normalizeVersion(b).substringBefore('-').split(".").map { it.toIntOrNull() ?: 0 }
+        val n = maxOf(ca.size, cb.size)
         for (i in 0 until n) {
-            val va = if (i < pa.size) pa[i] else 0
-            val vb = if (i < pb.size) pb[i] else 0
+            val va = if (i < ca.size) ca[i] else 0
+            val vb = if (i < cb.size) cb[i] else 0
             if (va != vb) return va.compareTo(vb)
+        }
+        val pa = splitPrerelease(a)
+        val pb = splitPrerelease(b)
+        if (pa == null && pb == null) return 0
+        if (pa == null) return 1
+        if (pb == null) return -1
+        val sa = pa.split(".")
+        val sb = pb.split(".")
+        val m = maxOf(sa.size, sb.size)
+        for (i in 0 until m) {
+            if (i >= sa.size) return -1
+            if (i >= sb.size) return 1
+            val xa = sa[i]
+            val xb = sb[i]
+            val na = xa.toLongOrNull()
+            val nb = xb.toLongOrNull()
+            val cmp = if (na != null && nb != null) na.compareTo(nb) else xa.compareTo(xb)
+            if (cmp != 0) return cmp
         }
         return 0
     }
@@ -93,6 +121,7 @@ object UpdateManager {
         if (arrStart < 0) return null
 
         val found = findReleaseAssets(json, arrStart) ?: return null
+        val isPre = (extractTopJsonBoolean(json, "prerelease") == true) || (splitPrerelease(tagName) != null)
         return UpdateInfo(
             version = ver,
             tagName = tagName,
@@ -102,7 +131,38 @@ object UpdateManager {
             htmlUrl = htmlUrl,
             sha256Url = found.sha256Url,
             assetName = found.assetName,
+            isPrerelease = isPre,
         )
+    }
+
+    /**
+     * Pure-Kotlin parser for GitHub Releases list JSON (`GET /releases?per_page=10`).
+     * Skips drafts; includes prereleases only when [includePrerelease] is true.
+     */
+    fun parseReleasesListJson(json: String, currentVersion: String, includePrerelease: Boolean): UpdateInfo? {
+        val arrStart = json.indexOf('[')
+        if (arrStart < 0) return null
+        var pos = arrStart + 1
+        var best: UpdateInfo? = null
+        while (pos < json.length) {
+            val objStart = findNextObjectStart(json, pos)
+            if (objStart < 0) break
+            val objEnd = findMatchingBrace(json, objStart)
+            if (objEnd < 0) break
+            val obj = json.substring(objStart, objEnd + 1)
+            val isDraft = extractTopJsonBoolean(obj, "draft") == true
+            val isPre = extractTopJsonBoolean(obj, "prerelease") == true
+            if (!isDraft && (includePrerelease || !isPre)) {
+                val cand = parseReleaseJson(obj, currentVersion)
+                if (cand != null && (includePrerelease || !cand.isPrerelease)) {
+                    if (best == null || compareVersions(cand.version, best.version) > 0) {
+                        best = cand
+                    }
+                }
+            }
+            pos = objEnd + 1
+        }
+        return best
     }
 
     private data class FoundAssets(
@@ -267,6 +327,47 @@ object UpdateManager {
         return null
     }
 
+    private fun extractTopJsonBoolean(json: String, key: String): Boolean? {
+        val needle = "\"$key\""
+        var depth = 0
+        var inStr = false
+        var esc = false
+        var i = 0
+        while (i < json.length) {
+            val c = json[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+                i++
+                continue
+            }
+            if (c == '{' || c == '[') {
+                depth++
+                i++
+                continue
+            }
+            if (c == '}' || c == ']') {
+                depth--
+                i++
+                continue
+            }
+            if (c == '"' && depth == 1 && json.startsWith(needle, i)) {
+                var p = i + needle.length
+                while (p < json.length && json[p].isWhitespace()) p++
+                if (p < json.length && json[p] == ':') {
+                    p++
+                    while (p < json.length && json[p].isWhitespace()) p++
+                    if (json.startsWith("true", p)) return true
+                    if (json.startsWith("false", p)) return false
+                }
+            }
+            if (c == '"') inStr = true
+            i++
+        }
+        return null
+    }
+
     private fun extractJsonLong(json: String, key: String): Long? {
         val needle = "\"$key\""
         val idx = json.indexOf(needle)
@@ -314,10 +415,15 @@ object UpdateManager {
         return sb.toString()
     }
 
-    fun checkForUpdateDetailed(currentVersion: String, timeoutMs: Int = 8000): UpdateCheckResult {
+    fun checkForUpdateDetailed(
+        currentVersion: String,
+        timeoutMs: Int = 8000,
+        includePrerelease: Boolean = false,
+    ): UpdateCheckResult {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(REPO_LATEST_API).openConnection() as HttpURLConnection).apply {
+            val apiUrl = if (includePrerelease) REPO_RELEASES_API else REPO_LATEST_API
+            conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -328,7 +434,11 @@ object UpdateManager {
             val code = conn.responseCode
             if (code != 200) return UpdateCheckResult("error", error = "HTTP $code")
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val info = parseReleaseJson(body, currentVersion)
+            val info = if (includePrerelease) {
+                parseReleasesListJson(body, currentVersion, includePrerelease = true)
+            } else {
+                parseReleaseJson(body, currentVersion)
+            }
             if (info != null) {
                 latestAvailable = info
                 UpdateCheckResult("available", info = info)
@@ -342,8 +452,12 @@ object UpdateManager {
         }
     }
 
-    fun checkForUpdate(currentVersion: String, timeoutMs: Int = 8000): UpdateInfo? {
-        val res = checkForUpdateDetailed(currentVersion, timeoutMs)
+    fun checkForUpdate(
+        currentVersion: String,
+        timeoutMs: Int = 8000,
+        includePrerelease: Boolean = false,
+    ): UpdateInfo? {
+        val res = checkForUpdateDetailed(currentVersion, timeoutMs, includePrerelease)
         return if (res.status == "available") res.info else null
     }
 

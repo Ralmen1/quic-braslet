@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
@@ -31,7 +32,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import com.quicbraslet.android.core.BrasletConfig
+import com.quicbraslet.android.core.DiagnosticsRunner
+import com.quicbraslet.android.core.DiagnosticsReport
 import com.quicbraslet.android.core.DomainRouter
+import com.quicbraslet.android.core.EvoStrategyFinder
 import com.quicbraslet.android.core.HelperRelayClient
 import com.quicbraslet.android.core.LogCategory
 import com.quicbraslet.android.core.QrCodeEncoder
@@ -657,6 +661,7 @@ object SwissSheetFactory {
         val items = listOf(
             Triple("servers", "server", "Серверы" to "${prof.name} · $tlsLbl"),
             Triple("services", "services", "Сервисы и домены" to cfg.servicesSummaryText()),
+            Triple("evo", "sliders", "Автоподбор Evo" to "Рецепты evo1, DNS-Ignition, Geo-Sticky"),
             Triple("ring", "ring", "Кольцо" to "Цвет, толщина, скорость"),
             Triple("display", "display", "Главный экран" to "Тема, таймер, плитка"),
             Triple("alerts", "bell", "Уведомления" to "Сеанс и смена режима"),
@@ -1840,6 +1845,7 @@ object SwissSheetFactory {
         pal: UiPalette,
         currentVersion: String,
         onCheckUpdates: () -> Unit,
+        onBetaChanged: (Boolean) -> Unit,
         onDebugChanged: (Boolean) -> Unit,
     ): SheetPage {
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -1869,14 +1875,30 @@ object SwissSheetFactory {
             textSize = 12f
             setPadding(0, 0, 0, ctx.dp(8))
         }
-        val (rDev, _) = makeSwitchRow(ctx, pal, "Режим разработки (DEV)", cfg.debugMode, onDebugChanged)
-        val btnUpd = primaryBtn(ctx, pal, "Проверить обновления").apply {
+        val btnUpd = primaryBtn(
+            ctx,
+            pal,
+            if (cfg.betaUpdates) "Проверить тестовые обновления" else "Проверить обновления"
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = ctx.dp(8) }
             setOnClickListener { onCheckUpdates() }
         }
-        root.addView(top); root.addView(desc); root.addView(divider(ctx, pal)); root.addView(rDev); root.addView(btnUpd)
+        val (rBeta, _) = makeSwitchRow(ctx, pal, "Тестовые обновления (Beta)", cfg.betaUpdates) { on ->
+            btnUpd.text = if (on) "Проверить тестовые обновления" else "Проверить обновления"
+            onBetaChanged(on)
+        }
+        val betaHint = TextView(ctx).apply {
+            text = "Ранний доступ к тестовым сборкам перед общим релизом."
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(0, 0, 0, ctx.dp(8))
+        }
+        val (rDev, _) = makeSwitchRow(ctx, pal, "Режим разработки (DEV)", cfg.debugMode, onDebugChanged)
+        root.addView(top); root.addView(desc); root.addView(divider(ctx, pal))
+        root.addView(rBeta); root.addView(betaHint); root.addView(divider(ctx, pal))
+        root.addView(rDev); root.addView(btnUpd)
         return object : SheetPage {
             override val title = "О приложении"
             override val showBack = true
@@ -2076,93 +2098,75 @@ object SwissSheetFactory {
         onCheckUpdates: () -> Unit,
     ): SheetPage {
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        var inspected: TrafficSample? = null
+        val mainHandler = Handler(Looper.getMainLooper())
+        val inFlight = AtomicBoolean(false)
+        var expanded = false
 
-        val chartCard = LinearLayout(ctx).apply {
+        val statusCard = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             background = ctx.roundedBg(pal.inputBg, pal.border, 14)
-            setPadding(ctx.dp(12), ctx.dp(10), ctx.dp(12), ctx.dp(10))
+            setPadding(ctx.dp(12), ctx.dp(8), ctx.dp(12), ctx.dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = ctx.dp(10) }
         }
-        val hRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        val lCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val lblSpdH = TextView(ctx).apply { text = "— Скорость"; setTextColor(Color.parseColor(pal.accent)); textSize = 11.5f; setTypeface(null, Typeface.BOLD) }
-        val lblSpdV = TextView(ctx).apply { text = "—"; setTextColor(Color.parseColor(pal.text)); textSize = 15.5f; typeface = Typeface.MONOSPACE; setTypeface(Typeface.MONOSPACE, Typeface.BOLD) }
-        lCol.addView(lblSpdH); lCol.addView(lblSpdV)
 
-        val rCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val lblVolH = TextView(ctx).apply { text = "— Трафик за 30 с"; setTextColor(Color.parseColor(pal.info)); textSize = 11.5f; setTypeface(null, Typeface.BOLD) }
-        val lblVolV = TextView(ctx).apply { text = "—"; setTextColor(Color.parseColor(pal.text)); textSize = 15.5f; typeface = Typeface.MONOSPACE; setTypeface(Typeface.MONOSPACE, Typeface.BOLD) }
-        rCol.addView(lblVolH); rCol.addView(lblVolV)
-        hRow.addView(lCol); hRow.addView(rCol)
-        chartCard.addView(hRow)
-
-        val chart = TrafficChartView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(145))
-            setStyle(pal)
-        }
-        chartCard.addView(chart)
-        chartCard.addView(divider(ctx, pal))
-
-        val totRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, ctx.dp(8), 0, 0)
-        }
-        val lblScope = TextView(ctx).apply {
-            text = "За весь сеанс (трафик туннеля)"
-            setTextColor(Color.parseColor(pal.muted))
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val lblSessTot = TextView(ctx).apply {
-            text = "—"
-            setTextColor(Color.parseColor(pal.text))
-            textSize = 13f
-            typeface = Typeface.MONOSPACE
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-        totRow.addView(lblScope); totRow.addView(lblSessTot)
-        chartCard.addView(totRow)
-        root.addView(chartCard)
-
-        fun statRow(label: String): Pair<TextView, TextView> {
+        fun kvRow(parent: LinearLayout, label: String): TextView {
             val r = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(ctx.dp(2), ctx.dp(8), ctx.dp(2), ctx.dp(8))
+                setPadding(0, ctx.dp(5), 0, ctx.dp(5))
             }
             val k = TextView(ctx).apply {
-                text = label; setTextColor(Color.parseColor(pal.muted)); textSize = 13f
+                text = label
+                setTextColor(Color.parseColor(pal.muted))
+                textSize = 12.5f
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val v = TextView(ctx).apply {
-                text = "—"; setTextColor(Color.parseColor(pal.text)); textSize = 13f
-                typeface = Typeface.MONOSPACE; setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                text = "-"
+                setTextColor(Color.parseColor(pal.text))
+                textSize = 12.5f
+                typeface = Typeface.MONOSPACE
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             }
             r.addView(k); r.addView(v)
-            root.addView(r)
-            return k to v
+            parent.addView(r)
+            return v
         }
 
-        val (_, vMode) = statRow("Режим")
-        root.addView(divider(ctx, pal))
-        val (_, vTime) = statRow("Время сеанса")
-        root.addView(divider(ctx, pal))
-        val (_, vBypass) = statRow("Обход")
-        root.addView(divider(ctx, pal))
-        val (kBridge, vBridge) = statRow("EU-мост")
-        root.addView(divider(ctx, pal))
-        val (_, vLat) = statRow("Задержка")
-        root.addView(divider(ctx, pal))
+        val vMode = kvRow(statusCard, "Состояние")
+        statusCard.addView(divider(ctx, pal))
+        val vEngine = kvRow(statusCard, "Движок")
+        statusCard.addView(divider(ctx, pal))
+        val vBypass = kvRow(statusCard, "Обход (TCP / QUIC-откат)")
+        statusCard.addView(divider(ctx, pal))
+        val vTime = kvRow(statusCard, "Сеанс / Задержка")
+        root.addView(statusCard)
 
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(10) }
+        }
+        val btnRun = primaryBtn(ctx, pal, "Запустить диагностику").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnCopy = secondaryBtn(ctx, pal, "Копировать").apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = ctx.dp(8) }
+        }
+        btnRow.addView(btnRun); btnRow.addView(btnCopy)
+        root.addView(btnRow)
+
+        val resultsBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val adviceBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(resultsBox)
+        root.addView(adviceBox)
+
+        root.addView(divider(ctx, pal))
         val vRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2189,46 +2193,484 @@ object SwissSheetFactory {
         vRow.addView(lblVer); vRow.addView(btnUpd)
         root.addView(vRow)
 
-        fun renderHeadline(snap: List<TrafficSample>) {
-            val s = inspected ?: snap.lastOrNull()
-            if (s == null || s.totalMbps == null) {
-                lblSpdV.text = "—"
-                lblVolV.text = "—"
-                lblSessTot.text = "—"
-            } else {
-                lblSpdV.text = UiFormatters.formatSpeedMbps(s.totalMbps)
-                lblVolV.text = UiFormatters.formatBytesRu(s.windowBytes)
-                lblSessTot.text = UiFormatters.formatBytesRu(s.sessionBytes)
+        fun colorForLevel(lvl: String): Int = when (lvl) {
+            "ok" -> Color.parseColor(pal.accent)
+            "fail" -> Color.parseColor(pal.danger)
+            else -> Color.parseColor("#E5A93C")
+        }
+
+        fun renderReport(rep: DiagnosticsReport?) {
+            resultsBox.removeAllViews()
+            adviceBox.removeAllViews()
+            if (rep == null) {
+                btnCopy.visibility = View.GONE
+                resultsBox.addView(TextView(ctx).apply {
+                    text = "Нажмите «Запустить диагностику», чтобы проверить DNS, YouTube, Discord, Telegram, Instagram и системные конфликты (прокси, Частный DNS)."
+                    setTextColor(Color.parseColor(pal.muted))
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setPadding(ctx.dp(4), ctx.dp(8), ctx.dp(4), ctx.dp(12))
+                })
+                return
+            }
+            btnCopy.visibility = View.VISIBLE
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ctx.roundedBg(pal.inputBg, pal.border, 14)
+                setPadding(ctx.dp(12), ctx.dp(8), ctx.dp(12), ctx.dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = ctx.dp(8) }
+            }
+            val head = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, 0, 0, ctx.dp(4))
+            }
+            head.addView(TextView(ctx).apply {
+                text = "ПРОВЕРКА СЕРВИСОВ"
+                setTextColor(Color.parseColor(pal.muted))
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            head.addView(TextView(ctx).apply {
+                text = rep.checkedAt
+                setTextColor(Color.parseColor(pal.muted))
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+            })
+            card.addView(head)
+
+            val primaryCount = 6
+            val shownItems = if (expanded) rep.items else rep.items.take(primaryCount)
+            val hiddenItems = if (rep.items.size > primaryCount) rep.items.drop(primaryCount) else emptyList()
+            val hiddenFails = hiddenItems.count { it.status == "fail" }
+
+            shownItems.forEachIndexed { idx, it ->
+                if (idx > 0) card.addView(divider(ctx, pal))
+                val r = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, ctx.dp(5), 0, ctx.dp(5))
+                }
+                r.addView(TextView(ctx).apply {
+                    text = it.label
+                    setTextColor(Color.parseColor(pal.text))
+                    textSize = 12.5f
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                r.addView(TextView(ctx).apply {
+                    text = it.detail
+                    setTextColor(colorForLevel(it.status))
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                })
+                card.addView(r)
+            }
+            if (hiddenItems.isNotEmpty()) {
+                card.addView(divider(ctx, pal))
+                val moreText = when {
+                    expanded -> "Скрыть дополнительные"
+                    hiddenFails > 0 -> "Ещё сервисы (${hiddenItems.size}, ошибок: $hiddenFails)"
+                    else -> "Ещё сервисы (${hiddenItems.size})"
+                }
+                val btnMore = TextView(ctx).apply {
+                    text = moreText
+                    setTextColor(Color.parseColor(pal.accent))
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setPadding(0, ctx.dp(8), 0, ctx.dp(4))
+                    isClickable = true
+                    isFocusable = true
+                    attachPressAnimation(this, 0.96f)
+                    setOnClickListener {
+                        expanded = !expanded
+                        renderReport(rep)
+                    }
+                }
+                card.addView(btnMore)
+            }
+            resultsBox.addView(card)
+
+            for (adv in rep.advice) {
+                val tv = TextView(ctx).apply {
+                    text = adv.text
+                    setTextColor(Color.parseColor(pal.text))
+                    textSize = 12f
+                    background = ctx.roundedBg(pal.inputBg, pal.border, 10)
+                    setPadding(ctx.dp(10), ctx.dp(8), ctx.dp(10), ctx.dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = ctx.dp(6) }
+                }
+                adviceBox.addView(tv)
             }
         }
 
-        chart.onInspectChanged = { s ->
-            inspected = s
-            renderHeadline(RuntimeStats.trafficSnapshot())
+        btnRun.setOnClickListener {
+            if (!inFlight.compareAndSet(false, true)) return@setOnClickListener
+            btnRun.isEnabled = false
+            btnRun.text = "Проверяю провайдера..."
+            val cfgNow = cfgProvider()
+            Thread {
+                val rep = try {
+                    DiagnosticsRunner.run(ctx.applicationContext, cfgNow, currentVersion)
+                } finally {
+                    inFlight.set(false)
+                }
+                mainHandler.post {
+                    btnRun.isEnabled = true
+                    btnRun.text = "Запустить диагностику"
+                    renderReport(rep)
+                }
+            }.start()
+        }
+
+        btnCopy.setOnClickListener {
+            val txt = DiagnosticsRunner.lastReport?.copyText ?: return@setOnClickListener
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("QuicBraslet Diagnostics", txt))
+            Toast.makeText(ctx, "Отчёт диагностики скопирован", Toast.LENGTH_SHORT).show()
         }
 
         fun refresh() {
             val cfg = cfgProvider()
-            val snap = RuntimeStats.trafficSnapshot()
-            chart.setSamples(snap)
-            renderHeadline(snap)
             val isAct = RuntimeStats.isActiveState()
             val modeIsOnline = if (isAct) RuntimeStats.state == RuntimeStats.STATE_ONLINE else cfg.mode == BrasletConfig.MODE_ONLINE
-            vMode.text = if (modeIsOnline) "Онлайн" else "Локальный"
-            vTime.text = RuntimeStats.formatUptime(RuntimeStats.uptimeSeconds())
-            vBypass.text = RuntimeStats.localTcpSplits.get().toString()
-            kBridge.text = if (cfg.isUsingPublicHelper()) "EU-мост" else "Мост"
-            vBridge.text = if (isAct && modeIsOnline) UiFormatters.formatBytesRu(RuntimeStats.tcpBridgeBytes.get() + RuntimeStats.relayBytes.get()) else "—"
+            vMode.text = if (isAct) (if (modeIsOnline) "Онлайн (активно)" else "Локальный (активно)") else "Не подключено"
+            vMode.setTextColor(Color.parseColor(if (isAct) pal.accent else pal.muted))
+            val evoCnt = cfg.evoRecipes.size
+            vEngine.text = if (isAct) {
+                if (evoCnt > 0) "VpnService + Evo ($evoCnt)" else "VpnService + SPLIT_0300_0304"
+            } else {
+                "Остановлен"
+            }
+            vBypass.text = "${RuntimeStats.localTcpSplits.get()} / ${RuntimeStats.quicFallbacks.get()}"
             val lat = RuntimeStats.lastLatencyMs.get().let { if (isAct && it >= 0L) it else null }
-            vLat.text = UiFormatters.formatLatencyMs(lat)
+            vTime.text = "${RuntimeStats.formatUptime(RuntimeStats.uptimeSeconds())} | ${UiFormatters.formatLatencyMs(lat)}"
         }
 
+        renderReport(DiagnosticsRunner.lastReport)
         refresh()
         return object : SheetPage {
-            override val title = "Статистика сеанса"
+            override val title = "Диагностика"
             override val showBack = false
             override val view = root
             override fun refreshLive() { refresh() }
+        }
+    }
+
+    fun buildEvoPage(
+        ctx: Context,
+        handler: Handler,
+        cfgProvider: () -> BrasletConfig,
+        pal: UiPalette,
+        onConfigPatched: ((BrasletConfig) -> BrasletConfig) -> Unit,
+        onToast: (String) -> Unit,
+    ): SheetPage {
+        val cfg0 = cfgProvider()
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        var selectedFamily = EvoStrategyFinder.TARGET_FAMILIES[0].id
+        val runReqId = AtomicInteger(0)
+        var activeCancel: AtomicBoolean? = null
+
+        val desc = TextView(ctx).apply {
+            text = "Автоподбор обхода DPI за 2-5 с без перезапуска VPN. Рецепты evo1 сохраняются по семействам."
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 12f
+            setPadding(0, 0, 0, ctx.dp(6))
+        }
+        root.addView(desc)
+
+        val (rDnsIgn, _) = makeSwitchRow(ctx, pal, "Аварийный DNS-Ignition", cfg0.dnsIgnitionEnabled) { on ->
+            onConfigPatched { it.copy(dnsIgnitionEnabled = on) }
+        }
+        val (rGeoSticky, _) = makeSwitchRow(ctx, pal, "Cloudflare Geo-Sticky и Anycast", cfg0.cfGeoStickyEnabled) { on ->
+            onConfigPatched { it.copy(cfGeoStickyEnabled = on) }
+        }
+        root.addView(rDnsIgn)
+        root.addView(divider(ctx, pal))
+        root.addView(rGeoSticky)
+        root.addView(TextView(ctx).apply {
+            text = "DNS-Ignition запускает QUIC через DNS TXT при блокировке сервера. Geo-Sticky включает HTTP/3 для claude.ai и OpenAI."
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(0, 0, 0, ctx.dp(8))
+        })
+        root.addView(divider(ctx, pal))
+
+        val lblFam = TextView(ctx).apply {
+            text = "Семейство для подбора и рецепта"
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(0, ctx.dp(10), 0, ctx.dp(6))
+        }
+        root.addView(lblFam)
+
+        val famRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(10) }
+        }
+        val famBtns = LinkedHashMap<String, TextView>()
+        val inRecipe = makeInput(
+            ctx,
+            pal,
+            cfg0.resolveEvoRecipe(selectedFamily) ?: "",
+            "evo1:0300/0304:tls_1w:sni_mid:0ms:none",
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(8) }
+        }
+
+        val lblStatus = TextView(ctx).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor(pal.muted))
+            setPadding(ctx.dp(2), ctx.dp(4), ctx.dp(2), ctx.dp(8))
+            text = "Готово к проверке. Для точного подбора отключите сторонние прокси."
+        }
+        val lblSavedSummary = TextView(ctx).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor(pal.muted))
+            background = ctx.roundedBg(pal.inputBg, pal.border, 11)
+            setPadding(ctx.dp(10), ctx.dp(8), ctx.dp(10), ctx.dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = ctx.dp(10) }
+        }
+
+        fun refreshSavedSummary() {
+            val recipes = cfgProvider().evoRecipes
+            if (recipes.isEmpty()) {
+                lblSavedSummary.text = "Сохраненные рецепты: нет"
+            } else {
+                lblSavedSummary.text = recipes.entries.joinToString("\n") { (k, v) -> "$k: $v" }
+            }
+        }
+
+        fun styleFamilyButtons() {
+            for ((fid, tv) in famBtns) {
+                val sel = fid == selectedFamily
+                tv.background = ctx.roundedBg(
+                    if (sel) pal.primaryBg else pal.surfaceAlt,
+                    if (sel) null else pal.border,
+                    9,
+                    if (sel) 0 else 1,
+                )
+                tv.setTextColor(Color.parseColor(if (sel) pal.primaryText else pal.text))
+            }
+        }
+
+        for (fam in EvoStrategyFinder.TARGET_FAMILIES) {
+            val shortLabel = when (fam.id) {
+                "youtube" -> "YouTube"
+                "meta" -> "Meta"
+                "discord" -> "Discord"
+                else -> "ECH"
+            }
+            val tv = TextView(ctx).apply {
+                text = shortLabel
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(ctx.dp(6), ctx.dp(8), ctx.dp(6), ctx.dp(8))
+                isClickable = true
+                isFocusable = true
+                attachPressAnimation(this, 0.94f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = ctx.dp(4)
+                }
+                setOnClickListener {
+                    if (selectedFamily != fam.id) {
+                        selectedFamily = fam.id
+                        styleFamilyButtons()
+                        inRecipe.setText(cfgProvider().resolveEvoRecipe(selectedFamily) ?: "")
+                        inRecipe.setSelection(inRecipe.text?.length ?: 0)
+                        inRecipe.background = ctx.roundedBg(pal.inputBg, pal.border, 11)
+                    }
+                }
+            }
+            famBtns[fam.id] = tv
+            famRow.addView(tv)
+        }
+        root.addView(famRow)
+        styleFamilyButtons()
+
+        val btnTune = primaryBtn(ctx, pal, "Запустить автоподбор").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(4) }
+        }
+        root.addView(btnTune)
+        root.addView(lblStatus)
+
+        fun cancelTune() {
+            runReqId.incrementAndGet()
+            activeCancel?.set(true)
+            activeCancel = null
+            btnTune.text = "Запустить автоподбор"
+        }
+
+        btnTune.setOnClickListener {
+            if (activeCancel != null) {
+                cancelTune()
+                lblStatus.setTextColor(Color.parseColor(pal.muted))
+                lblStatus.text = "Подбор отменен."
+                return@setOnClickListener
+            }
+            val famId = selectedFamily
+            val myId = runReqId.incrementAndGet()
+            val cf = AtomicBoolean(false)
+            activeCancel = cf
+            btnTune.text = "Отмена"
+            lblStatus.setTextColor(Color.parseColor(pal.warn))
+            lblStatus.text = "Запуск подбора для $famId..."
+            Thread({
+                val res = EvoStrategyFinder.discover(
+                    familyId = famId,
+                    cancelFlag = cf,
+                    onProgress = { msg ->
+                        handler.post {
+                            if (runReqId.get() == myId) {
+                                lblStatus.text = msg
+                            }
+                        }
+                    },
+                )
+                handler.post {
+                    if (runReqId.get() != myId) return@post
+                    activeCancel = null
+                    btnTune.text = "Запустить автоподбор"
+                    when (res.status) {
+                        "NOT_BLOCKED" -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.accent))
+                            lblStatus.text = "NOT_BLOCKED: ${res.host} открыт напрямую (${res.bodyBytes / 1024} КБ за ${res.ms} мс)"
+                            inRecipe.setText(res.bestCode)
+                            onConfigPatched { it.withEvoRecipe(famId, res.bestCode) }
+                            refreshSavedSummary()
+                        }
+                        "IP_BLOCKED" -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.danger))
+                            lblStatus.text = "IP_BLOCKED: ${res.host} (${res.resolvedIp}) недоступен. Переключитесь в Онлайн."
+                        }
+                        "PASS" -> {
+                            val vTxt = if (res.verified2Of2) "2/2 OK" else "1/2"
+                            lblStatus.setTextColor(Color.parseColor(pal.accent))
+                            lblStatus.text = "PASS ($vTxt, ${res.score} б., ${res.bodyBytes / 1024} КБ, ${res.ms} мс): ${res.bestCode}"
+                            if (res.bestCode.isNotEmpty()) {
+                                inRecipe.setText(res.bestCode)
+                                if (res.verified2Of2) {
+                                    onConfigPatched { it.withEvoRecipe(famId, res.bestCode) }
+                                    refreshSavedSummary()
+                                    onToast("Рецепт $famId сохранен")
+                                }
+                            }
+                        }
+                        "THROTTLE_16KB" -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.warn))
+                            lblStatus.text = "THROTTLE_16KB: обнаружено ограничение 16 КБ (${res.ms} мс). Используйте Онлайн."
+                        }
+                        "CANCELLED" -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.muted))
+                            lblStatus.text = "Подбор отменен."
+                        }
+                        else -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.danger))
+                            lblStatus.text = "Не удалось подобрать рабочую стратегию (${res.details})."
+                        }
+                    }
+                }
+            }, "evo-discover-$famId").apply { isDaemon = true }.start()
+        }
+
+        root.addView(divider(ctx, pal))
+        root.addView(TextView(ctx).apply {
+            text = "Код рецепта evo1:... (импорт и экспорт)"
+            setTextColor(Color.parseColor(pal.muted))
+            textSize = 11.5f
+            setPadding(0, ctx.dp(10), 0, ctx.dp(4))
+        })
+        root.addView(inRecipe)
+
+        val actRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCopy = secondaryBtn(ctx, pal, "Копировать").apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ctx.dp(4) }
+            setOnClickListener {
+                val code = inRecipe.text.toString().trim()
+                if (code.isEmpty()) {
+                    onToast("Поле рецепта пустое")
+                    return@setOnClickListener
+                }
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("QuicBraslet Evo Recipe", code))
+                onToast("Рецепт скопирован")
+            }
+        }
+        val btnPaste = secondaryBtn(ctx, pal, "Вставить").apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = ctx.dp(2); marginEnd = ctx.dp(4)
+            }
+            setOnClickListener {
+                val clip = try {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (clip.isEmpty()) {
+                    onToast("Буфер обмена пуст")
+                } else {
+                    inRecipe.setText(clip)
+                    inRecipe.setSelection(clip.length)
+                }
+            }
+        }
+        val btnSaveRecipe = primaryBtn(ctx, pal, "Применить").apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = ctx.dp(2) }
+            setOnClickListener {
+                val raw = inRecipe.text.toString().trim()
+                if (raw.isEmpty()) {
+                    inRecipe.background = ctx.roundedBg(pal.inputBg, pal.border, 11)
+                    onConfigPatched { it.withEvoRecipe(selectedFamily, "") }
+                    refreshSavedSummary()
+                    onToast("Рецепт $selectedFamily очищен")
+                    return@setOnClickListener
+                }
+                val parsed = EvoStrategyFinder.parseEvoCode(raw)
+                if (parsed == null) {
+                    inRecipe.background = ctx.roundedBg(pal.inputBg, pal.danger, 11)
+                    lblStatus.setTextColor(Color.parseColor(pal.danger))
+                    lblStatus.text = "Неверный формат рецепта evo1:..."
+                    return@setOnClickListener
+                }
+                val canonical = parsed.code()
+                inRecipe.background = ctx.roundedBg(pal.inputBg, pal.border, 11)
+                inRecipe.setText(canonical)
+                inRecipe.setSelection(canonical.length)
+                onConfigPatched { it.withEvoRecipe(selectedFamily, canonical) }
+                refreshSavedSummary()
+                lblStatus.setTextColor(Color.parseColor(pal.accent))
+                lblStatus.text = "Применен рецепт: $canonical"
+                onToast("Рецепт сохранен")
+            }
+        }
+        actRow.addView(btnCopy); actRow.addView(btnPaste); actRow.addView(btnSaveRecipe)
+        root.addView(actRow)
+        root.addView(lblSavedSummary)
+        refreshSavedSummary()
+
+        return object : SheetPage {
+            override val title = "Автоподбор Evo"
+            override val showBack = true
+            override val view = root
+            override fun onLeaving() { cancelTune() }
         }
     }
 }

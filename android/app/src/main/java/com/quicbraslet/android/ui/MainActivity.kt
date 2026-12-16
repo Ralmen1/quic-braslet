@@ -557,7 +557,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(metricsBar)
 
         btnStatsCompact = TextView(this).apply {
-            text = "Статистика сеанса  ^"
+            text = "Диагностика  ^"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -1167,6 +1167,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             )
+            "evo" -> sheetHost.pushPage(
+                SwissSheetFactory.buildEvoPage(
+                    ctx = this,
+                    handler = handler,
+                    cfgProvider = { cfg },
+                    pal = pal,
+                    onConfigPatched = { patch -> saveCfg(patch(cfg)) },
+                    onToast = { msg -> showToast(msg, force = true) },
+                )
+            )
             "ring" -> sheetHost.pushPage(
                 SwissSheetFactory.buildRingPage(
                     ctx = this,
@@ -1228,6 +1238,13 @@ class MainActivity : AppCompatActivity() {
                     pal = pal,
                     currentVersion = currentVersion,
                     onCheckUpdates = { checkUpdatesAsync(manual = true, forceDialog = true) },
+                    onBetaChanged = { on ->
+                        saveCfg(cfg.copy(betaUpdates = on))
+                        if (!on && UpdateManager.latestAvailable?.isPrerelease == true) {
+                            UpdateManager.latestAvailable = null
+                        }
+                        refreshUpdateBanner()
+                    },
                     onDebugChanged = { on ->
                         saveCfg(cfg.copy(debugMode = on))
                         refreshUi()
@@ -1257,7 +1274,10 @@ class MainActivity : AppCompatActivity() {
         val info = UpdateManager.latestAvailable
         val shouldShow = info != null && UpdateManager.compareVersions(info.version, currentVersion) > 0
         val newVis = if (shouldShow) View.VISIBLE else View.GONE
-        if (shouldShow) lblUpdateBanner.text = "Доступна v${info!!.version}"
+        if (shouldShow) {
+            val prefix = if (info!!.isPrerelease) "Доступна бета v" else "Доступна v"
+            lblUpdateBanner.text = "$prefix${info.version}"
+        }
         if (updateBanner.visibility != newVis) {
             if (!isReducedMotionEnabled(this)) {
                 TransitionManager.beginDelayedTransition(
@@ -1278,9 +1298,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (manual) showToast("Проверяю обновления...", force = true)
+        val includeBeta = cfg.betaUpdates
         Thread {
             try {
-                val res = UpdateManager.checkForUpdateDetailed(currentVersion)
+                val res = UpdateManager.checkForUpdateDetailed(currentVersion, includePrerelease = includeBeta)
                 if (res.status != "error") UpdateManager.markCheckedNow(this)
                 val info = res.info
                 handler.post {
@@ -1310,9 +1331,10 @@ class MainActivity : AppCompatActivity() {
             append("Новая версия v").append(info.version).append(" (").append(sizeStr).append(").")
             if (info.notes.isNotBlank()) append("\n\n").append(info.notes)
         }
+        val title = if (info.isPrerelease) "Тестовое обновление v${info.version}" else "Обновление v${info.version}"
         SwissMotion.showAnimated(
             AlertDialog.Builder(this)
-                .setTitle("Обновление v${info.version}")
+                .setTitle(title)
                 .setMessage(msg)
                 .setOnDismissListener { updateDialogOpen = false }
                 .setNegativeButton("Позже", null)

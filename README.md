@@ -24,7 +24,7 @@
 
 ## Основа проекта: техника рукопожатия RFC 9000 / QUICstep / Stork
 
-В 2025-2026 годах вышли две сетевые исследовательские работы, показавшие новый класс обхода без полного VPN-туннеля: **QUICstep** (Princeton University, PoPETs 2026) и **Stork** ([arXiv:2610.06179](https://arxiv.org/abs/2610.06179)). **QuicBraslet** переносит эту концепцию из лабораторных прототипов в готовое кроссплатформенное приложение (написано с нуля на Python и Kotlin, не является форком или обёрткой над `winws`/Zapret).
+В 2025-2026 годах вышли две сетевые исследовательские работы, показавшие новый класс обхода без полного VPN-туннеля: **QUICstep** (Princeton University, PoPETs 2026) и **Stork** ([arXiv:2610.06179](https://arxiv.org/abs/2610.06179)). **QuicBraslet v2.0.0** переносит эту концепцию в нативное кроссплатформенное приложение (написано с нуля на **Rust** для Windows и **Kotlin** для Android, не является форком или обёрткой над `winws`/Zapret).
 
 В отличие от обычного VPN, который прогоняет через удалённый сервер **100% трафика** (режет скорость, повышает пинг в играх, перегружает канал VPS и ломает российские банки), **QuicBraslet разделяет рукопожатие и основной поток:**
 
@@ -34,8 +34,10 @@
 
 Дополнительно в одном клиенте объединены:
 - **Zero-MITM TCP-мост** для сервисов с геоблоком по IP (ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, RuTracker, Flibusta).
-- **Автономный Локальный режим (0 серверов)** для Windows (WinDivert + PAWS/SNI + Discord Voice) и Android без root (адаптивный автоподбор 6 стратегий).
-- **Прозрачный Telegram без настройки прокси** (каскад IPv6 DC -> Cloudflare IPv6 WSS -> IPv4 WSS с разрезом ClientHello, 0 байт на сервере).
+- **Автономный Локальный режим (0 серверов)** для Windows (нативный Rust + WinDivert + `SPLIT_0300_0304` + `Evo-Engine` + `StallBreak` + Discord Voice) и Android без root (адаптивный автоподбор 8 стратегий + `Evo-Engine`).
+- **4-уровневый авто-защищённый DNS (DoT/DoH с `SPLIT_0300_0304` + DNS-over-TCP:53 + DNS помощника):** автоматически обходит блокировку и подмену обычного UDP:53 у провайдеров.
+- **DNS-Ignition (`q.rutrakcer.com`):** резервное зажигание QUIC через DNS, если прямой UDP к серверу-помощнику заблокирован.
+- **Прозрачный Telegram без настройки прокси** (прямой IPv6/IPv4 DC с пост-SYN проверкой -> Cloudflare WSS с разрезом ClientHello, 0 байт на сервере).
 
 ---
 
@@ -92,11 +94,11 @@
   <img src="docs/preview_console.png" alt="Консоль с поиском и фильтрами" width="210" />
 </p>
 
-- **Единый минималистичный интерфейс** на Windows (PyQt6) и Android (Kotlin): светлая и тёмная темы, настраиваемое кольцо (5 палитр, толщина 1-6 px, период орбиты, свечение, учёт системного Reduce Motion).
+- **Единый минималистичный интерфейс** на Windows (нативный **Rust + WebView2**, архив `~1.7 МБ`, без Python) и Android (Kotlin, APK `~1.6 МБ`): светлая и тёмная темы, настраиваемое кольцо (5 палитр, толщина 1-6 px, период орбиты, свечение, учёт системного Reduce Motion).
 - **Профили серверов v2:** встроенный EU-помощник + любое число своих VPS, отменяемая проверка связи с реальным RTT и безопасный откат при ошибке. Токены шифруются средствами ОС (**Windows DPAPI** / **Android Keystore AES-256-GCM**).
 - **Живая телеметрия и консоль:** реальный 30-секундный график скорости/трафика, структурированный журнал с поиском, 5 фильтрами и автоматическим маскированием секретов.
-- **Быстрое управление:** окно системного трея Windows и виджет рабочего стола Android (push-обновление без фонового опроса).
-- **Открытый код и проверяемые сборки:** релизы собираются в GitHub Actions, автообновление проверяет `SHA256SUMS.txt` перед установкой.
+- **Быстрое управление:** системный трей Windows, виджет рабочего стола Android и плитка в шторке быстрых настроек.
+- **Открытый код, автообновление и Beta-канал:** релизы собираются в GitHub Actions, автообновление проверяет `SHA256SUMS.txt` перед установкой. В «Настройки -> О приложении» можно включить **«Тестовые обновления (Beta)»** для ранней проверки тестовых сборок перед общим релизом.
 
 <p align="center">
   <img src="docs/preview_tray.png" alt="Окно системного трея Windows" width="260" />
@@ -183,24 +185,19 @@ openssl x509 -in cert.pem -pubkey -noout \
 <details>
 <summary><b>Запуск из исходников, сборка и автотесты</b></summary>
 
-### Windows (Python 3.11+)
+### Windows (Rust 1.85+ / MSVC)
 ```powershell
 git clone https://github.com/Ralmen1/quic-braslet.git
 cd quic-braslet
-pip install -r requirements.txt
 python scripts/fetch_windivert.py
 
-# Автотесты ядра и UI (Swiss Minimal 2.0)
-python tests/test_suite.py
-python tests/test_ui_swiss.py
+# Автотесты нативного Rust-движка
+cd rust
+cargo test
 
-# Запуск из исходников (от имени администратора для WinDivert)
-python main.py
-```
-
-Сборка портативного `QuicBraslet.exe`:
-```powershell
-python scripts/build_exe.py
+# Сборка портативного QuicBraslet-windows-x64.zip (~1.7 МБ)
+cd ..
+python scripts/package_windows.py --build --no-fetch
 ```
 
 ### Android (JDK 17 + Android SDK 35)
@@ -234,4 +231,4 @@ cd android
 - Исходный код `QuicBraslet`: [MIT License](LICENSE).
 - [WinDivert 2.2.2](https://github.com/basil00/WinDivert): двойная лицензия GNU LGPLv3 / GPLv2 (загружается скриптом `scripts/fetch_windivert.py` с проверкой SHA-256).
 - [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel): MIT License (загружается скриптом `scripts/fetch_android_deps.py` с проверкой SHA-256).
-- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/): GNU GPLv3 (используется в графическом интерфейсе Windows-сборки).
+- [wry / tao](https://github.com/tauri-apps/wry): Apache-2.0 / MIT (используется в нативном Windows WebView2 интерфейсе).

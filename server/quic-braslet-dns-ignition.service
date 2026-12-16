@@ -1,0 +1,19 @@
+[Unit]
+Description=QuicBraslet DNS-Ignition Authoritative UDP:53 Service (q.rutrakcer.com)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/quic-braslet-dns-ignition
+ExecStart=/usr/bin/python3 /opt/quic-braslet-dns-ignition/dns_ignition_server.py --bind 95.182.96.140 --port 53
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=4096
+MemoryMax=256M
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

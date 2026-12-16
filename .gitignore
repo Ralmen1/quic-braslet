@@ -10,6 +10,7 @@ venv/
 # Build artifacts & local drivers (downloaded in CI or via scripts/fetch_windivert.py)
 build/
 dist/
+rust/target/
 assets/*.ico
 bin/*.dll
 bin/*.sys
@@ -37,3 +38,5 @@ android/local.properties
 *.qbproof
 *.qbkey
 QuicBraslet-windows-x64.zip
+QuicBraslet-windows-x64/
+SHA256SUMS.txt

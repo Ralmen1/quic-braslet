@@ -335,11 +335,15 @@ def test_live_helper_tcp_sni_bridge() -> None:
 
 
 def test_gui_and_dual_mode_engine_helpers() -> None:
-    from src import gui
+    try:
+        from src import gui
+    except ImportError:
+        gui = None  # PyQt6 is optional in pure-Rust / headless test runs
 
-    assert gui.format_kb(512.0) == "512 КБ"
-    assert gui.format_kb(2048.0) == "2.00 МБ"
-    assert gui.format_uptime(3665) == "01:01:05"
+    if gui is not None:
+        assert gui.format_kb(512.0) == "512 КБ"
+        assert gui.format_kb(2048.0) == "2.00 МБ"
+        assert gui.format_uptime(3665) == "01:01:05"
 
     cfg_local = AppConfig(mode="local")
     e_loc = eng.BrasletEngine(cfg_local)
@@ -869,7 +873,272 @@ def test_windows_autostart_xml_and_command() -> None:
     assert root.findtext(".//t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
     assert root.findtext(".//t:Arguments", namespaces=ns) == "--autostart"
     assert root.findtext(".//t:Command", namespaces=ns) == cmd_f
-    print("[PASS] 16/16 Windows Task Scheduler UAC-free autostart XML & command resolution")
+    print("[PASS] 16/17 Windows Task Scheduler UAC-free autostart XML & command resolution")
+
+
+def test_dns_ignition_server_protocol_and_hardening() -> None:
+    """Black-box acceptance & security tests for server/dns_ignition_server.py."""
+    import base64
+    from server import dns_ignition_server as dns_srv
+
+    assert dns_srv.MAX_FLOW_BYTES == 32768
+    assert dns_srv.FLOW_TTL_S == 25.0
+    assert dns_srv.RX_CHUNK_RAW == 480
+    assert dns_srv.EDNS_UDP_SIZE == 1232
+    assert dns_srv.DEFAULT_ZONE == "q.rutrakcer.com"
+    assert dns_srv.DEFAULT_NS_HOST == "nsq.rutrakcer.com"
+
+    # 1) Strict SSRF public unicast IPv4 validation
+    for ok_ip in ("1.1.1.1", "8.8.8.8", "95.182.96.140", "104.18.32.47"):
+        assert dns_srv.is_public_unicast_ipv4(ok_ip), f"Expected public unicast IP: {ok_ip}"
+    for bad_ip in (
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.127.255.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "not-an-ip",
+    ):
+        assert not dns_srv.is_public_unicast_ipv4(bad_ip), f"SSRF check must reject {bad_ip}"
+
+    def _encode_qname(name: str) -> bytes:
+        out = bytearray()
+        for lbl in name.split("."):
+            b = lbl.encode("ascii")
+            out.append(len(b))
+            out.extend(b)
+        out.append(0)
+        return bytes(out)
+
+    def _decode_qname(pkt: bytes, off: int) -> tuple[str, int]:
+        labels: list[str] = []
+        pos = off
+        jumped = False
+        end_pos = off
+        seen: set[int] = set()
+        while pos < len(pkt):
+            ln = pkt[pos]
+            if ln == 0:
+                if not jumped:
+                    end_pos = pos + 1
+                return ".".join(labels), end_pos
+            if (ln & 0xC0) == 0xC0:
+                ptr = ((ln & 0x3F) << 8) | pkt[pos + 1]
+                assert ptr not in seen
+                seen.add(ptr)
+                if not jumped:
+                    end_pos = pos + 2
+                    jumped = True
+                pos = ptr
+                continue
+            pos += 1
+            labels.append(pkt[pos : pos + ln].decode("ascii"))
+            pos += ln
+        raise AssertionError("unterminated qname")
+
+    def _make_edns_query(txid: int, qname: str, qtype: int = 16) -> bytes:
+        qwire = _encode_qname(qname) + struct.pack("!HH", qtype, 1)
+        opt = b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0)
+        return struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 1) + qwire + opt
+
+    def _parse_resp(pkt: bytes) -> tuple[int, int, str, list[tuple[int, int, bytes]]]:
+        assert len(pkt) <= 1232
+        txid, flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", pkt[:12])
+        assert (flags & 0x8000) != 0
+        rcode = flags & 0x0F
+        qname = ""
+        pos = 12
+        for _ in range(qd):
+            qname, pos = _decode_qname(pkt, pos)
+            pos += 4
+        answers: list[tuple[int, int, bytes]] = []
+        for _ in range(an):
+            _aname, pos = _decode_qname(pkt, pos)
+            rtype, _rcls, ttl, rdlen = struct.unpack("!HHIH", pkt[pos : pos + 10])
+            pos += 10
+            rdata = pkt[pos : pos + rdlen]
+            pos += rdlen
+            if rtype == 16:
+                txt = bytearray()
+                p = 0
+                while p < len(rdata):
+                    slen = rdata[p]
+                    p += 1
+                    txt.extend(rdata[p : p + slen])
+                    p += slen
+                answers.append((rtype, ttl, bytes(txt)))
+            else:
+                answers.append((rtype, ttl, rdata))
+        return txid, rcode, qname, answers
+
+    # 2) Spin up real DnsIgnitionService on loopback UDP port 0
+    svc = dns_srv.DnsIgnitionService(bind_ip="127.0.0.1", bind_port=0, max_workers=8)
+    srv_thread = threading.Thread(target=svc.serve_forever, daemon=True)
+    srv_thread.start()
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.settimeout(2.5)
+    addr = ("127.0.0.1", svc.actual_port)
+
+    def _rpc(pkt: bytes) -> bytes:
+        cli.sendto(pkt, addr)
+        resp, _ = cli.recvfrom(2048)
+        return resp
+
+    # Local UDP echo server to test full u./p./c. framing + MAX_FLOW_BYTES without internet traffic
+    echo_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    echo_sock.bind(("127.0.0.1", 0))
+    echo_port = echo_sock.getsockname()[1]
+    echo_stop = threading.Event()
+    echo_seen: list[bytes] = []
+
+    def _echo_loop() -> None:
+        echo_sock.settimeout(0.15)
+        while not echo_stop.is_set():
+            try:
+                data, peer = echo_sock.recvfrom(4096)
+                echo_seen.append(data)
+                # Reply with >480B payload so RX_CHUNK_RAW=480 splits into >=2 pollable chunks
+                echo_sock.sendto(b"IGN_OK:" + (data * 10), peer)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    echo_th = threading.Thread(target=_echo_loop, daemon=True)
+    echo_th.start()
+
+    try:
+        # A) Ping + DNS 0x20 mixed-case preservation
+        mixed_ping = "PiNg.A1b2.Q.RuTrAkCeR.CoM"
+        tx, rc, rq, ans = _parse_resp(_rpc(_make_edns_query(0x1357, mixed_ping, 16)))
+        assert (tx, rc, rq) == (0x1357, 0, mixed_ping)
+        assert ans == [(16, 0, b"PONG_QB_DNS_IGN")]
+
+        # B) Zone apex NS & SOA
+        _, rc_ns, _, ans_ns = _parse_resp(_rpc(_make_edns_query(0x1358, "q.rutrakcer.com", 2)))
+        assert rc_ns == 0 and len(ans_ns) == 1 and ans_ns[0][0] == 2
+        ns_target, _ = _decode_qname(ans_ns[0][2], 0)
+        assert ns_target == "nsq.rutrakcer.com"
+
+        _, rc_soa, _, ans_soa = _parse_resp(_rpc(_make_edns_query(0x1359, "q.rutrakcer.com", 6)))
+        assert rc_soa == 0 and len(ans_soa) == 1 and ans_soa[0][0] == 6
+
+        # C) Private/loopback/CGNAT/link-local/multicast/unspecified destination IPs -> DENY
+        b32_sample = base64.b32encode(b"QUIC_INIT").decode("ascii").rstrip("=").lower()
+        for deny_hex in (
+            "00000000",  # 0.0.0.0
+            "7f000001",  # 127.0.0.1
+            "0a000001",  # 10.0.0.1
+            "64400001",  # 100.64.0.1 (CGNAT)
+            "a9fe0101",  # 169.254.1.1 (link-local)
+            "c0a80101",  # 192.168.1.1
+            "e0000001",  # 224.0.0.1 (multicast)
+        ):
+            q_deny = f"u.abcdef.{deny_hex}.0.0.1.{b32_sample}.0001.q.rutrakcer.com"
+            _, rc_d, _, ans_d = _parse_resp(_rpc(_make_edns_query(0x2001, q_deny, 16)))
+            assert rc_d == 0 and ans_d == [(16, 0, b"DENY")], deny_hex
+
+        # D) Malformed packets & compression-pointer loop -> FORMERR without crashing server
+        loop_pkt = struct.pack("!HHHHHH", 0x3001, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c" + struct.pack("!HH", 16, 1)
+        tx_l, rc_l, _, _ = _parse_resp(_rpc(loop_pkt))
+        assert (tx_l, rc_l) == (0x3001, dns_srv.RCODE_FORMERR)
+
+        # Invalid Base32 / tot=0 / idx >= tot / tot > 32 / negative seq / invalid fid or dstHex -> FORMERR
+        for bad_q in (
+            "u.abcdef.01010101.0.0.1.NOTVALID999.0001.q.rutrakcer.com",
+            f"u.abcdef.01010101.0.0.0.{b32_sample}.0001.q.rutrakcer.com",
+            f"u.abcdef.01010101.0.2.2.{b32_sample}.0001.q.rutrakcer.com",
+            f"u.abcdef.01010101.0.0.33.{b32_sample}.0001.q.rutrakcer.com",
+            f"u.abcdef.01010101.-1.0.1.{b32_sample}.0001.q.rutrakcer.com",
+            f"u.zzzz.01010101.0.0.1.{b32_sample}.0001.q.rutrakcer.com",
+            f"u.abcdef.010101zz.0.0.1.{b32_sample}.0001.q.rutrakcer.com",
+        ):
+            _, rc_b, _, _ = _parse_resp(_rpc(_make_edns_query(0x3002, bad_q, 16)))
+            assert rc_b == dns_srv.RCODE_FORMERR, bad_q
+
+        # E) End-to-end u. / p. / c. multi-fragment uplink, [u16_be len][datagram] framing & chunking
+        fid = "a1b2c3"
+        payload = b"QUIC_INITIAL_" + (b"Z" * 55)  # 68 bytes -> 687B echo reply (> 480B RX_CHUNK_RAW -> 2 chunks)
+        p1, p2 = payload[:34], payload[34:]
+        b1 = base64.b32encode(p1).decode("ascii").rstrip("=").lower()
+        b2 = base64.b32encode(p2).decode("ascii").rstrip("=").lower()
+
+        # Fragment 0 of 2 -> creates flow and returns ACK (no upstream UDP sent yet)
+        q_u0 = f"u.{fid}.01010101.0.0.2.{b1}.00a0.q.rutrakcer.com"
+        _, rc_u0, _, ans_u0 = _parse_resp(_rpc(_make_edns_query(0x4001, q_u0, 16)))
+        assert rc_u0 == 0 and ans_u0 == [(16, 0, b"ACK")]
+
+        # Redirect flow's upstream UDP sendto() onto local loopback echo_sock (zero external traffic)
+        with svc.lock:
+            fl = svc.flows[fid]
+        orig_sock = fl.sock
+
+        class _LoopbackRedirectSock:
+            def sendto(self, data: bytes, _target: tuple[str, int]) -> int:
+                return orig_sock.sendto(data, ("127.0.0.1", echo_port))
+
+            def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[str, int]]:
+                return orig_sock.recvfrom(bufsize)
+
+            def close(self) -> None:
+                orig_sock.close()
+
+        fl.sock = _LoopbackRedirectSock()  # type: ignore[assignment]
+
+        # Fragment 1 of 2 -> completes datagram, triggers echo, returns chunk 0 ("2:0:<b64>")
+        q_u1 = f"U.{fid}.01010101.0.1.2.{b2}.00a1.q.rutrakcer.com"
+        _, rc_u1, rq_u1, ans_u1 = _parse_resp(_rpc(_make_edns_query(0x4002, q_u1, 16)))
+        assert rc_u1 == 0 and rq_u1 == q_u1
+        txt0 = ans_u1[0][2].decode("ascii")
+        tot_s, idx_s, b64_0 = txt0.split(":", 2)
+        assert int(tot_s) >= 2 and int(idx_s) == 0
+        raw_stream = bytearray(base64.b64decode(b64_0))
+        assert len(raw_stream) == dns_srv.RX_CHUNK_RAW
+
+        # Poll remaining chunks with p.<fid>.<chunk_idx>.<nonce>.q.rutrakcer.com
+        for cidx in range(1, int(tot_s)):
+            q_p = f"p.{fid}.{cidx}.00b{cidx}.q.rutrakcer.com"
+            _, rc_p, _, ans_p = _parse_resp(_rpc(_make_edns_query(0x4010 + cidx, q_p, 16)))
+            assert rc_p == 0
+            ptxt = ans_p[0][2].decode("ascii")
+            _ptot, pidx_s, pb64 = ptxt.split(":", 2)
+            assert int(pidx_s) == cidx and pb64
+            raw_stream.extend(base64.b64decode(pb64))
+
+        # Verify [u16_be len][datagram] framing
+        (d_len,) = struct.unpack("!H", raw_stream[:2])
+        assert bytes(raw_stream[2 : 2 + d_len]) == b"IGN_OK:" + (payload * 10)
+        assert echo_seen == [payload]
+
+        # F) Close flow cleanly with c.<fid>.<nonce> -> BYE
+        _, rc_c, _, ans_c = _parse_resp(_rpc(_make_edns_query(0x4099, f"c.{fid}.ffff.q.rutrakcer.com", 16)))
+        assert rc_c == 0 and ans_c == [(16, 0, b"BYE")]
+        with svc.lock:
+            assert fid not in svc.flows
+
+        # G) Hard 32 KB (MAX_FLOW_BYTES = 32768) cap enforced on LiveFlow
+        lf = dns_srv.LiveFlow("cap01", "1.1.1.1")
+        try:
+            lf.sock = _LoopbackRedirectSock()  # type: ignore[assignment]
+            lf.total_bytes = dns_srv.MAX_FLOW_BYTES - 10
+            completed, _ = lf.add_frag(0, 0, 1, b"A" * 20)
+            assert completed is False and lf.closed is True
+        finally:
+            lf.close()
+    finally:
+        echo_stop.set()
+        echo_sock.close()
+        cli.close()
+        svc.close()
+        srv_thread.join(timeout=2.0)
+        echo_th.join(timeout=2.0)
+
+    print("[PASS] 17/17 DNS-Ignition server RFC 1035 TXT, DNS 0x20, NS/SOA, SSRF DENY, FORMERR, u/p/c & 32KB cap")
 
 
 if __name__ == "__main__":
@@ -889,4 +1158,5 @@ if __name__ == "__main__":
     test_per_profile_services_and_route_all_apps()
     test_dual_loopback_public_quic_dynamic_http3_and_youtube_fix()
     test_windows_autostart_xml_and_command()
-    print("\nALL 16 QUICBRASLET OPEN-SOURCE TESTS PASSED!")
+    test_dns_ignition_server_protocol_and_hardening()
+    print("\nALL 17 QUICBRASLET OPEN-SOURCE TESTS PASSED!")

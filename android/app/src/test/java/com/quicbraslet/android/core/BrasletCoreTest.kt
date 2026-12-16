@@ -746,9 +746,13 @@ class BrasletCoreTest {
             globalWinner = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID,
             tlsRecOobWinCount = 5,
         )
-        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB, otherDomainOrder.first())
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0304, otherDomainOrder.first())
+        assertTrue(
+            otherDomainOrder.indexOf(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB) <
+                otherDomainOrder.indexOf(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID)
+        )
 
-        // 4) Cold-start YouTube GGC media tries TLSREC_OOB -> DISOOB_MID directly (1.25s mobile discovery)
+        // 4) Cold-start YouTube GGC media prioritizes SPLIT_0300_0304 -> SPLIT_0300_0300 -> TLSREC_OOB -> DISOOB_MID (ahead of TCPSPLIT_HDR2)
         val coldGgcOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
             noOob = false,
             cachedStrategy = null,
@@ -756,8 +760,10 @@ class BrasletCoreTest {
             tlsRecOobWinCount = 5,
             isGgcMedia = true,
         )
-        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB, coldGgcOrder[0])
-        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID, coldGgcOrder[1])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0304, coldGgcOrder[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0300, coldGgcOrder[1])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB, coldGgcOrder[2])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISOOB_MID, coldGgcOrder[3])
         assertFalse(DomainRouter.isPostHeaderVideo("redirector.googlevideo.com"))
         assertTrue(DomainRouter.isPostHeaderVideo("rr1---sn-hxb54vo-304d.googlevideo.com"))
         assertTrue(DomainRouter.isPostHeaderVideo("rr1---sn-hxb54vo-304d.xn--ngstr-lra8j.com"))
@@ -802,8 +808,10 @@ class BrasletCoreTest {
             tlsRecOobWinCount = 5,
             isGgcMedia = false,
         )
-        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_NO_OOB, metaOrder[0])
-        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISORDER_MID, metaOrder[1])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0304, metaOrder[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0300, metaOrder[1])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_NO_OOB, metaOrder[2])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.DISORDER_MID, metaOrder[3])
     }
 
     @Test
@@ -930,7 +938,441 @@ class BrasletCoreTest {
         assertTrue(qUri[qUri.size - 8][8])
     }
 
-    private fun buildMinimalTlsClientHelloBody(host: String): ByteArray {
+    @Test
+    fun testSplit03000304AndEchDetection() {
+        val host = "cloudflare-ech.com"
+        val rec = buildMinimalTlsClientHelloRecord(host, includeEch = true)
+        val parsed = TlsSniParser.parseTlsRecord(rec)
+        assertNotNull(parsed)
+        assertEquals(host, parsed!!.sni)
+        assertTrue("ECH 0xfe0d must be detected", parsed.hasEchExtension)
+        assertTrue(TlsSniParser.hasEchExtension(rec))
+        assertFalse(TlsSniParser.hasEchExtension(buildMinimalTlsClientHelloRecord(host, includeEch = false)))
+
+        // SPLIT_0300_0304 sets record 0 to 0x0300 and remaining records to 0x0304 in a single write
+        val recs = TlsSniParser.splitTlsRecordWithVersions(rec, parsed.splitOffsets, ver1 = 0x0300, ver2 = 0x0304)
+        assertNotNull(recs)
+        assertTrue(recs!!.size >= 2)
+        assertEquals(0x03.toByte(), recs[0][1])
+        assertEquals(0x00.toByte(), recs[0][2])
+        for (i in 1 until recs.size) {
+            assertEquals(0x03.toByte(), recs[i][1])
+            assertEquals(0x04.toByte(), recs[i][2])
+        }
+        val singleWrite = TlsSniParser.buildSingleWriteTlsRecords(rec, parsed.splitOffsets, ver1 = 0x0300, ver2 = 0x0304)
+        assertNotNull(singleWrite)
+        assertEquals(recs.sumOf { it.size }, singleWrite!!.size)
+        val joined = ByteArrayOutputStream()
+        for (r in recs) {
+            val rLen = ((r[3].toInt() and 0xFF) shl 8) or (r[4].toInt() and 0xFF)
+            assertEquals(r.size - 5, rLen)
+            assertFalse(String(r, 5, rLen, Charsets.ISO_8859_1).contains("cloudflare-ech"))
+            joined.write(r, 5, rLen)
+        }
+        assertArrayEquals(rec.copyOfRange(5, rec.size), joined.toByteArray())
+
+        // Fallback 0x0300 / 0x0300 sets all records to 0x0300
+        val fbRecs = TlsSniParser.splitTlsRecordWithVersions(rec, parsed.splitOffsets, ver1 = 0x0300, ver2 = 0x0300)!!
+        for (r in fbRecs) {
+            assertEquals(0x03.toByte(), r[1])
+            assertEquals(0x00.toByte(), r[2])
+        }
+
+        // Top of BypassStrategy & ECH candidate ordering
+        val allStrats = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.values()
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0304, allStrats[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0300, allStrats[1])
+        val echOrder = com.quicbraslet.android.vpn.LocalSocks5Router.buildStrategyCandidates(
+            noOob = false,
+            cachedStrategy = null,
+            globalWinner = com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.TLSREC_OOB,
+            tlsRecOobWinCount = 3,
+            hasEch = true,
+        )
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0304, echOrder[0])
+        assertEquals(com.quicbraslet.android.vpn.LocalSocks5Router.BypassStrategy.SPLIT_0300_0300, echOrder[1])
+    }
+
+    @Test
+    fun testEvoEngineCodecMutationThrottleAndRecipes() {
+        val plain = EvoStrategyFinder.parseEvoCode("evo1:PLAIN")
+        assertNotNull(plain)
+        assertEquals("evo1:PLAIN", plain!!.code())
+
+        val splitCode = "evo1:0300/0304:tls_1w:sni_mid:0ms:none"
+        val g1 = EvoStrategyFinder.parseEvoCode(splitCode)
+        assertNotNull(g1)
+        assertEquals(splitCode, g1!!.code())
+        assertEquals(0x0300, g1.ver1)
+        assertEquals(0x0304, g1.ver2)
+        assertEquals("tls_1w", g1.splitMode)
+        assertEquals("sni_mid", g1.cutMode)
+        assertEquals(0, g1.delayMs)
+        assertEquals("none", g1.extra)
+
+        val shredCode = "evo1:0303/0300:tls_shred2:before_sni_mid:5ms:oob"
+        val g2 = EvoStrategyFinder.parseEvoCode(shredCode)
+        assertNotNull(g2)
+        assertEquals(shredCode, g2!!.code())
+
+        // Strict validation rejects bad codes
+        assertNull(EvoStrategyFinder.parseEvoCode("evo2:0300/0304:tls_1w:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0399/0304:tls_1w:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0300/0304:badmode:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0300/0304:tls_1w:sni_mid:7ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0300/0304:tls_1w:sni_mid:0ms:bad"))
+
+        // Wire transform for tls_1w, tls_mw, tcp_mw, tls_shred2 preserves full ClientHello payload
+        val ch = buildMinimalTlsClientHelloRecord("www.instagram.com")
+        val origBody = ch.copyOfRange(5, ch.size)
+        for (genome in listOf(
+            g1,
+            g2,
+            EvoStrategyFinder.parseEvoCode("evo1:0300/0304:tls_mw:pos1_sni:1ms:none")!!,
+            EvoStrategyFinder.parseEvoCode("evo1:0301/0301:tcp_mw:before_sni_mid:2ms:oob")!!,
+        )) {
+            val parts = EvoStrategyFinder.transformClientHello(ch, "www.instagram.com", genome)
+            assertTrue(parts.isNotEmpty())
+            val joinedWire = ByteArrayOutputStream().apply { parts.forEach { write(it) } }.toByteArray()
+            if (genome.splitMode == "tcp_mw") {
+                assertArrayEquals(ch, joinedWire)
+            } else {
+                val bodyRebuilt = ByteArrayOutputStream()
+                var p = 0
+                while (p + 5 <= joinedWire.size) {
+                    assertEquals(0x16.toByte(), joinedWire[p])
+                    val l = ((joinedWire[p + 3].toInt() and 0xFF) shl 8) or (joinedWire[p + 4].toInt() and 0xFF)
+                    bodyRebuilt.write(joinedWire, p + 5, l)
+                    p += 5 + l
+                }
+                assertEquals(joinedWire.size, p)
+                assertArrayEquals(origBody, bodyRebuilt.toByteArray())
+            }
+        }
+
+        // THROTTLE_16KB detection & PASS > 24KB scoring
+        val head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        val throttled = EvoStrategyFinder.classifyHttpResponse(head + ByteArray(16000), 420, g1)
+        assertEquals("THROTTLE_16KB", throttled.stage)
+        assertEquals(65.0, throttled.score, 1e-6)
+
+        val passed = EvoStrategyFinder.classifyHttpResponse(head + ByteArray(26000), 310, g1)
+        assertEquals("PASS", passed.stage)
+        assertTrue(passed.score >= 85.0)
+
+        val tlsOnly = EvoStrategyFinder.classifyHttpResponse(ByteArray(128), 200, g1)
+        assertEquals("TLS_OK", tlsOnly.stage)
+
+        // Mutation & crossover yields unique valid genomes
+        val seen = EvoStrategyFinder.SEED_GENOMES.toMutableSet()
+        val children = EvoStrategyFinder.mutateAndCrossover(
+            EvoStrategyFinder.SEED_GENOMES.take(3),
+            seen,
+            count = 8,
+            rng = java.util.Random(42L),
+        )
+        assertEquals(8, children.size)
+        for (c in children) assertNotNull(EvoStrategyFinder.parseEvoCode(c.code()))
+
+        // Family mapping & BrasletConfig evoRecipes serialization round-trip
+        assertEquals("youtube", EvoStrategyFinder.familyForHost("rr1---sn-abc.googlevideo.com"))
+        assertEquals("meta", EvoStrategyFinder.familyForHost("scontent.cdninstagram.com"))
+        assertEquals("discord", EvoStrategyFinder.familyForHost("discord.com"))
+        assertEquals("ech", EvoStrategyFinder.familyForHost("rutracker.org"))
+
+        val cfgWithEvo = BrasletConfig()
+            .withEvoRecipe("youtube", splitCode)
+            .withEvoRecipe("meta", shredCode)
+        val mapJson = BrasletConfig.serializeStringMap(cfgWithEvo.evoRecipes)
+        val mapParsed = BrasletConfig.parseStringMap(mapJson)
+        assertEquals(cfgWithEvo.evoRecipes, mapParsed)
+        assertEquals(splitCode, cfgWithEvo.resolveEvoRecipe("youtube"))
+    }
+
+    @Test
+    fun testAnycastRehomeAndCloudflareGeoSticky() {
+        assertEquals(listOf("104.18.32.47", "172.66.0.243"), DomainRouter.anycastRehomeIps("claude.ai"))
+        assertTrue(DomainRouter.anycastRehomeIps("api.openai.com").contains("172.66.0.243"))
+        assertTrue(DomainRouter.anycastRehomeIps("auth.openai.com").contains("104.18.32.47"))
+        assertTrue(DomainRouter.anycastRehomeIps("platform.openai.com").contains("162.159.140.245"))
+        assertTrue(DomainRouter.anycastRehomeIps("chatgpt.com").isEmpty())
+
+        // Geo-Sticky exempts claude.ai and api/auth/platform.openai.com from GEO_FORCE_RELAY_ONLY_SUFFIXES
+        assertFalse(DomainRouter.isForceRelayOnly("claude.ai", cfGeoStickyEnabled = true))
+        assertFalse(DomainRouter.isForceRelayOnly("api.openai.com", cfGeoStickyEnabled = true))
+        assertFalse(DomainRouter.isForceRelayOnly("auth.openai.com", cfGeoStickyEnabled = true))
+        assertFalse(DomainRouter.isForceRelayOnly("platform.openai.com", cfGeoStickyEnabled = true))
+
+        // chatgpt.com and api.anthropic.com stay strictly on TCP_BRIDGE
+        assertTrue(DomainRouter.isForceRelayOnly("chatgpt.com", cfGeoStickyEnabled = true))
+        assertTrue(DomainRouter.isForceRelayOnly("api.anthropic.com", cfGeoStickyEnabled = true))
+        assertTrue(DomainRouter.isForceRelayOnly("claude.ai", cfGeoStickyEnabled = false))
+
+        // Existing TCP_BRIDGE routing contract for claude.ai remains intact
+        val active = BrasletConfig(mode = BrasletConfig.MODE_ONLINE).activeTcpBridgeDomains()
+        assertTrue(DomainRouter.isTcpBridgeDomain("claude.ai", active))
+        assertTrue(DomainRouter.isTcpBridgeDomain("chatgpt.com", active))
+    }
+
+    @Test
+    fun testDnsIgnitionCodecAndFraming() {
+        val raw = ByteArray(DnsIgnitionClient.UPLINK_CHUNK_RAW_BYTES) { i -> (i * 13 + 7).toByte() }
+        val labels = DnsIgnitionClient.splitBase32Labels(raw)
+        assertTrue(labels.isNotEmpty())
+        assertTrue(labels.all { it.length in 1..60 && it.all { ch -> ch in 'a'..'z' || ch in '2'..'7' } })
+
+        val qname = DnsIgnitionClient.buildUplinkQname(
+            fid = "a1b2c3",
+            dstIpHex = DnsIgnitionClient.ipv4ToHex("104.18.32.47")!!,
+            seq = 0,
+            idx = 0,
+            tot = 3,
+            fragBytes = raw,
+            nonce = "beef",
+        )
+        assertTrue(qname.endsWith(".q.rutrakcer.com"))
+        assertTrue(qname.length <= 245)
+        assertTrue(DomainRouter.isDnsIgnitionDomain(qname))
+
+        // RFC 1035 TXT + EDNS0 1232B + DNS 0x20 mixed-case preservation
+        val mixedQname = "u.A1b2C3.6812202f.0.0.1.mfxgo.DeAd.q.RuTrAkCeR.coM"
+        val queryPkt = DnsParser.buildTxtQuery(0x5A3C, mixedQname)
+        assertNotNull(queryPkt)
+        val decodedQ = DnsParser.decodeQname(queryPkt!!, 12)
+        assertNotNull(decodedQ)
+        assertEquals(mixedQname, decodedQ!!.first)
+        // ARCOUNT == 1 and EDNS0 OPT UDP size == 1232
+        assertEquals(1, queryPkt[11].toInt() and 0xFF)
+        assertEquals(DnsParser.EDNS_UDP_SIZE, ((queryPkt[queryPkt.size - 8].toInt() and 0xFF) shl 8) or (queryPkt[queryPkt.size - 7].toInt() and 0xFF))
+
+        // Build synthetic RFC 1035 TXT response with multi-chunk TXT string and parse it
+        val txtBody = "2:0:AAECAwQFBg==".toByteArray(Charsets.US_ASCII)
+        val respPkt = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x5A, 0x3C, 0x85.toByte(), 0x80.toByte(), 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00))
+            val qWire = DnsParser.encodeQname(mixedQname)!!
+            write(qWire)
+            write(byteArrayOf(0x00, 0x10, 0x00, 0x01))
+            val rdata = byteArrayOf(txtBody.size.toByte()) + txtBody
+            write(byteArrayOf(0xC0.toByte(), 0x0C, 0x00, 0x10, 0x00, 0x01, 0, 0, 0, 0, 0x00, rdata.size.toByte()))
+            write(rdata)
+        }.toByteArray()
+        val parsedTxt = DnsParser.parseTxtResponse(respPkt)
+        assertNotNull(parsedTxt)
+        assertEquals(0x5A3C, parsedTxt!!.first)
+        assertEquals("2:0:AAECAwQFBg==", String(parsedTxt.second, Charsets.US_ASCII))
+
+        // Out-of-order chunk reassembly & [u16_be len][datagram] framing
+        val sess = DnsIgnitionClient.FlowSession("8.8.8.8", 53, "104.18.32.47", DomainRouter.DNS_IGNITION_ZONE, { true })
+        try {
+            val d1 = byteArrayOf(0xC0.toByte(), 0x01, 0x02, 0x03, 0x04)
+            val d2 = byteArrayOf(0x40, 0x10, 0x20)
+            val stream = byteArrayOf(0x00, d1.size.toByte()) + d1 + byteArrayOf(0x00, d2.size.toByte()) + d2
+            val half = stream.size / 2
+            val c0 = java.util.Base64.getEncoder().encodeToString(stream.copyOfRange(0, half))
+            val c1 = java.util.Base64.getEncoder().encodeToString(stream.copyOfRange(half, stream.size))
+            sess.ingestTxtReply("2:1:$c1".toByteArray(Charsets.US_ASCII))
+            assertTrue(sess.extractCompleteDatagrams().isEmpty())
+            sess.ingestTxtReply("2:0:$c0".toByteArray(Charsets.US_ASCII))
+            val dgrams = sess.extractCompleteDatagrams()
+            assertEquals(2, dgrams.size)
+            assertArrayEquals(d1, dgrams[0])
+            assertArrayEquals(d2, dgrams[1])
+        } finally {
+            // Avoid real network socket during unit test teardown
+            val f = sess.javaClass.getDeclaredField("closed")
+            f.isAccessible = true
+            f.setBoolean(sess, true)
+            sess.close()
+        }
+
+        // Public unicast IPv4 filter
+        assertTrue(DnsIgnitionClient.isPublicUnicastIpv4("104.18.32.47"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("127.0.0.1"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("10.0.0.1"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("100.64.0.1"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("172.16.0.1"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("192.168.1.1"))
+        assertFalse(DnsIgnitionClient.isPublicUnicastIpv4("224.0.0.1"))
+    }
+
+    @Test
+    fun testStunHostsAndVoicePorts() {
+        for (h in listOf(
+            "stun.l.google.com",
+            "stun1.l.google.com",
+            "stun4.l.google.com",
+            "stun.services.mozilla.com",
+            "global.stun.twilio.com",
+            "g.whatsapp.net",
+            "stun.whatsapp.com",
+            "turn.whatsapp.com",
+            "relay.web.whatsapp.com",
+            "stun.custom-webrtc.org",
+            "sub.turn.example.net",
+        )) {
+            assertTrue("Expected STUN/TURN exclusion for $h", DomainRouter.isStunOrTurnHost(h))
+        }
+        assertFalse(DomainRouter.isStunOrTurnHost("www.youtube.com"))
+        assertFalse(DomainRouter.isStunOrTurnHost("claude.ai"))
+
+        for (port in listOf(3478, 3482, 596, 599, 1400, 19294, 19344, 50000, 50100)) {
+            assertTrue("Expected voice/STUN port $port", DiscordVoiceHelper.isVoiceOrStunPort(port))
+        }
+        assertFalse(DiscordVoiceHelper.isVoiceOrStunPort(443))
+        assertFalse(DiscordVoiceHelper.isVoiceOrStunPort(53))
+        assertFalse(DiscordVoiceHelper.isVoiceOrStunPort(3479))
+
+        // STUN Binding Request (0x0001), Binding Success (0x0101), Allocate (0x0003) with 0x2112A442
+        val stunReq = byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)
+        val stunResp = byteArrayOf(0x01, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)
+        val turnAlloc = byteArrayOf(0x00, 0x03, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)
+        val rtpPkt = byteArrayOf(0x80.toByte(), 0x78, 0x00, 0x01, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(20)
+        assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(stunReq))
+        assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(stunResp))
+        assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(turnAlloc))
+        assertFalse(DiscordVoiceHelper.isDiscoveryOrStun(rtpPkt))
+    }
+
+    @Test
+    fun testChallengerBoundaryAndValidationFixes() {
+        // 1) Truncated TLS ClientHello record (5 + declaredLen > length) must return null / false
+        val fullRec = buildMinimalTlsClientHelloRecord("cloudflare-ech.com", includeEch = true)
+        val truncated = fullRec.copyOf(fullRec.size - 2)
+        assertNull(TlsSniParser.parseTlsRecord(truncated))
+        assertFalse(TlsSniParser.hasEchExtension(truncated))
+        assertNull(TlsSniParser.parseTlsRecord(fullRec, length = fullRec.size - 1))
+        assertFalse(TlsSniParser.hasEchExtension(fullRec, length = fullRec.size - 1))
+
+        // Malformed SNI extension whose sLen/listLen overflows its own ebEnd into an adjacent extension
+        val exts = ByteArrayOutputStream().apply {
+            // SNI extension with el=8, listLen=6, sLen=10 (overflows el=8 into adjacent ext!)
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x08, 0x00, 0x06, 0x00, 0x00, 0x0A))
+            write("a.b".toByteArray(Charsets.US_ASCII))
+            // Adjacent extension padding bytes
+            write(byteArrayOf(0x00, 0x17, 0x00, 0x08))
+            write("12345678".toByteArray(Charsets.US_ASCII))
+        }.toByteArray()
+        val bodyOverflow = ByteArrayOutputStream().apply {
+            write(0x03); write(0x03)
+            write(ByteArray(32))
+            write(0x00)
+            write(0x00); write(0x02); write(0x13); write(0x01)
+            write(0x01); write(0x00)
+            write((exts.size ushr 8) and 0xFF); write(exts.size and 0xFF)
+            write(exts)
+        }.toByteArray()
+        val chOverflow = ByteArrayOutputStream().apply {
+            write(0x01)
+            write((bodyOverflow.size ushr 16) and 0xFF)
+            write((bodyOverflow.size ushr 8) and 0xFF)
+            write(bodyOverflow.size and 0xFF)
+            write(bodyOverflow)
+        }.toByteArray()
+        val recOverflow = byteArrayOf(0x16, 0x03, 0x01, ((chOverflow.size ushr 8) and 0xFF).toByte(), (chOverflow.size and 0xFF).toByte()) + chOverflow
+        assertNull(TlsSniParser.parseTlsRecord(recOverflow))
+
+        // 2) parseProfileUri rejects control characters in token
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=1.2.3.4:8443&token=abcd%00efgh").first)
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=1.2.3.4:8443&token=abcd%1fefgh").first)
+        assertNull(BrasletConfig.parseProfileUri("quicbraslet://v1?eu=1.2.3.4:8443&token=abcd%7fefgh").first)
+        assertFalse(ServerProfile(id = "p", name = "p", euEndpoint = "1.2.3.4:8443", token = "abcd\u0007efgh").isValid())
+
+        // 3) parseEvoCode rejects signed hex / non-4-hex / signed delay & normalizes plain
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:+300/0304:tls_1w:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0300/-304:tls_1w:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:300/0304:tls_1w:sni_mid:0ms:none"))
+        assertNull(EvoStrategyFinder.parseEvoCode("evo1:0300/0304:tls_1w:sni_mid:+0ms:none"))
+        val normPlain = EvoStrategyFinder.parseEvoCode("evo1:0300/0304:plain:sni_mid:5ms:oob")
+        assertNotNull(normPlain)
+        assertEquals(EvoStrategyFinder.PLAIN_GENOME, normPlain)
+        assertEquals("evo1:PLAIN", normPlain!!.code())
+
+        // 4) computeSniCutOffsets alignment: 2-label sld.len/2, leading subdomain >= 4, micro-slice avoidance
+        assertEquals(listOf(10 + 3), TlsSniParser.computeSniCutOffsets("example.com", 10))
+        assertEquals(listOf(10 + 4 + 3), TlsSniParser.computeSniCutOffsets("www.youtube.com", 10))
+        val ytCuts = TlsSniParser.computeSniCutOffsets("youtubei.googleapis.com", 10)
+        assertEquals(listOf(12, 24), ytCuts)
+        assertTrue(kotlin.math.abs(ytCuts[1] - ytCuts[0]) >= 2)
+    }
+
+    @Test
+    fun testEncryptedDnsPoisoningDetectionAndAResponseSynthesis() {
+        val q = DnsParser.buildAQuery("www.youtube.com", txId = 0x1A2B)!!
+        val parsed = DnsParser.parseQuestion(q)!!
+        assertEquals("www.youtube.com", parsed.qname)
+        assertEquals(DnsParser.QTYPE_A, parsed.qtype)
+        assertEquals(-1, DnsParser.parseRcode(q)) // query has QR=0
+
+        // Clean public IPv4 A response (multi-IP, with and without EDNS0)
+        val cleanResp = DnsParser.buildAResponse(
+            query = q,
+            qEnd = parsed.qEnd,
+            ips = listOf("142.250.74.110", "142.251.1.190"),
+            ttl = 120,
+            hasEdns = true,
+        )!!
+        assertEquals(0x1A.toByte(), cleanResp[0])
+        assertEquals(0x2B.toByte(), cleanResp[1])
+        assertEquals(0, DnsParser.parseRcode(cleanResp))
+        assertEquals(listOf("142.250.74.110", "142.251.1.190"), DnsParser.parseAAnswers(cleanResp))
+        assertTrue(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(cleanResp))
+
+        // ISP poisoning cases: NXDOMAIN, empty NOERROR, loopback/private stub IPs
+        val nx = DnsParser.buildNxDomain(q, parsed.qEnd, hasEdns = false)
+        assertEquals(3, DnsParser.parseRcode(nx))
+        assertFalse(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(nx))
+
+        val emptyNoErr = DnsParser.buildEmptyNoError(q, parsed.qEnd, hasEdns = false)
+        assertEquals(0, DnsParser.parseRcode(emptyNoErr))
+        assertFalse(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(emptyNoErr))
+
+        val spoof127 = DnsParser.buildAResponse(q, parsed.qEnd, listOf("127.0.0.1"), hasEdns = false)!!
+        assertFalse(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(spoof127))
+
+        val spoofZero = DnsParser.buildAResponse(q, parsed.qEnd, listOf("0.0.0.0"), hasEdns = false)!!
+        assertFalse(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(spoofZero))
+
+        val spoofPriv = DnsParser.buildAResponse(q, parsed.qEnd, listOf("10.0.0.1"), hasEdns = false)!!
+        assertFalse(com.quicbraslet.android.vpn.LocalSocks5Router.isCleanDnsAResponse(spoofPriv))
+
+        // Chunked HTTP/1.1 body decoder for DoH
+        val chunked = "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        assertEquals("Wikipedia", String(com.quicbraslet.android.vpn.LocalSocks5Router.decodeChunkedHttpBody(chunked)!!, Charsets.US_ASCII))
+
+        // Books/forums/trackers list includes 4pda.to and popular RU trackers
+        assertTrue(BrasletConfig.SERVICE_BOOKS_FORUMS.contains("4pda.to"))
+        assertTrue(BrasletConfig.SERVICE_BOOKS_FORUMS.contains("rutor.is"))
+        assertTrue(BrasletConfig.SERVICE_BOOKS_FORUMS.contains("nnmclub.to"))
+        assertTrue(BrasletConfig.SERVICE_BOOKS_FORUMS.contains("kinozal.tv"))
+        assertTrue(DomainRouter.isLocalTcpBypass("4pda.to"))
+        assertTrue(DomainRouter.isLocalTcpBypass("x.com"))
+
+        // TlsClientHelloSplitSocket(useVerSplit = true) splits DoT/DoH ClientHello into 0x0300 + 0x0304
+        val chRec = buildMinimalTlsClientHelloRecord("dns.google")
+        val sink = ByteArrayOutputStream()
+        val fakeSock = object : java.net.Socket() {
+            override fun getOutputStream(): java.io.OutputStream = sink
+        }
+        val splitSock = TelegramWsBridge.TlsClientHelloSplitSocket(fakeSock, useOob = false, sleepMs = 0L, useVerSplit = true)
+        val out = splitSock.getOutputStream()
+        // Write 5-byte header separately from body (mimicking Android Conscrypt)
+        out.write(chRec, 0, 5)
+        out.write(chRec, 5, chRec.size - 5)
+        out.write("TAIL".toByteArray(Charsets.US_ASCII))
+        out.flush()
+        val wire = sink.toByteArray()
+        assertEquals(0x16.toByte(), wire[0])
+        assertEquals(0x03.toByte(), wire[1])
+        assertEquals(0x00.toByte(), wire[2])
+        val r0Len = ((wire[3].toInt() and 0xFF) shl 8) or (wire[4].toInt() and 0xFF)
+        assertTrue(r0Len in 1 until (chRec.size - 5))
+        assertEquals(0x16.toByte(), wire[5 + r0Len])
+        assertEquals(0x03.toByte(), wire[6 + r0Len])
+        assertEquals(0x04.toByte(), wire[7 + r0Len])
+        assertTrue(String(wire, wire.size - 4, 4, Charsets.US_ASCII) == "TAIL")
+    }
+
+    private fun buildMinimalTlsClientHelloBody(host: String, includeEch: Boolean = false): ByteArray {
         val hb = host.toByteArray(Charsets.US_ASCII)
         val sniExt = ByteArrayOutputStream().apply {
             write(0x00); write(0x00) // ext type SNI
@@ -941,6 +1383,11 @@ class BrasletCoreTest {
             write(0x00) // host_name
             write((hb.size ushr 8) and 0xFF); write(hb.size and 0xFF)
             write(hb)
+            if (includeEch) {
+                write(0xFE); write(0x0D) // ext type ECH (0xfe0d)
+                write(0x00); write(0x04) // len 4
+                write(0x00); write(0x00); write(0x00); write(0x00)
+            }
         }.toByteArray()
 
         val body = ByteArrayOutputStream().apply {
@@ -962,8 +1409,56 @@ class BrasletCoreTest {
         }.toByteArray()
     }
 
-    private fun buildMinimalTlsClientHelloRecord(host: String): ByteArray {
-        val ch = buildMinimalTlsClientHelloBody(host)
+    @Test
+    fun testBetaPrereleaseUpdaterChannel() {
+        assertTrue(UpdateManager.compareVersions("2.0.1-beta.1", "2.0.0") > 0)
+        assertTrue(UpdateManager.compareVersions("2.0.1-beta.2", "2.0.1-beta.1") > 0)
+        assertTrue(UpdateManager.compareVersions("2.0.1-beta.10", "2.0.1-beta.2") > 0)
+        assertTrue(UpdateManager.compareVersions("2.0.1", "2.0.1-beta.10") > 0)
+        assertTrue(UpdateManager.compareVersions("2.0.1-beta.1", "2.0.1") < 0)
+        assertEquals(0, UpdateManager.compareVersions("2.0.1-beta.2", "v2.0.1-beta.2"))
+
+        val listJson = """
+            [
+              {
+                "tag_name": "v2.0.2-beta.1",
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                  { "name": "QuicBraslet-android.apk", "browser_download_url": "https://example.com/d.apk", "size": 100 }
+                ]
+              },
+              {
+                "tag_name": "v2.0.1-beta.2",
+                "draft": false,
+                "prerelease": true,
+                "body": "Beta test notes",
+                "assets": [
+                  { "name": "QuicBraslet-android.apk", "browser_download_url": "https://example.com/b2.apk", "size": 200 },
+                  { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt", "size": 64 }
+                ]
+              },
+              {
+                "tag_name": "v2.0.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "Stable",
+                "assets": [
+                  { "name": "QuicBraslet-android.apk", "browser_download_url": "https://example.com/s.apk", "size": 200 }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        assertNull(UpdateManager.parseReleasesListJson(listJson, "2.0.0", includePrerelease = false))
+        val beta = UpdateManager.parseReleasesListJson(listJson, "2.0.0", includePrerelease = true)
+        assertNotNull(beta)
+        assertEquals("2.0.1-beta.2", beta!!.version)
+        assertTrue(beta.isPrerelease)
+    }
+
+    private fun buildMinimalTlsClientHelloRecord(host: String, includeEch: Boolean = false): ByteArray {
+        val ch = buildMinimalTlsClientHelloBody(host, includeEch)
         return byteArrayOf(0x16, 0x03, 0x01, ((ch.size ushr 8) and 0xFF).toByte(), (ch.size and 0xFF).toByte()) + ch
     }
 }

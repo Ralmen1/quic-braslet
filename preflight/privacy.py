@@ -11,7 +11,6 @@ import hashlib
 import os
 import re
 import subprocess
-import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Iterator
@@ -95,10 +94,34 @@ def scan_bytes(
             yield kind
 
 
+def is_forbidden_win_python_member(norm_path: str) -> bool:
+    """Return True if a Windows ZIP archive member is a forbidden Python runtime/bytecode file."""
+    norm = norm_path.replace("\\", "/").lower().strip("/")
+    if not norm:
+        return False
+    parts = PurePosixPath(norm).parts
+    if "_internal" in parts:
+        return True
+    base = parts[-1]
+    if base.endswith((".pyd", ".pyc")):
+        return True
+    if re.fullmatch(r"python.*\.dll", base):
+        return True
+    return False
+
+
 def iter_repo_files(staged: bool = False) -> Iterator[tuple[str, bytes]]:
-    flags = [] if staged else ["--others", "--exclude-standard"]
-    raw = subprocess.check_output(["git", "ls-files", "-z", "--cached", *flags], cwd=ROOT)
-    for name in sorted(set(raw.decode("utf-8").split("\0")) - {""}):
+    cached_raw = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=ROOT)
+    names = set(cached_raw.decode("utf-8").split("\0")) - {""}
+    if not staged:
+        others_raw = subprocess.check_output(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard"], cwd=ROOT
+        )
+        for other in others_raw.decode("utf-8").split("\0"):
+            if not other or other == "rust/target" or other.startswith("rust/target/"):
+                continue
+            names.add(other)
+    for name in sorted(names):
         path = ROOT / name
         if path.is_symlink():
             raise ValueError(f"symlink:{name}")
@@ -136,22 +159,6 @@ def scan_source(
             for kind in scan_bytes(line, binary=False, extra_patterns=extras):
                 issues.append(f"security {name}:{lineno} {kind}")
     return issues
-
-
-def _extract_pyinstaller_src(exe_bytes: bytes) -> Iterator[tuple[str, bytes]]:
-    from PyInstaller.archive.readers import CArchiveReader
-
-    with tempfile.TemporaryDirectory() as tmp:
-        exe_path = Path(tmp) / "bundle.exe"
-        exe_path.write_bytes(exe_bytes)
-        reader = CArchiveReader(str(exe_path))
-        yield "main", reader.extract("main")
-        pyz = reader.open_embedded_archive("PYZ.pyz")
-        modules = [name for name in pyz.toc if name.startswith("src.")]
-        if "src.config" not in modules or "src.engine" not in modules:
-            raise ValueError("incomplete_pyinstaller_bundle")
-        for mod in modules:
-            yield mod, pyz.extract(mod, raw=True)
 
 
 def scan_artifact(path: Path, *, blocklist_path: Path | None = None) -> list[str]:
@@ -194,6 +201,9 @@ def scan_artifact(path: Path, *, blocklist_path: Path | None = None) -> list[str
             if BLOCKED_FILENAMES.search(norm):
                 issues.append(f"security {path.name} blocked_member:{norm}")
                 continue
+            if is_win and is_forbidden_win_python_member(norm):
+                issues.append(f"security {path.name} forbidden_python_member:{exact}")
+                continue
             if info.is_dir():
                 continue
             data = zf.read(info)
@@ -205,14 +215,10 @@ def scan_artifact(path: Path, *, blocklist_path: Path | None = None) -> list[str
                 continue
 
             if is_win and norm == "quicbraslet.exe":
-                try:
-                    for mod_name, mod_bytes in _extract_pyinstaller_src(data):
-                        for kind in scan_bytes(mod_bytes, binary=True, extra_patterns=extras):
-                            issues.append(f"security {path.name} exe:{mod_name} {kind}")
-                except ImportError:
-                    pass
-                except ValueError as exc:
-                    issues.append(f"build {path.name} {exc}")
+                if not data.startswith(b"MZ"):
+                    issues.append(f"build {path.name} invalid_pe_header:{norm}")
+                for kind in scan_bytes(data, binary=True, extra_patterns=extras):
+                    issues.append(f"security {path.name} {norm} {kind}")
             elif not is_win and (re.fullmatch(r"classes\d*\.dex", norm) or norm.endswith((".xml", ".json", ".txt"))):
                 for kind in scan_bytes(data, binary=norm.endswith(".dex"), extra_patterns=extras):
                     issues.append(f"security {path.name} {norm} {kind}")

@@ -223,9 +223,17 @@ class HelperRelayClient(
     }
 
     fun openFlow(fid: String, dstIp: String, dstPort: Int, onRecv: (ByteArray) -> Unit) {
-        if (isClosed) return
+        openFlowChecked(fid, dstIp, dstPort, onRecv)
+    }
+
+    fun openFlowChecked(fid: String, dstIp: String, dstPort: Int, onRecv: (ByteArray) -> Unit): Boolean {
+        if (isClosed) return false
         callbacks[fid] = onRecv
-        sendLine("O $fid $dstIp $dstPort")
+        if (!sendLine("O $fid $dstIp $dstPort")) {
+            callbacks.remove(fid)
+            return false
+        }
+        return true
     }
 
     fun send(fid: String, data: ByteArray, length: Int = data.size) {

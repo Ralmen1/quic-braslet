@@ -24,7 +24,7 @@ Only the initial 5-16 KB handshake traverses a lightweight helper server while b
 
 ## Core Technique: RFC 9000 QUIC Connection Migration (QUICstep / Stork)
 
-Recent 2025-2026 networking research introduced a new class of lightweight circumvention without full VPN tunneling: **QUICstep** (Princeton University, PoPETs 2026) and **Stork** ([arXiv:2610.06179](https://arxiv.org/abs/2610.06179)). **QuicBraslet** brings this design from academic prototypes into a daily-driver desktop and mobile app written from scratch in Python and Kotlin (not a fork or GUI wrapper around `winws`/Zapret).
+Recent 2025-2026 networking research introduced a new class of lightweight circumvention without full VPN tunneling: **QUICstep** (Princeton University, PoPETs 2026) and **Stork** ([arXiv:2610.06179](https://arxiv.org/abs/2610.06179)). **QuicBraslet v2.0.0** brings this design into a native daily-driver desktop and mobile app written from scratch in **Rust** (Windows) and **Kotlin** (Android) — not a fork or GUI wrapper around `winws`/Zapret.
 
 Whereas a traditional VPN routes **100% of your traffic** through a remote server (throttling bandwidth, adding gaming ping, overloading VPS capacity, and breaking local banking/government services), **QuicBraslet decouples the handshake from the bulk transfer:**
 
@@ -34,8 +34,10 @@ Whereas a traditional VPN routes **100% of your traffic** through a remote serve
 
 In the same client, QuicBraslet also includes:
 - **Zero-MITM TCP bridge** for IP geo-blocked services (ChatGPT, Claude, Gemini, Grok, Perplexity, Cursor, DeepL, Spotify, Notion, etc.).
-- **Zero-server Local mode** on Windows (WinDivert + RFC 7323 PAWS fake + SNI split + Discord Voice decoy) and non-root Android (adaptive 6-strategy engine with per-domain caching and network-change invalidation).
-- **Transparent zero-VPS Telegram bypass** (no proxy setup inside Telegram): direct IPv6 DC -> Cloudflare IPv6 WSS -> IPv4 WSS with TLS ClientHello split.
+- **Zero-server Local mode** on Windows (native Rust + WinDivert + `SPLIT_0300_0304` + `Evo-Engine` + `StallBreak` + Discord Voice decoy) and non-root Android (adaptive 8-strategy engine + `Evo-Engine`).
+- **4-layer auto-encrypted DNS (DoT/DoH with `SPLIT_0300_0304` + DNS-over-TCP:53 + helper DNS):** automatically bypasses ISP UDP:53 DNS blocking and poisoning.
+- **DNS-Ignition (`q.rutrakcer.com`):** fallback QUIC ignition over DNS when direct UDP to the helper is blocked.
+- **Transparent zero-VPS Telegram bypass** (no proxy setup inside Telegram): direct IPv6/IPv4 DC with post-SYN validation -> Cloudflare WSS with TLS ClientHello split.
 
 ---
 
@@ -92,11 +94,11 @@ Real wire measurements captured with stock Google Chrome (HTTP/3, RFC 9000) thro
   <img src="docs/preview_console.png" alt="Structured event console with filters" width="210" />
 </p>
 
-- **Unified minimal interface** across Windows (PyQt6) and native Android (Kotlin): Dark & Light themes, customizable continuous-orbit power ring (5 palettes, 1-6 px stroke, orbit period, glow, OS Reduce Motion support).
+- **Unified minimal interface** across Windows (native **Rust + WebView2**, `~1.7 MB` portable zip, zero Python runtime) and native Android (Kotlin, `~1.6 MB` APK): Dark & Light themes, customizable continuous-orbit power ring (5 palettes, 1-6 px stroke, orbit period, glow, OS Reduce Motion support).
 - **Multi-profile servers (v2):** Built-in SPKI-pinned community EU helper + arbitrary self-hosted VPS profiles, cancellable connection probe with live RTT, safe rollback on switch failure, OS-encrypted tokens (**Windows DPAPI** / **Android Keystore AES-256-GCM**).
 - **Real-time telemetry & console:** Live 30-second dual-series speed/volume chart, searchable structured console with 5 category filters and automatic secret redaction before buffering.
-- **Quick controls:** Compact Windows system tray popup and push-updated Android home screen widget (zero background polling).
-- **Verifiable builds & updates:** Open-source MIT code built transparently in GitHub Actions; in-app updater enforces `SHA256SUMS.txt` verification on both platforms.
+- **Quick controls:** Windows system tray, Android home screen widget, and Quick Settings tile.
+- **Verifiable builds & Beta opt-in channel:** Open-source MIT code built transparently in GitHub Actions; in-app updater enforces `SHA256SUMS.txt` verification on both platforms. Users can opt into **Beta pre-release updates** in `Settings -> About`.
 
 <p align="center">
   <img src="docs/preview_tray.png" alt="Windows system tray popup" width="260" />
@@ -156,24 +158,19 @@ Then open **Settings -> Servers -> `+`** in the app, enter `YOUR_IP:8443` and to
 
 ## Build From Source & Automated Tests
 
-### Windows (Python 3.11+)
+### Windows (Rust 1.85+ / MSVC)
 ```powershell
 git clone https://github.com/Ralmen1/quic-braslet.git
 cd quic-braslet
-pip install -r requirements.txt
 python scripts/fetch_windivert.py
 
-# Core engine & Swiss Minimal 2.0 UI test suites
-python tests/test_suite.py
-python tests/test_ui_swiss.py
+# Native Rust engine & updater tests
+cd rust
+cargo test
 
-# Run from source (Administrator required for WinDivert)
-python main.py
-```
-
-Build portable executable:
-```powershell
-python scripts/build_exe.py
+# Build portable QuicBraslet-windows-x64.zip (~1.7 MB)
+cd ..
+python scripts/package_windows.py --build --no-fetch
 ```
 
 ### Android (JDK 17 + Android SDK 35)
@@ -193,4 +190,4 @@ cd android
 - `QuicBraslet` source code: [MIT License](LICENSE).
 - [WinDivert 2.2.2](https://github.com/basil00/WinDivert): dual-licensed GNU LGPLv3 / GPLv2 (fetched with SHA-256 verification via `scripts/fetch_windivert.py`).
 - [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel): MIT License (fetched with SHA-256 verification via `scripts/fetch_android_deps.py`).
-- [PyQt6](https://www.riverbankcomputing.com/software/pyqt/): GNU GPLv3 (used in the Windows desktop UI).
+- [wry / tao](https://github.com/tauri-apps/wry): Apache-2.0 / MIT (used in the native Windows WebView2 UI).

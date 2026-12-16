@@ -37,7 +37,7 @@ data class ServerProfile(
             if (msk == eu) return false
         }
         val t = token.trim()
-        return t.length >= 8 && t.none { it.isWhitespace() }
+        return t.length >= 8 && BrasletConfig.isValidTokenChars(t)
     }
 
     fun effectiveSpkiPins(): List<String> {
@@ -58,7 +58,7 @@ data class ServerProfile(
         val tok = token.trim()
         val ep = DomainRouter.parseEndpoint(eu)
             ?: throw IllegalArgumentException("Некорректный адрес сервера.")
-        require(tok.length >= 8 && tok.none { it.isWhitespace() }) { "Токен должен быть не короче 8 символов без пробелов." }
+        require(tok.length >= 8 && BrasletConfig.isValidTokenChars(tok)) { "Токен должен быть не короче 8 символов без пробелов." }
         val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20") }
         val parts = ArrayList<String>(7)
         parts.add("eu=${enc("${ep.first}:${ep.second}")}")
@@ -111,6 +111,7 @@ data class BrasletConfig(
     val extraDomains: List<String> = emptyList(),
     val routeAllApps: Boolean = false,
     val debugMode: Boolean = false,
+    val betaUpdates: Boolean = false,
     val theme: String = THEME_DARK,
     // v2 multi-profile & Swiss Minimal 2.0 UI settings
     val configVersion: Int = CONFIG_VERSION,
@@ -126,7 +127,27 @@ data class BrasletConfig(
     val notifyConnect: Boolean = true,
     val notifyDisconnect: Boolean = true,
     val notifyModeChange: Boolean = true,
+    // v2.0.0 Evo-Engine, DNS-Ignition & Cloudflare Geo-Sticky settings
+    val evoRecipes: Map<String, String> = emptyMap(),
+    val dnsIgnitionEnabled: Boolean = true,
+    val cfGeoStickyEnabled: Boolean = true,
 ) {
+    fun withEvoRecipe(key: String, code: String): BrasletConfig {
+        val cleanKey = key.trim().lowercase(Locale.ROOT)
+        if (cleanKey.isEmpty()) return this
+        val next = LinkedHashMap(evoRecipes)
+        val cleanCode = code.trim()
+        if (cleanCode.isEmpty()) next.remove(cleanKey) else next[cleanKey] = cleanCode
+        return copy(evoRecipes = next)
+    }
+
+    fun resolveEvoRecipe(family: String, networkKey: String? = null): String? {
+        val fam = family.trim().lowercase(Locale.ROOT)
+        if (!networkKey.isNullOrBlank()) {
+            evoRecipes["${networkKey.trim().lowercase(Locale.ROOT)}:$fam"]?.let { return it }
+        }
+        return evoRecipes[fam]
+    }
     fun activeProfile(): ServerProfile {
         return profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull() ?: makeBuiltinEuProfile()
     }
@@ -266,7 +287,7 @@ data class BrasletConfig(
 
     fun hasOnlineServer(): Boolean {
         val t = token.trim()
-        return DomainRouter.parseEndpoint(euEndpoint) != null && t.length >= 8 && t.none { it.isWhitespace() }
+        return DomainRouter.parseEndpoint(euEndpoint) != null && t.length >= 8 && isValidTokenChars(t)
     }
 
     fun isUsingPublicHelper(): Boolean {
@@ -342,6 +363,9 @@ data class BrasletConfig(
         private val URI_TOKEN_REGEX = Regex("([?&]token=)([^&\\s]+)", RegexOption.IGNORE_CASE)
         private val SPKI_PIN_REGEX = Regex("^[0-9a-f]{64}$")
         const val PROFILE_URI_SCHEME = "quicbraslet"
+
+        fun isValidTokenChars(tok: String): Boolean =
+            tok.none { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
 
         fun isValidSpkiPin(raw: String): Boolean {
             val clean = raw.trim().lowercase().replace(":", "")
@@ -444,7 +468,7 @@ data class BrasletConfig(
             }
             if (effective.length < 8) {
                 errs["token"] = "Токен должен быть не короче 8 символов."
-            } else if (effective.any { it.isWhitespace() }) {
+            } else if (!isValidTokenChars(effective)) {
                 errs["token"] = "Токен не должен содержать пробелы."
             }
             return errs
@@ -527,7 +551,7 @@ data class BrasletConfig(
 
             val ep = DomainRouter.parseEndpoint(eu)
                 ?: return null to "В ссылке некорректный адрес сервера (eu)."
-            if (tok.length < 8 || tok.any { it.isWhitespace() }) {
+            if (tok.length < 8 || !isValidTokenChars(tok)) {
                 return null to "В ссылке некорректный токен (минимум 8 символов без пробелов)."
             }
             if (pin.isNotEmpty() && !isValidSpkiPin(pin)) {
@@ -686,6 +710,63 @@ data class BrasletConfig(
             return out
         }
 
+        fun serializeStringMap(map: Map<String, String>): String {
+            if (map.isEmpty()) return "{}"
+            val sb = StringBuilder("{")
+            var first = true
+            for ((k, v) in map) {
+                if (k.isBlank() || v.isBlank()) continue
+                if (!first) sb.append(',')
+                first = false
+                sb.append('"').append(jsonEsc(k)).append("\":\"").append(jsonEsc(v)).append('"')
+            }
+            sb.append('}')
+            return sb.toString()
+        }
+
+        fun parseStringMap(json: String): Map<String, String> {
+            val trimmed = json.trim()
+            if (trimmed.isEmpty() || trimmed == "{}" || !trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+                return emptyMap()
+            }
+            val out = LinkedHashMap<String, String>()
+            var pos = 1
+            val n = trimmed.length - 1
+            fun readQuoted(): String? {
+                while (pos < n && trimmed[pos].isWhitespace()) pos++
+                if (pos >= n || trimmed[pos] != '"') return null
+                pos++
+                val sb = StringBuilder()
+                while (pos < n) {
+                    val c = trimmed[pos++]
+                    if (c == '\\' && pos < n) {
+                        when (val esc = trimmed[pos++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            else -> sb.append(esc)
+                        }
+                    } else if (c == '"') {
+                        return sb.toString()
+                    } else {
+                        sb.append(c)
+                    }
+                }
+                return null
+            }
+            while (pos < n) {
+                while (pos < n && (trimmed[pos].isWhitespace() || trimmed[pos] == ',')) pos++
+                if (pos >= n) break
+                val k = readQuoted() ?: break
+                while (pos < n && (trimmed[pos].isWhitespace() || trimmed[pos] == ':')) pos++
+                val v = readQuoted() ?: break
+                if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+            }
+            return out
+        }
+
         private fun jsonEsc(s: String): String {
             val sb = StringBuilder(s.length + 8)
             for (c in s) {
@@ -799,7 +880,10 @@ data class BrasletConfig(
             "discord.com", "discord.gg", "discordapp.com", "discordapp.net"
         )
         val SERVICE_BOOKS_FORUMS = listOf(
-            "flibusta.is", "ntc.party", "rutor.info", "rutracker.org", "rutracker.cc", "rutracker.wiki", "nyaa.si"
+            "flibusta.is", "ntc.party", "rutor.info", "rutor.is",
+            "rutracker.org", "rutracker.cc", "rutracker.wiki",
+            "nnmclub.to", "nnm-club.me", "kinozal.tv", "kinozal.me",
+            "rustorka.com", "tapochek.net", "4pda.to", "nyaa.si"
         )
         val SERVICE_SUPERCELL = listOf(
             "brawlstarsgame.com", "supercell.com", "supercell.net", "supercellid.com",
@@ -848,6 +932,9 @@ data class BrasletConfig(
             }
 
             val ringColor = p.getString("ring_color", "emerald") ?: "emerald"
+            val evoRecipes = parseStringMap(p.getString("evo_recipes", "{}") ?: "{}")
+            val dnsIgnitionEnabled = p.getBoolean("dns_ignition_enabled", true)
+            val cfGeoStickyEnabled = p.getBoolean("cf_geo_sticky_enabled", true)
             val cfg = BrasletConfig(
                 mode = if (mode == MODE_ONLINE) MODE_ONLINE else MODE_LOCAL,
                 enableChatGpt = p.getBoolean("enable_chatgpt", true),
@@ -859,6 +946,7 @@ data class BrasletConfig(
                 enableSupercell = p.getBoolean("enable_supercell", false),
                 extraDomains = extra,
                 debugMode = p.getBoolean("debug_mode", false),
+                betaUpdates = p.getBoolean("beta_updates", false),
                 theme = theme,
                 configVersion = CONFIG_VERSION,
                 profiles = profiles,
@@ -873,6 +961,9 @@ data class BrasletConfig(
                 notifyConnect = p.getBoolean("notify_connect", true),
                 notifyDisconnect = p.getBoolean("notify_disconnect", true),
                 notifyModeChange = p.getBoolean("notify_mode_change", true),
+                evoRecipes = evoRecipes,
+                dnsIgnitionEnabled = dnsIgnitionEnabled,
+                cfGeoStickyEnabled = cfGeoStickyEnabled,
             ).withSelectedProfile(activeId)
 
             if (needMigrationSave) {
@@ -903,6 +994,7 @@ data class BrasletConfig(
                 .putBoolean("enable_supercell", synced.enableSupercell)
                 .putString("extra_domains", synced.extraDomains.joinToString(", "))
                 .putBoolean("debug_mode", synced.debugMode)
+                .putBoolean("beta_updates", synced.betaUpdates)
                 .putString("theme", synced.theme)
                 .putString("ring_color", synced.ringColor)
                 .putInt("ring_width", synced.ringWidth.coerceIn(1, 6))
@@ -914,6 +1006,9 @@ data class BrasletConfig(
                 .putBoolean("notify_connect", synced.notifyConnect)
                 .putBoolean("notify_disconnect", synced.notifyDisconnect)
                 .putBoolean("notify_mode_change", synced.notifyModeChange)
+                .putString("evo_recipes", serializeStringMap(synced.evoRecipes))
+                .putBoolean("dns_ignition_enabled", synced.dnsIgnitionEnabled)
+                .putBoolean("cf_geo_sticky_enabled", synced.cfGeoStickyEnabled)
                 .apply()
         }
     }
@@ -980,6 +1075,43 @@ object DomainRouter {
     val META_NO_OOB_SUFFIXES = listOf(
         "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "facebook.net",
         "fbsbx.com", "threads.net", "whatsapp.com", "whatsapp.net", "meta.com"
+    )
+
+    const val DNS_IGNITION_ZONE = "q.rutrakcer.com"
+
+    val ANYCAST_REHOME_MAP: Map<String, List<String>> = mapOf(
+        "claude.ai" to listOf("104.18.32.47", "172.66.0.243"),
+        "api.openai.com" to listOf("172.66.0.243", "162.159.140.245", "104.18.32.47"),
+        "auth.openai.com" to listOf("172.66.0.243", "162.159.140.245", "104.18.32.47"),
+        "platform.openai.com" to listOf("172.66.0.243", "162.159.140.245", "104.18.32.47"),
+    )
+
+    val CF_GEO_STICKY_EXEMPT_DOMAINS = setOf(
+        "claude.ai", "api.openai.com", "auth.openai.com", "platform.openai.com"
+    )
+
+    val CF_GEO_STICKY_H3_HOSTS = setOf(
+        "claude.ai",
+        "api.openai.com",
+        "auth.openai.com",
+        "platform.openai.com",
+        "www.cloudflare.com",
+    )
+
+    val STUN_EXCLUSION_PREFIXES = listOf("stun.", "turn.")
+
+    val STUN_EXCLUSION_HOSTS = listOf(
+        "g.whatsapp.net",
+        "stun.l.google.com",
+        "stun1.l.google.com",
+        "stun2.l.google.com",
+        "stun3.l.google.com",
+        "stun4.l.google.com",
+        "stun.services.mozilla.com",
+        "global.stun.twilio.com",
+        "stun.whatsapp.com",
+        "turn.whatsapp.com",
+        "relay.web.whatsapp.com",
     )
 
     // Russian bank, government & marketplace apps excluded from VpnService automatically
@@ -1085,7 +1217,41 @@ object DomainRouter {
             domainMatches(h, listOf("googlevideo.com", "xn--ngstr-lra8j.com"))
     }
 
-    fun isForceRelayOnly(host: String): Boolean = domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+    fun isDnsIgnitionDomain(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        return h == DNS_IGNITION_ZONE || h.endsWith(".$DNS_IGNITION_ZONE")
+    }
+
+    fun isStunOrTurnHost(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty()) return false
+        for (p in STUN_EXCLUSION_PREFIXES) {
+            if (h.startsWith(p) || h.contains(".$p")) return true
+        }
+        return domainMatches(h, STUN_EXCLUSION_HOSTS)
+    }
+
+    fun anycastRehomeIps(host: String): List<String> {
+        val h = host.lowercase().trimEnd('.')
+        return ANYCAST_REHOME_MAP[h] ?: emptyList()
+    }
+
+    fun isGeoStickyExempt(host: String, cfGeoStickyEnabled: Boolean): Boolean {
+        if (!cfGeoStickyEnabled) return false
+        val h = host.lowercase().trimEnd('.')
+        return h in CF_GEO_STICKY_EXEMPT_DOMAINS
+    }
+
+    fun isCfGeoStickyH3Host(host: String, cfGeoStickyEnabled: Boolean): Boolean {
+        if (!cfGeoStickyEnabled) return false
+        val h = host.lowercase().trimEnd('.')
+        return h in CF_GEO_STICKY_H3_HOSTS
+    }
+
+    fun isForceRelayOnly(host: String, cfGeoStickyEnabled: Boolean = false): Boolean {
+        if (isGeoStickyExempt(host, cfGeoStickyEnabled)) return false
+        return domainMatches(host, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+    }
 
     /** Match official Telegram Messenger IPv4 datacenter CIDRs (excluding HTTPS-only web hosts telegra.ph & t.me/telegram.org). */
     fun isTelegramDcIp(ip: String): Boolean {

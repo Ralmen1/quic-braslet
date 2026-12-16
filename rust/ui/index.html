@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru" data-theme="dark" data-accent="emerald">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>QUIC-Браслет</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- Top Header -->
+    <header class="hdr">
+      <div class="hdr-left">
+        <span class="app-title">QUIC-Браслет</span>
+        <span id="dev-badge" class="dev-badge hidden">DEV</span>
+      </div>
+      <div class="hdr-actions">
+        <button id="btn-theme" class="icon-box" type="button" title="Сменить тему" aria-label="Сменить тему"></button>
+        <button id="btn-console" class="icon-box" type="button" title="Консоль" aria-label="Открыть консоль"></button>
+        <button id="btn-settings" class="icon-box" type="button" title="Настройки" aria-label="Открыть настройки"></button>
+      </div>
+    </header>
+
+    <!-- Compact Update Banner -->
+    <div id="update-banner" class="update-banner hidden">
+      <span id="lbl-update" class="update-label">Доступна новая версия</span>
+      <button id="btn-upd-now" class="btn-upd-now" type="button">Обновить</button>
+    </div>
+
+    <div class="flex-spacer"></div>
+
+    <!-- Status Pill -->
+    <button id="btn-status-pill" class="status-pill" type="button" aria-label="Выбрать сервер">
+      <span id="status-dot" class="status-dot"></span>
+      <span id="status-text" class="status-text">Отключено | Локально</span>
+      <span id="status-chev" class="status-chev"></span>
+    </button>
+
+    <!-- Hero Power Ring -->
+    <div class="ring-row">
+      <button id="btn-power" class="power-ring-btn" type="button" aria-label="Кнопка подключения QUIC-Браслет">
+        <div id="ring-glow-bg" class="ring-glow-bg"></div>
+        <svg class="ring-svg" viewBox="0 0 206 206" width="206" height="206" aria-hidden="true">
+          <defs>
+            <radialGradient id="dotHaloGrad" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="currentColor" stop-opacity="0.72" />
+              <stop offset="100%" stop-color="currentColor" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <circle class="ring-backdrop" cx="103" cy="103" r="87" />
+          <circle class="ring-inner" cx="103" cy="103" r="74.4" />
+          <circle id="ring-stroke" class="ring-stroke" cx="103" cy="103" r="87" />
+          <g id="ring-orbit-group" class="ring-orbit-group hidden">
+            <circle id="ring-dot-halo" class="ring-dot-halo" cx="103" cy="16" r="13.5" fill="url(#dotHaloGrad)" />
+            <circle id="ring-dot" class="ring-dot" cx="103" cy="16" r="4.6" />
+          </g>
+          <g id="ring-power-glyph" class="ring-power-glyph">
+            <path d="M 88.2 87.2 A 21 21 0 1 0 117.8 87.2" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" />
+            <line x1="103" y1="77" x2="103" y2="99" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" />
+          </g>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Session Timer -->
+    <div id="lbl-timer" class="session-timer">00:00:00</div>
+
+    <div class="flex-spacer"></div>
+
+    <!-- Mode Switcher -->
+    <div id="mode-switch" class="mode-switch" role="tablist" aria-label="Режим работы">
+      <div id="mode-pill" class="mode-pill"></div>
+      <button id="btn-mode-local" class="mode-btn active" type="button" role="tab" aria-selected="true">Локальный</button>
+      <button id="btn-mode-online" class="mode-btn" type="button" role="tab" aria-selected="false">Онлайн</button>
+    </div>
+
+    <!-- Bottom Metrics Row -->
+    <button id="btn-metrics" class="metrics-row" type="button" aria-label="Открыть статистику сеанса">
+      <span id="lbl-rx" class="metric-cell mono">&#8595; -</span>
+      <span class="metric-div"></span>
+      <span id="lbl-tx" class="metric-cell mono">&#8593; -</span>
+      <span class="metric-div"></span>
+      <span class="metric-cell metric-lat">
+        <span id="ico-bars" class="ico-inline"></span>
+        <span id="lbl-lat" class="mono">-</span>
+        <span id="ico-up" class="ico-inline"></span>
+      </span>
+    </button>
+
+    <button id="btn-stats-compact" class="stats-compact hidden" type="button">
+      <span>Диагностика</span>
+      <span id="ico-up-compact" class="ico-inline"></span>
+    </button>
+
+    <!-- Bottom Sheet Overlay -->
+    <div id="sheet-overlay" class="sheet-overlay hidden" aria-hidden="true">
+      <div id="sheet-backdrop" class="sheet-backdrop"></div>
+      <section id="sheet-card" class="sheet-card" role="dialog" aria-modal="true">
+        <div class="sheet-hdr">
+          <button id="sheet-back" class="icon-box sm" type="button" aria-label="Назад"></button>
+          <h2 id="sheet-title" class="sheet-title">Настройки</h2>
+          <button id="sheet-close" class="icon-box sm" type="button" aria-label="Закрыть"></button>
+        </div>
+        <div id="sheet-body" class="sheet-body"></div>
+      </section>
+    </div>
+
+    <!-- Modal Dialog Overlay (QR / Confirm / Update Progress) -->
+    <div id="modal-overlay" class="modal-overlay hidden" aria-hidden="true">
+      <div id="modal-backdrop" class="modal-backdrop"></div>
+      <div id="modal-card" class="modal-card" role="alertdialog" aria-modal="true"></div>
+    </div>
+
+    <!-- Top Toast Pill -->
+    <div id="toast-overlay" class="toast-overlay hidden" role="status" aria-live="polite">
+      <span id="toast-ico" class="toast-ico"></span>
+      <span id="toast-text" class="toast-text"></span>
+      <button id="toast-close" class="toast-close" type="button" aria-label="Закрыть уведомление"></button>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

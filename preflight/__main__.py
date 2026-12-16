@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -76,17 +78,32 @@ def cmd_auto() -> int:
         else:
             print("[PASS] build      windivert_sha256         cached WinDivert verified")
 
-    for layer, script in (
-        ("core", "tests/test_suite.py"),
-        ("ui", "tests/test_ui_swiss.py"),
-        ("contract", "tests/test_preflight.py"),
-    ):
-        res = subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT)
+    manifest = ROOT / "rust" / "Cargo.toml"
+    if manifest.is_file():
+        rust_env = os.environ.copy()
+        if os.name == "nt":
+            rust_env["__COMPAT_LAYER"] = "RunAsInvoker"
+        rust_cmd = (
+            ["rustup", "run", "1.98.1-x86_64-pc-windows-msvc", "cargo", "test", "--manifest-path", str(manifest)]
+            if os.name == "nt" and shutil.which("rustup")
+            else ["cargo", "test", "--manifest-path", str(manifest)]
+        )
+        res = subprocess.run(rust_cmd, cwd=ROOT, env=rust_env)
         if res.returncode != 0:
-            print(f"[BLOCK] {layer:10s} {script}")
-            failures.append(layer)
+            print("[BLOCK] rust       cargo_test               rust/Cargo.toml")
+            failures.append("rust")
         else:
-            print(f"[PASS] {layer:10s} {script:24s} OK")
+            print("[PASS] rust       cargo_test               rust/Cargo.toml OK")
+
+    res = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_preflight.py", "tests/test_suite.py"],
+        cwd=ROOT,
+    )
+    if res.returncode != 0:
+        print("[BLOCK] tests      pytest                   tests/test_preflight.py tests/test_suite.py")
+        failures.append("tests")
+    else:
+        print("[PASS] tests      pytest                   test_preflight + test_suite OK")
 
     if failures:
         print(f"VERDICT: PREFLIGHT AUTO BLOCKED ({', '.join(failures)})")
@@ -99,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m preflight", description="QuicBraslet preflight verification")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("auto", help="Run syntax, privacy, WinDivert SHA-256, core, UI & cross-platform invariant tests")
+    sub.add_parser("auto", help="Run syntax, privacy, WinDivert SHA-256, Rust cargo test & cross-platform pytest suite")
 
     p_src = sub.add_parser("source", help="Scan repo tracked or staged files for secrets & forbidden artifacts")
     p_src.add_argument("--staged", action="store_true", help="Scan git staged index only")

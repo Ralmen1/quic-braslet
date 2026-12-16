@@ -103,6 +103,20 @@ object TelegramWsBridge {
         loggedDirectV6 = false
     }
 
+    /** Reads one follow-up chunk from the client (e.g. MTProto req_pq after the 64-byte header) with a short timeout. */
+    internal fun readFollowUpChunk(cli: Socket, cliIn: InputStream, timeoutMs: Int): ByteArray? {
+        return try {
+            cli.soTimeout = timeoutMs
+            val buf = ByteArray(16384)
+            val n = cliIn.read(buf)
+            if (n > 0) buf.copyOf(n) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { cli.soTimeout = 0 } catch (_: Exception) {}
+        }
+    }
+
     private fun isDeadCfIp(ip: String): Boolean {
         val until = deadCfIps[ip] ?: return false
         if (System.currentTimeMillis() < until) return true
@@ -338,11 +352,21 @@ object TelegramWsBridge {
         protectSocket: (Socket) -> Boolean,
         cid: Int,
         dbg: Boolean,
+        preRead: ByteArray? = null,
     ): Boolean {
         val t0 = System.currentTimeMillis()
         cli.soTimeout = 6000
         val initBuf = ByteArray(64)
         var got = 0
+        val preExtraInit: ByteArray? = if (preRead != null && preRead.isNotEmpty()) {
+            val take = minOf(64, preRead.size)
+            System.arraycopy(preRead, 0, initBuf, 0, take)
+            got = take
+            if (preRead.size > 64) preRead.copyOfRange(64, preRead.size) else null
+        } else {
+            null
+        }
+        var preExtra: ByteArray? = preExtraInit
         try {
             while (got < 64) {
                 val r = cliIn.read(initBuf, got, 64 - got)
@@ -370,71 +394,98 @@ object TelegramWsBridge {
             if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] Not direct Obf2 ($dstHost:$dstPort b0=0x${Integer.toHexString(initBuf[0].toInt() and 0xFF)})")
             return false
         }
+        // Telegram DC never replies to the bare 64-byte Obfuscated2 header: make sure the first real MTProto
+        // request (req_pq) is in hand before probing the direct IPv6 path, otherwise every probe would time out.
+        if (preExtra == null || preExtra.isEmpty()) {
+            preExtra = readFollowUpChunk(cli, cliIn, 1500)
+        }
 
-        // Tier 1: Direct official Telegram IPv6 DC (0 third-party relays, full speed)
+        // Tier 1: Direct official Telegram IPv6 DC (0 third-party relays, full speed) with post-SYN probe!
         val now = System.currentTimeMillis()
         if (!dstHost.contains(":") && now >= ipv6DcBlockedUntilMs) {
             val v6Ip = DC_IPV6_MAP[obf.dcId] ?: DC_IPV6_MAP[2]!!
             val v6Sock = openDirectIpv6Dc(v6Ip, protectSocket, cid, dbg)
             if (v6Sock != null) {
+                var v6Alive = false
                 try {
                     val upIn = v6Sock.getInputStream()
                     val upOut = v6Sock.getOutputStream()
                     upOut.write(initBuf, 0, 64)
-                    upOut.flush()
-                    RuntimeStats.totalTxBytes.addAndGet(64L)
-                    if (!loggedDirectV6) {
-                        loggedDirectV6 = true
-                        RuntimeStats.log("[TELEGRAM] DC${obf.dcId} -> прямой IPv6 (0 серверов)")
-                    }
-                    if (dbg) {
-                        RuntimeStats.debug("[DEV-TGWS#$cid] DIRECT-V6 DC${obf.dcId} ($dstHost:$dstPort) -> [$v6Ip]:443 (${System.currentTimeMillis() - t0}ms)")
-                    }
-                    try {
-                        v6Sock.sendBufferSize = 512 * 1024
-                        v6Sock.receiveBufferSize = 512 * 1024
-                        cli.sendBufferSize = 512 * 1024
-                        cli.receiveBufferSize = 512 * 1024
-                    } catch (_: Exception) {}
                     var txBytes = 64L
-                    var rxBytes = 0L
-                    val rxThread = Thread({
-                        val rbuf = ByteArray(131072)
+                    if (preExtra != null && preExtra.isNotEmpty()) {
+                        upOut.write(preExtra)
+                        txBytes += preExtra.size
+                    }
+                    upOut.flush()
+                    RuntimeStats.totalTxBytes.addAndGet(txBytes)
+
+                    // Probe first reply from IPv6 DC so post-SYN DPI drops (Beeline/MTS/TSPU) immediately fall through to WSS!
+                    v6Sock.soTimeout = 1800
+                    val firstRxBuf = ByteArray(16384)
+                    val firstRx = try { upIn.read(firstRxBuf) } catch (_: Exception) { -1 }
+                    if (firstRx > 0) {
+                        v6Alive = true
+                        v6Sock.soTimeout = 0
+                        cliOut.write(firstRxBuf, 0, firstRx)
+                        cliOut.flush()
+                        var rxBytes = firstRx.toLong()
+                        RuntimeStats.totalRxBytes.addAndGet(rxBytes)
+                        if (!loggedDirectV6) {
+                            loggedDirectV6 = true
+                            RuntimeStats.log("[TELEGRAM] DC${obf.dcId} -> прямой IPv6 (0 серверов)")
+                        }
+                        if (dbg) {
+                            RuntimeStats.debug("[DEV-TGWS#$cid] DIRECT-V6 DC${obf.dcId} ($dstHost:$dstPort) -> [$v6Ip]:443 (${System.currentTimeMillis() - t0}ms)")
+                        }
+                        try {
+                            v6Sock.sendBufferSize = 512 * 1024
+                            v6Sock.receiveBufferSize = 512 * 1024
+                            cli.sendBufferSize = 512 * 1024
+                            cli.receiveBufferSize = 512 * 1024
+                        } catch (_: Exception) {}
+                        val rxThread = Thread({
+                            val rbuf = ByteArray(131072)
+                            try {
+                                while (!v6Sock.isClosed && !cli.isClosed) {
+                                    val n = upIn.read(rbuf)
+                                    if (n <= 0) break
+                                    cliOut.write(rbuf, 0, n)
+                                    cliOut.flush()
+                                    rxBytes += n
+                                    RuntimeStats.totalRxBytes.addAndGet(n.toLong())
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                try { cli.shutdownOutput() } catch (_: Exception) {}
+                            }
+                        }, "tgv6-rx-$cid").apply { isDaemon = true }
+                        rxThread.start()
+                        val tbuf = ByteArray(131072)
                         try {
                             while (!v6Sock.isClosed && !cli.isClosed) {
-                                val n = upIn.read(rbuf)
+                                val n = cliIn.read(tbuf)
                                 if (n <= 0) break
-                                cliOut.write(rbuf, 0, n)
-                                cliOut.flush()
-                                rxBytes += n
-                                RuntimeStats.totalRxBytes.addAndGet(n.toLong())
+                                upOut.write(tbuf, 0, n)
+                                upOut.flush()
+                                txBytes += n
+                                RuntimeStats.totalTxBytes.addAndGet(n.toLong())
                             }
                         } catch (_: Exception) {
                         } finally {
-                            try { cli.shutdownOutput() } catch (_: Exception) {}
+                            try { v6Sock.shutdownOutput() } catch (_: Exception) {}
                         }
-                    }, "tgv6-rx-$cid").apply { isDaemon = true }
-                    rxThread.start()
-                    val tbuf = ByteArray(131072)
-                    try {
-                        while (!v6Sock.isClosed && !cli.isClosed) {
-                            val n = cliIn.read(tbuf)
-                            if (n <= 0) break
-                            upOut.write(tbuf, 0, n)
-                            upOut.flush()
-                            txBytes += n
-                            RuntimeStats.totalTxBytes.addAndGet(n.toLong())
+                        try { rxThread.join(2000) } catch (_: Exception) {}
+                        if (dbg) {
+                            val dur = System.currentTimeMillis() - t0
+                            RuntimeStats.debug("[DEV-TGWS#$cid] END DIRECT-V6 DC${obf.dcId} tx=${txBytes}B rx=${rxBytes}B dur=${dur}ms")
                         }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { v6Sock.shutdownOutput() } catch (_: Exception) {}
+                        return true
+                    } else {
+                        ipv6DcBlockedUntilMs = System.currentTimeMillis() + 300_000L
+                        if (dbg) RuntimeStats.debug("[DEV-TGWS#$cid] V6-DC post-SYN drop [$v6Ip]:443 -> fallback WSS")
                     }
-                    try { rxThread.join(2000) } catch (_: Exception) {}
-                    if (dbg) {
-                        val dur = System.currentTimeMillis() - t0
-                        RuntimeStats.debug("[DEV-TGWS#$cid] END DIRECT-V6 DC${obf.dcId} tx=${txBytes}B rx=${rxBytes}B dur=${dur}ms")
-                    }
-                    return true
+                } catch (_: Exception) {
+                    if (!v6Alive) ipv6DcBlockedUntilMs = System.currentTimeMillis() + 300_000L
                 } finally {
                     try { v6Sock.close() } catch (_: Exception) {}
                 }
@@ -449,21 +500,28 @@ object TelegramWsBridge {
         val wsWriteLock = Any()
 
         try {
-            // Frame 1: exact 64-byte Obfuscated2 init packet
+            val splitter = MtprotoPacketSplitter(obf.protoTag, obf.shadowDec)
+            var txBytes = 64L
+            // Frame 1: exact 64-byte Obfuscated2 init packet (+ any pre-read trailing MTProto bytes)
             synchronized(wsWriteLock) {
                 writeWsFrame(wsOut, 0x02, initBuf, 0, 64)
+                if (preExtra != null && preExtra.isNotEmpty()) {
+                    val initParts = splitter.feed(preExtra, preExtra.size)
+                    for (p in initParts) {
+                        writeWsFrame(wsOut, 0x02, p, 0, p.size)
+                        txBytes += p.size
+                    }
+                }
                 wsOut.flush()
             }
-            RuntimeStats.totalTxBytes.addAndGet(64L)
+            RuntimeStats.totalTxBytes.addAndGet(txBytes)
             if (dbg) {
                 RuntimeStats.debug(
                     "[DEV-TGWS#$cid] CONNECTED DC${obf.dcId} ($dstHost:$dstPort) -> $chosenHost (${System.currentTimeMillis() - t0}ms)"
                 )
             }
 
-            var txBytes = 64L
             var rxBytes = 0L
-            val splitter = MtprotoPacketSplitter(obf.protoTag, obf.shadowDec)
 
             // Thread: WebSocket -> Telegram Android client
             val rxThread = Thread({
@@ -645,6 +703,7 @@ object TelegramWsBridge {
         private val delegate: Socket,
         private val useOob: Boolean = true,
         private val sleepMs: Long = 4L,
+        private val useVerSplit: Boolean = false,
     ) : Socket() {
         private val splitOut: OutputStream = object : FilterOutputStream(delegate.getOutputStream()) {
             private var didSplit = false
@@ -685,6 +744,14 @@ object TelegramWsBridge {
                 val parsed = TlsSniParser.parseTlsRecord(cur, expectedTotal)
                 val cuts = parsed?.splitOffsets
                     ?: listOf(5 + minOf(maxOf(2, (expectedTotal - 5) / 3), expectedTotal - 7))
+                if (useVerSplit) {
+                    val single = TlsSniParser.buildSingleWriteTlsRecords(cur, cuts, ver1 = 0x0300, ver2 = 0x0304)
+                    if (single != null) {
+                        out.write(single)
+                        out.flush()
+                        return
+                    }
+                }
                 val recs = TlsSniParser.splitTlsRecordMulti(cur, cuts)
                 if (recs != null && recs.size >= 2) {
                     for ((i, rec) in recs.withIndex()) {

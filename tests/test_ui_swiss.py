@@ -266,7 +266,25 @@ def test_secret_redaction_log_filters_and_error_classification() -> None:
 # ---------------- PyQt6 Headless UI Tests ----------------
 
 
+def _has_pyqt6() -> bool:
+    try:
+        import PyQt6.QtWidgets  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _skip_test(reason: str) -> None:
+    if "pytest" in sys.modules:
+        import pytest
+
+        pytest.skip(reason)
+
+
 def _setup_qt_offscreen() -> Any:
+    if not _has_pyqt6():
+        _skip_test("PyQt6 not installed")
+        return None
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
 
@@ -349,12 +367,15 @@ class _FakeEngine:
 
 
 def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
+    app = _setup_qt_offscreen()
+    if app is None:
+        print("[SKIP] 6/13 PyQt6 rapid toggles (PyQt6 not installed)")
+        return
     # Verify real Windows entry point main.py imports cleanly (prevents run_gui ImportError in frozen EXE)
     import main as app_entry
 
     assert callable(app_entry.run_gui)
 
-    app = _setup_qt_offscreen()
     from src import gui as gui_mod
     from src.gui_panels import ProfileEditorPanel, RingSettingsPanel, ServersPanel
 
@@ -560,6 +581,10 @@ def test_pyqt_rapid_toggles_rollback_probe_masking_and_sheets() -> None:
 
 def test_windows_dpi_scaling_no_clipping() -> None:
     """Spawn clean offscreen checks at 100%, 125%, 150%, 200% DPI verifying zero clipped controls."""
+    if not _has_pyqt6():
+        _skip_test("PyQt6 not installed")
+        print("[SKIP] 7/13 Windows DPI scaling (PyQt6 not installed)")
+        return
     probe_code = """
 import os, sys, tempfile
 from pathlib import Path
@@ -621,6 +646,9 @@ print('DPI_OK')
 
 def test_long_name_elide_and_esc_unsaved_guard() -> None:
     app = _setup_qt_offscreen()
+    if app is None:
+        print("[SKIP] 8/13 Long profile name elision (PyQt6 not installed)")
+        return
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QKeyEvent
     from PyQt6.QtWidgets import QMessageBox
@@ -769,6 +797,9 @@ def test_telegram_ws_ipv6_first_candidate_order() -> None:
 
 def test_per_profile_services_panel_and_display_autostart() -> None:
     app = _setup_qt_offscreen()
+    if app is None:
+        print("[SKIP] 11/13 Per-profile ServicesPanel (PyQt6 not installed)")
+        return
     from src.gui_panels import DisplaySettingsPanel, ServicesPanel
     from src.gui_widgets import get_palette
 
@@ -823,6 +854,9 @@ def test_per_profile_services_panel_and_display_autostart() -> None:
 def test_interrupt_safe_sheet_and_toast_animations() -> None:
     """Stress rapid open/push/back/replace/close & toast bursts with real Qt animations enabled."""
     app = _setup_qt_offscreen()
+    if app is None:
+        print("[SKIP] 12/13 Interrupt-safe SheetOverlay & ToastOverlay (PyQt6 not installed)")
+        return
     from PyQt6.QtWidgets import QWidget
     from src import gui_panels as gp_mod
     from src.gui_panels import BaseSheetPage, SheetOverlay
@@ -895,7 +929,70 @@ def test_interrupt_safe_sheet_and_toast_animations() -> None:
         host.close()
         host.deleteLater()
         app.processEvents()
-    print("[PASS] 12/12 Interrupt-safe SheetOverlay & ToastOverlay rapid animation transitions")
+    print("[PASS] 12/13 Interrupt-safe SheetOverlay & ToastOverlay rapid animation transitions")
+
+
+def test_rust_webview_ui_swiss_minimal_2_contract() -> None:
+    """Verify native Rust WebView2 UI assets (once M2 lands) for Swiss Minimal 2.0, zero emoji & zero em-dash."""
+    import re
+
+    ui_dir = ROOT / "rust" / "ui"
+    webview_rs = ROOT / "rust" / "src" / "app" / "webview_ui.rs"
+    m2_landed = webview_rs.is_file() or ui_dir.is_dir()
+    if not m2_landed:
+        _skip_test("M2 rust/ui not landed yet")
+        print("[SKIP] 13/13 Native Rust WebView2 Swiss Minimal 2.0 UI (M2 not landed yet)")
+        return
+
+    index_html = ui_dir / "index.html"
+    styles_css = ui_dir / "styles.css"
+    app_js = ui_dir / "app.js"
+    for asset in (index_html, styles_css, app_js):
+        assert asset.is_file() and asset.stat().st_size > 0, f"Missing or empty M2 UI asset: {asset}"
+
+    html_txt = index_html.read_text("utf-8")
+    css_txt = styles_css.read_text("utf-8")
+    js_txt = app_js.read_text("utf-8")
+    combined = "\n".join((html_txt, css_txt, js_txt))
+
+    # 1) Zero emoji across HTML/CSS/JS
+    emoji_re = re.compile(
+        "["
+        "\U0001F300-\U0001FAFF"
+        "\U00002600-\U000027BF"
+        "\U0000FE0F"
+        "]"
+    )
+    for name, txt in (("index.html", html_txt), ("styles.css", css_txt), ("app.js", js_txt)):
+        m_em = emoji_re.search(txt)
+        assert m_em is None, f"Emoji found in {name}: {m_em.group(0)!r}"
+
+    # 2) Zero em-dash ('—') in UI copy (allow only standalone unavailable metric placeholder literals)
+    for name, txt in (("index.html", html_txt), ("styles.css", css_txt), ("app.js", js_txt)):
+        scrubbed = re.sub(r"""(?:[↓↑]\s*—|["'`]—["'`]|>\s*—\s*<)""", " - ", txt)
+        assert "\u2014" not in scrubbed, f"Em-dash '—' found in {name} UI copy"
+
+    # 3) Dark & light themes supported
+    assert "dark" in combined and "light" in combined, "Both dark and light themes must be supported"
+
+    # 4) Swiss Minimal 2.0 controls & v2.0.0 Evo / QR / URI features
+    for required_token in (
+        "Автоподбор Evo",
+        "quicbraslet://v1",
+        "evo1:",
+        "Локальный",
+        "Онлайн",
+        "Серверы",
+        "Сервисы",
+        "Кольцо",
+        "Главный экран",
+        "Уведомления",
+        "О приложении",
+    ):
+        assert required_token in combined, f"Missing required Swiss Minimal 2.0 UI control/label: {required_token!r}"
+
+    assert "qr" in combined.lower() and "<svg" in combined.lower(), "SVG QR code UI must be present"
+    print("[PASS] 13/13 Native Rust WebView2 Swiss Minimal 2.0 UI (zero emoji, zero em-dash, themes, Evo, QR)")
 
 
 if __name__ == "__main__":
@@ -911,4 +1008,5 @@ if __name__ == "__main__":
     test_probe_live_local_server_and_cancel()
     test_telegram_ws_ipv6_first_candidate_order()
     test_per_profile_services_panel_and_display_autostart()
-    print("\nALL 12 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")
+    test_rust_webview_ui_swiss_minimal_2_contract()
+    print("\nALL 13 SWISS MINIMAL 2.0 UI & STATE TESTS PASSED!")
