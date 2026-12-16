@@ -8,6 +8,7 @@
 Через сервер-помощник проходят только стартовые 5-16 КБ рукопожатия, остальной трафик идёт напрямую на ваш IP: в сотни раз легче обычного VPN, без поломки банков РФ, Госуслуг и игр + автономный Локальный режим и прозрачный Telegram без прокси
 
 [![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
+[![Telegram](https://img.shields.io/badge/Telegram-%D0%9A%D0%B0%D0%BD%D0%B0%D0%BB%20%D0%B8%20%D1%87%D0%B0%D1%82-26A5E4?style=for-the-badge)](https://t.me/quicbraslet)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-скачать-и-запустить)
 [![Android](https://img.shields.io/badge/Android-8--15%20%2F%20TV%20%28%D0%B1%D0%B5%D0%B7%20root%29-3fb950?style=for-the-badge)](#android-без-root)
 [![RFC 9000](https://img.shields.io/badge/Protocol-RFC%209000%20QUIC%20Migration-00df9a?style=for-the-badge)](#основа-проекта-техника-рукопожатия-rfc-9000--quicstep--stork)

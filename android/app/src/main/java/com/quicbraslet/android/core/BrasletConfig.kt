@@ -1157,6 +1157,7 @@ object DomainRouter {
 
     fun isLocalTcpBypass(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
+        if (h == "cloudfront.hls.ttvnw.net" || h.endsWith(".cloudfront.hls.ttvnw.net")) return true
         if (!h.contains('.') || isRuExcluded(h) || h in GOOGLE_SEARCH_SKIP ||
             domainMatches(h, DIRECT_PASSTHROUGH_SUFFIXES) || domainMatches(h, GAME_CDN_SKIP) ||
             domainMatches(h, LOCAL_INFRA_SKIP)) return false

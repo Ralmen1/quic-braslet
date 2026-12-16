@@ -74,6 +74,7 @@ const PREWARM_LOCAL_TLS_PROXY_SUFFIXES: &[&str] = &[
     "x.com",
     "twitter.com",
     "twimg.com",
+    "cloudfront.hls.ttvnw.net",
 ];
 
 #[derive(Clone)]

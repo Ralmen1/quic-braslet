@@ -8,6 +8,7 @@
 Only the initial 5-16 KB handshake traverses a lightweight helper server while bulk media migrates directly back to your native IP: orders of magnitude lighter than a full VPN, with native gaming latency, zero broken local banking apps, standalone zero-server local mode, and transparent proxy-free Telegram bypass
 
 [![Release](https://img.shields.io/github/v/release/Ralmen1/quic-braslet?label=Download&color=00df9a&style=for-the-badge)](https://github.com/Ralmen1/quic-braslet/releases/latest)
+[![Telegram](https://img.shields.io/badge/Telegram-Channel%20%26%20Chat-26A5E4?style=for-the-badge)](https://t.me/quicbraslet)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1f6feb?style=for-the-badge)](#windows-quick-start)
 [![Android](https://img.shields.io/badge/Android-8--15%20%2F%20TV%20%28no%20root%29-3fb950?style=for-the-badge)](#android-no-root)
 [![RFC 9000](https://img.shields.io/badge/Protocol-RFC%209000%20QUIC%20Migration-00df9a?style=for-the-badge)](#core-technique-rfc-9000-quic-connection-migration-quicstep--stork)

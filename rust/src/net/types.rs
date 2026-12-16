@@ -703,6 +703,11 @@ pub fn is_local_infra_or_direct(host: &str) -> bool {
     if h.is_empty() || !h.contains('.') {
         return true;
     }
+    // Russian ISPs throttle Twitch Amazon CloudFront HLS edges (*.cloudfront.hls.ttvnw.net):
+    // route them through local SPLIT_0300_0304 instead of direct passthrough.
+    if h == "cloudfront.hls.ttvnw.net" || h.ends_with(".cloudfront.hls.ttvnw.net") {
+        return false;
+    }
     is_ru_excluded(h)
         || domain_matches(h, DIRECT_PASSTHROUGH_SUFFIXES)
         || domain_matches(h, LOCAL_INFRA_SKIP_SUFFIXES)
