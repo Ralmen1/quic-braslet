@@ -16,7 +16,7 @@ use wry::{WebContext, WebView, WebViewBuilder};
 
 use quic_braslet::net::dns_ignition::probe_resolvers;
 use quic_braslet::net::evo_engine::{
-    check_conflicts, parse_evo_code, run_evo_discovery, EvoResult,
+    check_conflicts, family_target, parse_evo_code, run_evo_discovery, EvoResult,
 };
 use quic_braslet::net::{parse_endpoint, test_helper_connection_detailed, BrasletEngine};
 
@@ -66,6 +66,8 @@ enum UserEvent {
     DnsProbeDone(Vec<(String, Option<u32>)>),
     ConflictsDone(Vec<String>),
     DiagDone(DiagnosticsReport),
+    RunningAppsDone(Vec<quic_braslet::net::process_picker::RunningApp>),
+    ExePicked(Option<(String, String, String)>),
 }
 
 #[derive(Serialize)]
@@ -88,6 +90,7 @@ struct ProfileView {
     enable_books_forums: bool,
     enable_supercell: bool,
     extra_tcp_domains: Vec<String>,
+    extra_apps: Vec<String>,
 }
 
 impl From<&ServerProfile> for ProfileView {
@@ -111,6 +114,7 @@ impl From<&ServerProfile> for ProfileView {
             enable_books_forums: p.enable_books_forums,
             enable_supercell: p.enable_supercell,
             extra_tcp_domains: p.extra_tcp_domains.clone(),
+            extra_apps: p.extra_apps.clone(),
         }
     }
 }
@@ -1103,6 +1107,7 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
                     enable_books_forums: ex.enable_books_forums,
                     enable_supercell: ex.enable_supercell,
                     extra_tcp_domains: ex.extra_tcp_domains.clone(),
+                    extra_apps: ex.extra_apps.clone(),
                 }
             } else {
                 ServerProfile {
@@ -1275,6 +1280,11 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
                 );
                 return;
             }
+            let extra_apps = patch_obj.get("extra_apps").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            });
             let patch = ServicesPatch {
                 route_all_apps: Some(route_all),
                 enable_chatgpt: patch_obj.get("enable_chatgpt").and_then(|v| v.as_bool()),
@@ -1289,6 +1299,7 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
                 } else {
                     None
                 },
+                extra_apps,
             };
             if !st.cfg.update_active_profile_services(&patch) {
                 st.show_toast(
@@ -1333,6 +1344,26 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
             let lines = if txt.is_empty() { 0 } else { txt.lines().count() };
             st.show_toast(webview, &format!("Скопировано строк: {}", lines), true);
         }
+        "list_running_apps" => {
+            let proxy = st.proxy.clone();
+            std::thread::Builder::new()
+                .name("list-running-apps".to_string())
+                .spawn(move || {
+                    let apps = quic_braslet::net::process_picker::list_running_apps();
+                    let _ = proxy.send_event(UserEvent::RunningAppsDone(apps));
+                })
+                .ok();
+        }
+        "pick_exe_file" => {
+            let proxy = st.proxy.clone();
+            std::thread::Builder::new()
+                .name("pick-exe-file".to_string())
+                .spawn(move || {
+                    let res = quic_braslet::net::process_picker::pick_exe_file();
+                    let _ = proxy.send_event(UserEvent::ExePicked(res));
+                })
+                .ok();
+        }
         "evo_check_conflicts" => {
             let proxy = st.proxy.clone();
             std::thread::Builder::new()
@@ -1368,11 +1399,7 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
             }
         }
         "evo_run" => {
-            let fam = val
-                .get("family")
-                .and_then(|v| v.as_str())
-                .unwrap_or("youtube")
-                .to_string();
+            let fam = val.get("family").and_then(|v| v.as_str()).unwrap_or_default().to_string();
             if let Some(ref c) = st.evo_cancel {
                 c.store(true, Ordering::Relaxed);
             }
@@ -1384,7 +1411,7 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
             let exclusions = st.engine.as_ref().map(|e| e.port_exclusions());
             let proxy = st.proxy.clone();
 
-            std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("evo-discovery".to_string())
                 .spawn(move || {
                     let p_prog = proxy.clone();
@@ -1393,14 +1420,20 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
                     });
                     let _ = proxy.send_event(UserEvent::EvoDone(req_id, res));
                 })
-                .ok();
+            {
+                st.evo_cancel = None;
+                st.append_log(webview, &format!("[EVO] {err}"), Some("warn"));
+                st.push_js(webview, &json!({"type":"evo_done","result":{
+                    "family":st.evo_family,"status":"LOCAL_ERROR","best_code":"",
+                    "verified_2_of_2":false,"score":0,"ms":0,"candidates":[],"conflicts":[]
+                }}));
+            }
         }
         "evo_save_recipe" => {
-            let fam = val
-                .get("family")
-                .and_then(|v| v.as_str())
-                .unwrap_or("youtube")
-                .trim();
+            let Some((fam, _, _)) = val.get("family").and_then(|v| v.as_str()).and_then(family_target) else {
+                st.show_toast(webview, "Неизвестное семейство Evo", true);
+                return;
+            };
             let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
             match parse_evo_code(code) {
                 Ok(g) => {
@@ -1419,11 +1452,10 @@ fn handle_ipc(raw: &str, st: &mut AppState, webview: &WebView, window: &tao::win
             }
         }
         "evo_clear_recipe" => {
-            let fam = val
-                .get("family")
-                .and_then(|v| v.as_str())
-                .unwrap_or("youtube")
-                .trim();
+            let Some((fam, _, _)) = val.get("family").and_then(|v| v.as_str()).and_then(family_target) else {
+                st.show_toast(webview, "Неизвестное семейство Evo", true);
+                return;
+            };
             st.cfg.evo_recipes.remove(fam);
             let suffix = format!(":{}", fam);
             st.cfg.evo_recipes.retain(|k, _| !k.ends_with(&suffix));
@@ -1484,6 +1516,93 @@ fn serve_embedded_asset(path: &str) -> Response<Cow<'static, [u8]>> {
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"" as &[u8])))
 }
 
+fn parse_dotted_version(name: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    for seg in name.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn find_webview2_in_roots(roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let mut best: Option<(Vec<u32>, std::path::PathBuf)> = None;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if root.join("msedgewebview2.exe").is_file() && best.is_none() {
+            best = Some((Vec::new(), root.clone()));
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if !path.is_dir() || !path.join("msedgewebview2.exe").is_file() {
+                continue;
+            }
+            let fname = ent.file_name();
+            let Some(ver) = parse_dotted_version(&fname.to_string_lossy()) else {
+                continue;
+            };
+            let is_newer = match &best {
+                None => true,
+                Some((cur_ver, _)) => ver > *cur_ver,
+            };
+            if is_newer {
+                best = Some((ver, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn find_installed_webview2_dir() -> Option<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let p = std::path::PathBuf::from(base);
+            roots.push(p.join("Microsoft").join("EdgeWebView").join("Application"));
+        }
+    }
+    if let Some(found) = find_webview2_in_roots(&roots) {
+        return Some(found);
+    }
+    let mut edge_roots = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let p = std::path::PathBuf::from(base);
+            edge_roots.push(p.join("Microsoft").join("Edge").join("Application"));
+        }
+    }
+    find_webview2_in_roots(&edge_roots)
+}
+
+#[cfg(windows)]
+fn show_startup_error_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error_box(_title: &str, _text: &str) {}
+
 pub fn run(autostart_launch: bool) -> i32 {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1520,18 +1639,45 @@ pub fn run(autostart_launch: bool) -> i32 {
     let _ = std::fs::create_dir_all(&udf_dir);
     let mut web_ctx = WebContext::new(Some(udf_dir));
 
-    let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::with_web_context(&mut web_ctx)
-        .with_custom_protocol("qb".to_string(), |_id, req| {
-            let path = req.uri().path();
-            serve_embedded_asset(path)
-        })
-        .with_url("http://qb.app/index.html")
-        .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
-        })
-        .build(&window)
-        .expect("webview2");
+    let build_wv = |ctx: &mut WebContext| {
+        let ipc_proxy = proxy.clone();
+        WebViewBuilder::with_web_context(ctx)
+            .with_custom_protocol("qb".to_string(), |_id, req| {
+                let path = req.uri().path();
+                serve_embedded_asset(path)
+            })
+            .with_url("http://qb.app/index.html")
+            .with_ipc_handler(move |req| {
+                let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
+            })
+            .build(&window)
+    };
+
+    let webview = match build_wv(&mut web_ctx) {
+        Ok(wv) => wv,
+        Err(first_err) => {
+            let mut retry_res = Err(first_err);
+            if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_none() {
+                if let Some(dir) = find_installed_webview2_dir() {
+                    std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &dir);
+                    retry_res = build_wv(&mut web_ctx);
+                }
+            }
+            match retry_res {
+                Ok(wv) => wv,
+                Err(err) => {
+                    show_startup_error_box(
+                        "QUIC-Браслет - ошибка запуска WebView2",
+                        &format!(
+                            "Не удалось запустить встроенный интерфейс (Microsoft Edge WebView2 Runtime).\n\nУстановите Microsoft Edge WebView2 Runtime и перезапустите приложение.\n\nДетали: {}",
+                            err
+                        ),
+                    );
+                    return 1;
+                }
+            }
+        }
+    };
 
     // 1-second telemetry ticker thread
     {
@@ -1828,7 +1974,7 @@ pub fn run(autostart_launch: bool) -> i32 {
                         return;
                     }
                     st.evo_cancel = None;
-                    if (res.status == "PASS" || res.status == "NOT_BLOCKED") && !res.best_code.is_empty() {
+                    if res.can_auto_save() {
                         st.cfg
                             .evo_recipes
                             .insert(res.family.clone(), res.best_code.clone());
@@ -1859,6 +2005,20 @@ pub fn run(autostart_launch: bool) -> i32 {
                         &webview,
                         &json!({ "type": "conflicts_done", "conflicts": conflicts }),
                     );
+                }
+                UserEvent::RunningAppsDone(apps) => {
+                    st.push_js(
+                        &webview,
+                        &json!({ "type": "running_apps_done", "apps": apps }),
+                    );
+                }
+                UserEvent::ExePicked(res) => {
+                    if let Some((exe, path, icon)) = res {
+                        st.push_js(
+                            &webview,
+                            &json!({ "type": "exe_picked", "exe": exe, "path": path, "icon": icon }),
+                        );
+                    }
                 }
             },
             _ => {}
@@ -1924,5 +2084,33 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn test_find_webview2_in_roots_picks_highest_valid_version() {
+        let base = std::env::temp_dir().join(format!(
+            "qb_wv2_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let r1 = base.join("r1");
+        let r2 = base.join("r2");
+        let v_old = r1.join("99.0.1000.1");
+        let v_new = r1.join("159.0.4402.55");
+        let v_no_exe = r1.join("999.0.0.1");
+        let v_mid = r2.join("158.0.4370.61");
+        let v_junk = r1.join("SetupMetrics");
+        for d in [&v_old, &v_new, &v_no_exe, &v_mid, &v_junk] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(v_old.join("msedgewebview2.exe"), b"MZ").unwrap();
+        std::fs::write(v_new.join("msedgewebview2.exe"), b"MZ").unwrap();
+        std::fs::write(v_mid.join("msedgewebview2.exe"), b"MZ").unwrap();
+
+        let found = find_webview2_in_roots(&[r1.clone(), r2.clone()]);
+        assert_eq!(found, Some(v_new));
+        assert_eq!(find_webview2_in_roots(&[base.join("missing")]), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

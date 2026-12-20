@@ -17,6 +17,7 @@ pub const QUIC_LOOPBACK_PREFIX: &str = "127.32.";
 pub const TCP_ONLY_LOOPBACK_PREFIX: &str = "127.64.";
 pub const TG_PROXY_PORT: u16 = 34433;
 pub const LOCAL_TLS_PROXY_PORT: u16 = 34434;
+pub const APP_BRIDGE_PROXY_PORT: u16 = 34435;
 pub const SUPERCELL_GAME_PORT: u16 = 9339;
 
 pub const ANYCAST_REHOME_MAP: &[(&str, &[&str])] = &[
@@ -139,6 +140,7 @@ pub const SERVICE_DOMAIN_GROUPS: &[(&str, &[&str])] = &[
             "discord.gg",
             "discordapp.com",
             "discordapp.net",
+            "discord.media",
         ],
     ),
     (
@@ -230,9 +232,10 @@ pub const DEFAULT_TCP_BRIDGE_SUFFIXES: &[&str] = &[
     "discord.gg",
     "discordapp.com",
     "discordapp.net",
+    "discord.media",
 ];
 
-pub const DIRECT_LOCAL_TCP_ONLY_SUFFIXES: &[&str] = &["discord.media"];
+pub const DIRECT_LOCAL_TCP_ONLY_SUFFIXES: &[&str] = &[];
 
 pub const RU_EXCLUDE_SUFFIXES: &[&str] = &[
     ".ru",
@@ -289,6 +292,36 @@ pub const LOCAL_INFRA_SKIP_SUFFIXES: &[&str] = &[
     "time.windows.com",
     "windowsupdate.com",
     "update.microsoft.com",
+    // AGUnlocker / Antigravity own proxy & gate endpoints
+    "nova-app.eu",
+    "dns-ai.ru",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "aisandbox-pa.googleapis.com",
+    "jetski-webchannel-pa.googleapis.com",
+];
+
+pub const BYPASS_EXCLUDED_EXES: &[&str] = &[
+    // AGUnlocker / AI Unlocker local DNS & proxy daemons
+    "ag_dns.exe",
+    "ag_unlocker.exe",
+    "ag_launch.exe",
+    // Other local VPN / proxy cores (prevent double-interception & RST loops)
+    "xray.exe",
+    "v2ray.exe",
+    "sing-box.exe",
+    "mihomo.exe",
+    "clash.exe",
+    "clash-meta.exe",
+    "happd.exe",
+    "happ.exe",
+    "nekobox_core.exe",
+    "tun2socks.exe",
+    "hysteria.exe",
+    "amneziawg.exe",
+    "wireguard.exe",
+    "tailscaled.exe",
 ];
 
 pub const ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES: &[&str] = &[
@@ -449,6 +482,7 @@ pub struct EngineConfig {
     pub route_all_apps: bool,
     pub is_public_helper: bool,
     pub active_tcp_domains: Vec<String>,
+    pub extra_apps: Vec<String>,
     pub public_ai_domains: Vec<String>,
     pub enable_telegram: bool,
     pub enable_supercell: bool,
@@ -470,6 +504,7 @@ impl Default for EngineConfig {
             route_all_apps: false,
             is_public_helper: true,
             active_tcp_domains: Vec::new(),
+            extra_apps: Vec::new(),
             public_ai_domains: default_public_ai_domains(),
             enable_telegram: true,
             enable_supercell: false,
@@ -721,6 +756,79 @@ pub fn is_local_tcp_bypass(sni: &str) -> bool {
         return false;
     }
     true
+}
+
+pub fn is_bypass_excluded_exe(exe: &str) -> bool {
+    let e = exe.trim().to_ascii_lowercase();
+    !e.is_empty() && BYPASS_EXCLUDED_EXES.contains(&e.as_str())
+}
+
+pub fn evo_family_for_host(host: &str) -> Option<&'static str> {
+    let h = host.trim().to_ascii_lowercase();
+    let h = h.trim_end_matches('.');
+    if h.is_empty() {
+        return None;
+    }
+    if domain_matches(
+        h,
+        &[
+            "youtube.com",
+            "youtu.be",
+            "ytimg.com",
+            "ggpht.com",
+            "googlevideo.com",
+            "xn--ngstr-lra8j.com",
+            "yt3.googleusercontent.com",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+        ],
+    ) {
+        return Some("youtube");
+    }
+    if domain_matches(
+        h,
+        &[
+            "instagram.com",
+            "cdninstagram.com",
+            "fbcdn.net",
+            "facebook.com",
+            "facebook.net",
+            "fbsbx.com",
+            "threads.net",
+            "whatsapp.com",
+            "whatsapp.net",
+            "meta.com",
+        ],
+    ) {
+        return Some("meta");
+    }
+    if domain_matches(
+        h,
+        &[
+            "discord.com",
+            "discord.gg",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.media",
+        ],
+    ) {
+        return Some("discord");
+    }
+    if domain_matches(
+        h,
+        &[
+            "rutracker.org",
+            "rutracker.cc",
+            "rutracker.wiki",
+            "rutor.info",
+            "rutor.is",
+            "cloudflare.com",
+            "cloudflare-ech.com",
+        ],
+    ) {
+        return Some("ech");
+    }
+    None
 }
 
 pub fn is_stun_excluded_host(host: &str) -> bool {
@@ -1173,5 +1281,40 @@ mod tests {
         assert!(!clean_multi.contains("CCCC3333"));
         assert!(!clean_multi.contains("DDDD4444"));
         assert_eq!(clean_multi.matches("[СКРЫТО]").count(), 4);
+    }
+
+    #[test]
+    fn test_agunlocker_exclusions_and_evo_family_strict_matching() {
+        for host in [
+            "ag-proxy.nova-app.eu",
+            "ag-proxy12.nova-app.eu",
+            "eu14-aiu.nova-app.eu",
+            "dns-ai.ru",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+            "aisandbox-pa.googleapis.com",
+            "jetski-webchannel-pa.googleapis.com",
+        ] {
+            assert!(is_local_infra_or_direct(host), "{} must be direct", host);
+            assert!(!is_local_tcp_bypass(host), "{} must skip local TCP bypass", host);
+            assert_eq!(evo_family_for_host(host), None, "{} must not map to an Evo family", host);
+        }
+
+        assert_eq!(evo_family_for_host("www.youtube.com"), Some("youtube"));
+        assert_eq!(evo_family_for_host("rr4---sn-abc.googlevideo.com"), Some("youtube"));
+        assert_eq!(evo_family_for_host("www.instagram.com"), Some("meta"));
+        assert_eq!(evo_family_for_host("discord.com"), Some("discord"));
+        assert_eq!(evo_family_for_host("rutracker.org"), Some("ech"));
+        assert_eq!(evo_family_for_host("example.com"), None);
+        assert_eq!(evo_family_for_host("github.com"), None);
+        assert_eq!(evo_family_for_host("8.8.4.4"), None);
+
+        assert!(is_bypass_excluded_exe("ag_dns.exe"));
+        assert!(is_bypass_excluded_exe("AG_UNLOCKER.EXE"));
+        assert!(is_bypass_excluded_exe("happd.exe"));
+        assert!(is_bypass_excluded_exe("tailscaled.exe"));
+        assert!(!is_bypass_excluded_exe("chrome.exe"));
+        assert!(!is_bypass_excluded_exe("code.exe"));
     }
 }

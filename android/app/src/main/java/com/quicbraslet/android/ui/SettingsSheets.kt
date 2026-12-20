@@ -1346,7 +1346,7 @@ object SwissSheetFactory {
                 id = editing?.id ?: base.id,
                 name = finalName,
                 builtin = false,
-                routeAllApps = if (rawUri.isNotEmpty()) base.routeAllApps else (editing?.routeAllApps ?: true),
+                routeAllApps = if (rawUri.isNotEmpty()) base.routeAllApps else (editing?.routeAllApps ?: false),
                 enableChatGpt = editing?.enableChatGpt ?: true,
                 enableClaude = editing?.enableClaude ?: true,
                 enableInstagram = editing?.enableInstagram ?: true,
@@ -1504,7 +1504,7 @@ object SwissSheetFactory {
         }
 
         val lblDom = TextView(ctx).apply {
-            text = "Свои домены через запятую"
+            text = "Свои домены (запятая, пробел или с новой строки)"
             setTextColor(Color.parseColor(pal.muted))
             textSize = 11.5f
             setPadding(0, ctx.dp(10), 0, ctx.dp(4))
@@ -1542,7 +1542,7 @@ object SwissSheetFactory {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 )
                 setOnClickListener {
-                    val allOn = swAllApps?.checked ?: true
+                    val allOn = swAllApps?.checked ?: false
                     val (valid, invalid) = BrasletConfig.normalizeCustomDomains(inExtra.text.toString())
                     if (!allOn && invalid.isNotEmpty()) {
                         lblErr.text = "Некорректные домены: ${invalid.take(4).joinToString(", ")}"
@@ -2550,8 +2550,10 @@ object SwissSheetFactory {
                             lblStatus.setTextColor(Color.parseColor(pal.accent))
                             lblStatus.text = "NOT_BLOCKED: ${res.host} открыт напрямую (${res.bodyBytes / 1024} КБ за ${res.ms} мс)"
                             inRecipe.setText(res.bestCode)
-                            onConfigPatched { it.withEvoRecipe(famId, res.bestCode) }
-                            refreshSavedSummary()
+                            if (res.canAutoSave()) {
+                                onConfigPatched { it.withEvoRecipe(famId, res.bestCode) }
+                                refreshSavedSummary()
+                            }
                         }
                         "IP_BLOCKED" -> {
                             lblStatus.setTextColor(Color.parseColor(pal.danger))
@@ -2563,11 +2565,18 @@ object SwissSheetFactory {
                             lblStatus.text = "PASS ($vTxt, ${res.score} б., ${res.bodyBytes / 1024} КБ, ${res.ms} мс): ${res.bestCode}"
                             if (res.bestCode.isNotEmpty()) {
                                 inRecipe.setText(res.bestCode)
-                                if (res.verified2Of2) {
+                                if (res.canAutoSave()) {
                                     onConfigPatched { it.withEvoRecipe(famId, res.bestCode) }
                                     refreshSavedSummary()
                                     onToast("Рецепт $famId сохранен")
                                 }
+                            }
+                        }
+                        "UNVERIFIED" -> {
+                            lblStatus.setTextColor(Color.parseColor(pal.warn))
+                            lblStatus.text = "1/2: стратегия не прошла контрольную проверку (${res.bestCode})"
+                            if (res.bestCode.isNotEmpty()) {
+                                inRecipe.setText(res.bestCode)
                             }
                         }
                         "THROTTLE_16KB" -> {

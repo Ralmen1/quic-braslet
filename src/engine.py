@@ -265,13 +265,12 @@ DEFAULT_TCP_BRIDGE_SUFFIXES = (
     "discord.gg",
     "discordapp.com",
     "discordapp.net",
+    "discord.media",
 )
 
 # Voice/realtime TLS signaling on alternative ports (2053/2083/2087/2096/8443):
-# never redirect to 127.64.x.y TCP-bridge (:443/:80); keep on direct local PAWS+SNI for lower ping and all ports.
-DIRECT_LOCAL_TCP_ONLY_SUFFIXES = (
-    "discord.media",
-)
+# now supported directly via personal EU TCP-bridge (stays local on public helper).
+DIRECT_LOCAL_TCP_ONLY_SUFFIXES: tuple[str, ...] = ()
 
 # Local / domestic domains never touched by either mode
 RU_EXCLUDE_SUFFIXES = (
@@ -331,6 +330,13 @@ LOCAL_INFRA_SKIP_SUFFIXES = (
     "time.windows.com",
     "windowsupdate.com",
     "update.microsoft.com",
+    "nova-app.eu",
+    "dns-ai.ru",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "aisandbox-pa.googleapis.com",
+    "jetski-webchannel-pa.googleapis.com",
 )
 
 # High-bandwidth gaming & non-HTTP-port platforms kept direct in Windows DNS-based 'All sites & apps' mode

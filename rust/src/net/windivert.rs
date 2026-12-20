@@ -44,6 +44,7 @@ pub const INVALID_HANDLE_VALUE: isize = -1;
 pub const FLAG_OUTBOUND: u32 = 1 << 17;
 pub const FLAG_IPV6: u32 = 1 << 20;
 pub const FLAG_TCP_CHECKSUM: u32 = 1 << 22;
+pub const FLAG_UDP_CHECKSUM: u32 = 1 << 23;
 
 pub fn make_inbound_addr(out_addr: &WinDivertAddress, is_ipv6: bool) -> WinDivertAddress {
     WinDivertAddress {
@@ -1731,16 +1732,51 @@ pub const INBOUND_TCP_TRACK_CLAUSE: &str = "(inbound and !loopback and ip and (t
 
 pub const INBOUND_DNS_TRACK_CLAUSE: &str = "(inbound and !loopback and ip and udp.SrcPort == 53 and udp.PayloadLength >= 17)";
 
-pub const STUN_VOICE_OUTBOUND_CLAUSE: &str = "(ip and (udp.DstPort == 3478 or udp.DstPort == 3482 or (udp.DstPort >= 596 and udp.DstPort <= 599) or udp.DstPort == 1400 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 50100)) and ((udp.PayloadLength == 74 and udp.Payload[0] == 0 and udp.Payload[1] == 1 and udp.Payload[2] == 0 and udp.Payload[3] == 70) or (udp.PayloadLength >= 20 and udp.Payload[0] < 64 and udp.Payload[4] == 33 and udp.Payload[5] == 18 and udp.Payload[6] == 164 and udp.Payload[7] == 66)))";
+pub const STUN_VOICE_OUTBOUND_CLAUSE: &str = "(ip and (udp.DstPort == 3478 or udp.DstPort == 3482 or (udp.DstPort >= 596 and udp.DstPort <= 599) or udp.DstPort == 1400 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 49152 and udp.DstPort <= 65535)) and ((udp.PayloadLength == 74 and udp.Payload[0] == 0 and udp.Payload[1] == 1 and udp.Payload[2] == 0 and udp.Payload[3] == 70) or (udp.PayloadLength >= 20 and udp.Payload[0] < 64 and udp.Payload[4] == 33 and udp.Payload[5] == 18 and udp.Payload[6] == 164 and udp.Payload[7] == 66)))";
+
+pub const DISCORD_VOICE_PING_OUTBOUND_CLAUSE: &str = "(ip and ((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 49152 and udp.DstPort <= 65535)) and udp.PayloadLength == 8 and udp.Payload[0] == 19 and udp.Payload[1] == 55 and udp.Payload[2] == 202 and udp.Payload[3] == 254)";
+
+pub const INBOUND_DISCORD_PONG_TRACK_CLAUSE: &str = "(inbound and !loopback and ip and ((udp.SrcPort >= 19294 and udp.SrcPort <= 19344) or (udp.SrcPort >= 49152 and udp.SrcPort <= 65535)) and udp.PayloadLength == 8)";
+
+pub const EXTRA_APP_TCP_SYN_CLAUSE: &str = "(ip and tcp and tcp.Syn and !tcp.Ack and (tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443))";
 
 pub fn main_divert_filter() -> String {
+    main_divert_filter_ex(false)
+}
+
+pub fn main_divert_filter_ex(capture_extra_app_syn: bool) -> String {
+    let syn_part = if capture_extra_app_syn {
+        format!(" or {}", EXTRA_APP_TCP_SYN_CLAUSE)
+    } else {
+        String::new()
+    };
     format!(
-        "(outbound and !loopback and (udp.DstPort == 53 or udp.DstPort == 443 or {} or {} or (ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or (ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1))) or {} or {}",
+        "(outbound and !loopback and (udp.DstPort == 53 or udp.DstPort == 443 or {} or {} or {}{} or (ip and (tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1) or (ipv6 and tcp.DstPort == 443 and tcp.PayloadLength >= 40 and tcp.Payload[0] == 22 and tcp.Payload[5] == 1))) or {} or {} or {}",
         STUN_VOICE_OUTBOUND_CLAUSE,
+        DISCORD_VOICE_PING_OUTBOUND_CLAUSE,
         TG_DIVERT_CLAUSE,
+        syn_part,
         INBOUND_TCP_TRACK_CLAUSE,
-        INBOUND_DNS_TRACK_CLAUSE
+        INBOUND_DNS_TRACK_CLAUSE,
+        INBOUND_DISCORD_PONG_TRACK_CLAUSE
     )
+}
+
+/// Build the dedicated outbound WinDivert filter for transparent per-app EU-bridge reflection (0.0.0.0:34435).
+pub fn build_app_bridge_filter(proxy_port: u16, tracked_ips: &[String]) -> Option<String> {
+    if tracked_ips.is_empty() {
+        return None;
+    }
+    let ip_list = tracked_ips
+        .iter()
+        .take(128)
+        .map(|ip| format!("ip.DstAddr == {}", ip))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(format!(
+        "(outbound and !loopback and ip and tcp and (tcp.SrcPort == {} or ((tcp.DstPort == 443 or tcp.DstPort == 80 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) and ({}))))",
+        proxy_port, ip_list
+    ))
 }
 
 /// Build the dedicated outbound WinDivert filter for LocalTlsProxy (0.0.0.0:34434).
@@ -1853,7 +1889,20 @@ mod tests {
         let main_flt = main_divert_filter();
         assert!(main_flt.contains("udp.DstPort == 3478"));
         assert!(main_flt.contains("udp.Payload[4] == 33"));
+        assert!(main_flt.contains("udp.Payload[0] == 19 and udp.Payload[1] == 55"));
         assert!(main_flt.contains("tcp.SrcPort == 34433"));
+        assert!(!main_flt.contains("tcp.Syn and !tcp.Ack"));
+
+        let syn_flt = main_divert_filter_ex(true);
+        assert!(syn_flt.contains("tcp.Syn and !tcp.Ack"));
+        let app_flt = build_app_bridge_filter(34435, &["150.171.73.16".to_string()]).unwrap();
+        assert!(app_flt.contains("tcp.SrcPort == 34435"));
+        assert!(app_flt.contains("ip.DstAddr == 150.171.73.16"));
+        if let Ok(dll) = WinDivertDll::load(None) {
+            assert!(dll.compile_filter(&main_flt).is_ok(), "main_flt failed");
+            assert!(dll.compile_filter(&syn_flt).is_ok(), "syn_flt failed");
+            assert!(dll.compile_filter(&app_flt).is_ok(), "app_flt failed");
+        }
 
         assert!(build_dynamic_proxy_and_stall_filter(34434, &[], &[]).is_none());
         let dyn_flt = build_dynamic_proxy_and_stall_filter(

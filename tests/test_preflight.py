@@ -495,7 +495,7 @@ class PreflightContractTests(unittest.TestCase):
         for flt in (engine.DIVERT_FILTER_ONLINE, engine.DIVERT_FILTER_LOCAL):
             self.assertIn(b"udp.PayloadLength >= 20 and udp.Payload[0] == 0 and udp.Payload[1] == 1", flt)
 
-        # 2) discord.media must stay on direct local PAWS+SNI in all Online modes (for port 2096/2053/8443)
+        # 2) discord.media stays local on public EU helper, and uses TCP-only bridge on personal EU (ports 2087/2096/etc.)
         for mode_kind in ("eu", "all", "manual"):
             cfg = config.AppConfig(mode="online")
             if mode_kind != "eu":
@@ -510,10 +510,14 @@ class PreflightContractTests(unittest.TestCase):
                 )
                 cfg.select_profile(prof.id)
             eng = engine.BrasletEngine(cfg)
-            self.assertFalse(eng._should_use_tcp_only_dns("c-ams21-332e3826.discord.media"), mode_kind)
+            if mode_kind == "eu":
+                self.assertFalse(eng._should_use_tcp_only_dns("c-ams21-332e3826.discord.media"), mode_kind)
+                self.assertIsNone(eng._build_dns_reply_if_boosted(_make_dns_query("c-ams21-332e3826.discord.media", 1)))
+            else:
+                self.assertTrue(eng._should_use_tcp_only_dns("c-ams21-332e3826.discord.media"), mode_kind)
+                self.assertIsNotNone(eng._build_dns_reply_if_boosted(_make_dns_query("c-ams21-332e3826.discord.media", 1)))
             self.assertFalse(eng._should_use_quic_braslet_dns("c-ams21-332e3826.discord.media"), mode_kind)
             self.assertTrue(engine.is_local_tcp_bypass("c-ams21-332e3826.discord.media"))
-            self.assertIsNone(eng._build_dns_reply_if_boosted(_make_dns_query("c-ams21-332e3826.discord.media", 1)))
 
         # 3) Per-flow STUN cutoff (n3): 4th STUN keepalive on same flow must not inject extra decoy bursts
         cfg = config.AppConfig(mode="local")

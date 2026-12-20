@@ -77,7 +77,7 @@ data class EvoResult(
     val family: String,
     val host: String,
     val resolvedIp: String,
-    val status: String, // NOT_BLOCKED | IP_BLOCKED | PASS | THROTTLE_16KB | FAIL | CANCELLED
+    val status: String, // NOT_BLOCKED | IP_BLOCKED | PASS | UNVERIFIED | THROTTLE_16KB | FAIL | CANCELLED
     val bestCode: String,
     val score: Double,
     val verified2Of2: Boolean,
@@ -86,7 +86,18 @@ data class EvoResult(
     val candidatesCount: Int,
     val passCount: Int,
     val details: String = "",
-)
+) {
+    fun canAutoSave(): Boolean {
+        if (!verified2Of2) return false
+        if (EvoStrategyFinder.familyTarget(family)?.id != family) return false
+        val parsed = EvoStrategyFinder.parseEvoCode(bestCode) ?: return false
+        return when (status) {
+            "NOT_BLOCKED" -> parsed.splitMode == "plain"
+            "PASS" -> parsed.splitMode != "plain"
+            else -> false
+        }
+    }
+}
 
 data class EvoTargetFamily(
     val id: String,
@@ -129,14 +140,38 @@ object EvoStrategyFinder {
         StrategyGenome(0x0303, 0x0300, "tls_1w", "before_sni_mid", 0, "none"),
     )
 
+    fun familyTarget(familyId: String): EvoTargetFamily? {
+        val norm = when (familyId.trim().lowercase(Locale.ROOT)) {
+            "youtube", "google" -> "youtube"
+            "meta", "instagram" -> "meta"
+            "discord", "cloudflare" -> "discord"
+            "ech", "rutracker" -> "ech"
+            else -> return null
+        }
+        return TARGET_FAMILIES.firstOrNull { it.id == norm }
+    }
+
     fun familyForHost(host: String): String? {
         val h = host.lowercase(Locale.ROOT).trim().trimEnd('.')
         return when {
             h.isEmpty() -> null
-            DomainRouter.domainMatches(h, listOf("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "googleapis.com", "xn--ngstr-lra8j.com")) -> "youtube"
+            DomainRouter.domainMatches(
+                h,
+                listOf(
+                    "youtube.com",
+                    "youtu.be",
+                    "googlevideo.com",
+                    "ytimg.com",
+                    "ggpht.com",
+                    "xn--ngstr-lra8j.com",
+                    "yt3.googleusercontent.com",
+                    "youtubei.googleapis.com",
+                    "jnn-pa.googleapis.com",
+                )
+            ) -> "youtube"
             DomainRouter.domainMatches(h, DomainRouter.META_NO_OOB_SUFFIXES) -> "meta"
             DomainRouter.domainMatches(h, listOf("discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media")) -> "discord"
-            DomainRouter.domainMatches(h, listOf("rutracker.org", "rutracker.cc", "rutracker.wiki", "cloudflare-ech.com", "rutor.info")) -> "ech"
+            DomainRouter.domainMatches(h, listOf("rutracker.org", "rutracker.cc", "rutracker.wiki", "rutor.info", "rutor.is", "cloudflare.com", "cloudflare-ech.com")) -> "ech"
             else -> null
         }
     }
@@ -326,10 +361,21 @@ object EvoStrategyFinder {
         }
         val headStr = String(rawBytes, 0, sepIdx, Charsets.ISO_8859_1)
         val statusLine = headStr.lineSequence().firstOrNull()?.trim() ?: ""
+        val statusCode = if (statusLine.startsWith("HTTP/")) {
+            statusLine.split(' ').getOrNull(1)?.toIntOrNull()
+        } else {
+            null
+        }
         val bodyLen = (rawBytes.size - (sepIdx + 4)).coerceAtLeast(0)
+        if (statusCode == null || statusCode !in 100..399) {
+            return ProbeResult(g, 45.0, "TLS_OK", statusLine, bodyLen, ms, "http status=${statusCode ?: "malformed"}")
+        }
         val totalRx = rawBytes.size
         if (totalRx in THROTTLE_RX_MIN..THROTTLE_RX_MAX && bodyLen < minBodyBytes) {
             return ProbeResult(g, 65.0, "THROTTLE_16KB", statusLine, bodyLen, ms)
+        }
+        if (bodyLen < minBodyBytes) {
+            return ProbeResult(g, 45.0, "TLS_OK", statusLine, bodyLen, ms, "short body ${bodyLen}B < ${minBodyBytes}B")
         }
         val latBonus = maxOf(0.0, 10.0 - ms / 250.0)
         val score = minOf(100.0, 75.0 + g.cleanlinessBonus() + latBonus)
@@ -575,7 +621,21 @@ object EvoStrategyFinder {
         cancelFlag: AtomicBoolean? = null,
         onProgress: ((String) -> Unit)? = null,
     ): EvoResult {
-        val fam = TARGET_FAMILIES.firstOrNull { it.id == familyId } ?: TARGET_FAMILIES[0]
+        val fam = familyTarget(familyId)
+            ?: return EvoResult(
+                familyId.trim().lowercase(Locale.ROOT),
+                "",
+                "",
+                "FAIL",
+                "",
+                0.0,
+                false,
+                1,
+                0,
+                0,
+                0,
+                "Неизвестное семейство: $familyId",
+            )
         val t0 = System.nanoTime()
         fun elapsedMs(): Int = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
 
@@ -593,12 +653,16 @@ object EvoStrategyFinder {
         if (plainRes.stage == "IP_BLOCK") {
             return EvoResult(fam.id, fam.host, ip, "IP_BLOCKED", PLAIN_GENOME.code(), 0.0, false, elapsedMs(), 0, 1, 0, "IP заблокирован, используй режим Онлайн")
         }
-        if (plainRes.stage == "PASS" && plainRes.bodyBytes >= FAST_DETECT_BODY_BYTES) {
-            return EvoResult(
-                fam.id, fam.host, ip, "NOT_BLOCKED", PLAIN_GENOME.code(),
-                plainRes.score, true, elapsedMs(), plainRes.bodyBytes, 1, 1,
-                "Прямой доступ открыт без обхода"
-            )
+        if (plainRes.stage == "PASS" && cancelFlag?.get() != true) {
+            onProgress?.invoke("Контрольная проверка PLAIN 2/2 (${fam.host})...")
+            val plain2 = evaluateGenomeSync(ip, fam.host, fam.path, PLAIN_GENOME, timeoutMs = 2200, protectSocket = protectSocket)
+            if (plain2.stage == "PASS") {
+                return EvoResult(
+                    fam.id, fam.host, ip, "NOT_BLOCKED", PLAIN_GENOME.code(),
+                    plainRes.score, true, elapsedMs(), plainRes.bodyBytes, 2, 2,
+                    "Прямой доступ открыт без обхода"
+                )
+            }
         }
 
         val pool = Executors.newFixedThreadPool(9)
@@ -639,15 +703,14 @@ object EvoStrategyFinder {
             if (best.stage == "PASS" && cancelFlag?.get() != true) {
                 onProgress?.invoke("Контрольная проверка 2/2 (${best.genome.code()})...")
                 val v2 = evaluateGenomeSync(ip, fam.host, fam.path, best.genome, timeoutMs = 2500, protectSocket = protectSocket)
-                verified = (v2.stage == "PASS" && v2.bodyBytes > MIN_PASS_BODY_BYTES) ||
-                    (v2.stage == "PASS" && best.bodyBytes >= MIN_PASS_BODY_BYTES && v2.bodyBytes >= FAST_DETECT_BODY_BYTES)
+                verified = v2.stage == "PASS"
             }
 
             val passCount = allResults.count { it.stage == "PASS" }
             val status = when {
                 cancelFlag?.get() == true -> "CANCELLED"
-                best.stage == "PASS" && verified -> "PASS"
-                best.stage == "PASS" -> "PASS"
+                best.stage == "PASS" && verified -> if (best.genome.splitMode == "plain") "NOT_BLOCKED" else "PASS"
+                best.stage == "PASS" -> "UNVERIFIED"
                 best.stage == "THROTTLE_16KB" -> "THROTTLE_16KB"
                 else -> "FAIL"
             }

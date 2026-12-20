@@ -1,5 +1,6 @@
 package com.quicbraslet.android.core
 
+import com.quicbraslet.android.vpn.LocalSocks5Router
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,46 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class BrasletCoreTest {
+    @Test
+    fun bridgeBypassCachesUnreachableGgcCluster() {
+        val router = LocalSocks5Router(BrasletConfig(), protectSocket = { true }, protectDatagram = { true })
+        val h1 = "rr4---sn-gvnuxaxjvh-bvwz.googlevideo.com"
+        val h2 = "rr7---sn-gvnuxaxjvh-bvwz.googlevideo.com"
+        val other = "rr1---sn-4g5ednss.googlevideo.com"
+        val t0 = 10_000L
+        assertFalse(router.isBridgeBypassed(h1, t0))
+        router.markBridgeBypassed(h1, ttlMs = 900_000L, nowMs = t0)
+        assertTrue(router.isBridgeBypassed(h1, t0 + 1000L))
+        assertTrue(router.isBridgeBypassed(h2, t0 + 1000L))
+        assertFalse(router.isBridgeBypassed(other, t0 + 1000L))
+        assertFalse(router.isBridgeBypassed(h1, t0 + 900_001L))
+        router.markBridgeBypassed(h1, ttlMs = 900_000L, nowMs = t0)
+        router.onNetworkChanged()
+        assertFalse(router.isBridgeBypassed(h1, t0 + 1000L))
+    }
+
+    @Test
+    fun localVideoStrategyCacheReusesFamilyAcrossEdges() {
+        fun key(host: String, local: Boolean = true) =
+            LocalSocks5Router.strategyCacheKey(host, LocalSocks5Router.strategyKey(host), local)
+        assertEquals("*.googlevideo.com", key("RR1.googlevideo.com."))
+        assertEquals("*.googlevideo.com", key("rr2.googlevideo.com"))
+        assertEquals("*.googlevideo.com", key("rr1.xn--ngstr-lra8j.com"))
+        assertEquals("*.googlevideo.com", key("rr1.googlevideo.com", false))
+        assertEquals("redirector.googlevideo.com", key("redirector.googlevideo.com"))
+        assertEquals("*.ytimg.com", key("i.ytimg.com"))
+    }
+
+    @Test
+    fun shortHelloWaitOnlyOnFastLocalMedia() {
+        assertEquals(700, LocalSocks5Router.helloTimeoutMs(true, 20, 0, true, false))
+        assertEquals(920, LocalSocks5Router.helloTimeoutMs(true, 120, 1, false, false))
+        assertEquals(1500, LocalSocks5Router.helloTimeoutMs(true, 300, 0, true, false))
+        assertEquals(1100, LocalSocks5Router.helloTimeoutMs(true, null, 0, false, false))
+        assertEquals(1100, LocalSocks5Router.helloTimeoutMs(true, 20, 4, false, false))
+        assertEquals(1150, LocalSocks5Router.helloTimeoutMs(false, 20, 2, false, true))
+    }
+
     @Test
     fun testReleaseRoutingContract() {
         val cfg = BrasletConfig(mode = BrasletConfig.MODE_ONLINE)
@@ -181,12 +222,13 @@ class BrasletCoreTest {
         assertTrue(QuicInitialParser.isStatelessReset(foreignShort, scid))
 
         assertTrue(DiscordVoiceHelper.isVoicePort(50012))
+        assertTrue(DiscordVoiceHelper.isVoicePort(61234))
         assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x00, 0x01, 0x00, 0x46) + ByteArray(70)))
         assertTrue(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)))
         assertFalse(DiscordVoiceHelper.isDiscoveryOrStun(byteArrayOf(0x80.toByte(), 0x78) + ByteArray(80)))
         val decoy = DiscordVoiceHelper.buildDecoyPacket()
-        assertEquals(1200, decoy.size)
-        assertEquals(0xC5.toByte(), decoy[0])
+        assertEquals(64, decoy.size)
+        assertTrue(decoy.all { it == 0.toByte() })
     }
 
     @Test
@@ -650,11 +692,11 @@ class BrasletCoreTest {
         assertTrue(cfg.servicesSummaryText().contains("фиксированный список"))
 
         val p1 = ServerProfile(id = "srv_one", name = "Мой EU", euEndpoint = "one.example.net:9443", token = "secret_token_one")
-        val p2 = ServerProfile(id = "srv_two", name = "Мой US", euEndpoint = "two.example.net:9443", token = "secret_token_two")
-        assertTrue(p1.routeAllApps)
+        val p2 = ServerProfile(id = "srv_two", name = "Мой US", euEndpoint = "two.example.net:9443", token = "secret_token_two", routeAllApps = true)
+        assertFalse(p1.routeAllApps)
         cfg = cfg.withUpsertedProfile(p1).withUpsertedProfile(p2).withSelectedProfile("srv_one")
-        assertTrue(cfg.routeAllApps)
-        assertTrue(cfg.servicesSummaryText().contains("Все сайты и приложения"))
+        assertFalse(cfg.routeAllApps)
+        assertTrue(cfg.servicesSummaryText().contains("Группы 7 из 7"))
 
         cfg = cfg.withUpdatedActiveProfileServices(
             routeAllApps = false,
@@ -673,6 +715,7 @@ class BrasletCoreTest {
         // Second profile stays independent with routeAllApps = true
         val onTwo = cfg.withSelectedProfile("srv_two")
         assertTrue(onTwo.routeAllApps)
+        assertTrue(onTwo.servicesSummaryText().contains("Все сайты и приложения"))
         assertTrue(onTwo.enableClaude)
         assertTrue(onTwo.extraDomains.isEmpty())
 
@@ -695,7 +738,8 @@ class BrasletCoreTest {
         assertFalse(builtinOnly.enableSupercell)
         assertFalse(BrasletConfig().activePublicAiDomains().contains("brawlstarsgame.com"))
         assertTrue(onTwo.activeTcpBridgeDomains().contains("brawlstarsgame.com"))
-        assertFalse(BrasletConfig.SERVICE_DISCORD_TCP.contains("discord.media"))
+        assertTrue(BrasletConfig.SERVICE_DISCORD_TCP.contains("discord.media"))
+        assertFalse(BrasletConfig().activePublicAiDomains().contains("discord.media"))
     }
 
     @Test
@@ -1455,6 +1499,166 @@ class BrasletCoreTest {
         assertNotNull(beta)
         assertEquals("2.0.1-beta.2", beta!!.version)
         assertTrue(beta.isPrerelease)
+    }
+
+    @Test
+    fun testStunVoiceTrackerRetransmitGatedAndPeriodicRecovery() {
+        val tracker = StunVoiceTracker()
+        val disc = byteArrayOf(0x00, 0x01, 0x00, 0x46, 0x11, 0x22, 0x33, 0x44) + ByteArray(66)
+        val stun = byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) + ByteArray(12)
+        val t0 = 100_000L
+
+        // First packet passes clean (zero fakes on unblocked ISPs)
+        assertNull(tracker.shouldInject(1L, "104.29.134.97", 19335, disc, nowMs = t0))
+        // Retransmits within 8s trigger up to 3 bursts, then stay silent
+        assertEquals(true, tracker.shouldInject(1L, "104.29.134.97", 19335, disc, nowMs = t0 + 500L))
+        assertEquals(false, tracker.shouldInject(1L, "104.29.134.97", 19335, disc, nowMs = t0 + 1000L))
+        assertEquals(false, tracker.shouldInject(1L, "104.29.134.97", 19335, disc, nowMs = t0 + 1500L))
+        assertNull(tracker.shouldInject(1L, "104.29.134.97", 19335, disc, nowMs = t0 + 2000L))
+
+        // Slow periodic STUN keepalive (> 8s) passes clean and resets burst counter for future stalls
+        assertNull(tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0))
+        assertEquals(false, tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 400L))
+        assertEquals(false, tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 800L))
+        assertEquals(false, tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 1200L))
+        assertNull(tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 1600L))
+        // 10s later (> 8s): slow keepalive passes clean, then fast retransmit gets fresh decoy burst!
+        assertNull(tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 12_000L))
+        assertEquals(false, tracker.shouldInject(2L, "104.29.134.97", 3478, stun, nowMs = t0 + 12_500L))
+    }
+
+    @Test
+    fun testVoiceSocketGuardPinsHealthySingleConsumeAndUnpinsOnStallOrNewCall() {
+        val guard = VoiceSocketGuard()
+        val ip = "104.29.134.97"
+        val port = 19335
+        fun ping(seq: Int) = byteArrayOf(
+            0x13, 0x37, 0xCA.toByte(), 0xFE.toByte(),
+            ((seq ushr 24) and 0xFF).toByte(), ((seq ushr 16) and 0xFF).toByte(),
+            ((seq ushr 8) and 0xFF).toByte(), (seq and 0xFF).toByte()
+        )
+        fun pong(seq: Int) = byteArrayOf(
+            0x13, 0x37, 0xF0.toByte(), 0x0D,
+            ((seq ushr 24) and 0xFF).toByte(), ((seq ushr 16) and 0xFF).toByte(),
+            ((seq ushr 8) and 0xFF).toByte(), (seq and 0xFF).toByte()
+        )
+        fun echo(ssrc: Int) = byteArrayOf(
+            0x00, 0x01, 0x00, 0x46,
+            ((ssrc ushr 24) and 0xFF).toByte(), ((ssrc ushr 16) and 0xFF).toByte(),
+            ((ssrc ushr 8) and 0xFF).toByte(), (ssrc and 0xFF).toByte()
+        ) + ByteArray(66)
+
+        var t = 50_000L
+        // Initial echo on assoc 10 passes
+        assertEquals(VoiceEchoAction.Pass, guard.onOutboundEcho(10L, ip, port, echo(12345), nowMs = t) { true })
+
+        // Duplicate pong for same seq must NOT count twice
+        assertTrue(guard.onOutboundPing(10L, ip, port, ping(1), nowMs = t + 1000L))
+        assertTrue(guard.onInboundPong(ip, port, 10L, pong(1), nowMs = t + 1060L))
+        assertFalse(guard.onInboundPong(ip, port, 10L, pong(1), nowMs = t + 1070L))
+
+        // Reach 4 distinct healthy pings
+        for (s in 2..4) {
+            t += 5000L
+            assertTrue(guard.onOutboundPing(10L, ip, port, ping(s), nowMs = t))
+            assertTrue(guard.onInboundPong(ip, port, 10L, pong(s), nowMs = t + 60L))
+        }
+
+        // Blind 60s rotation echo on new assoc 11 with same SSRC is dropped while assoc 10 is alive
+        val act1 = guard.onOutboundEcho(11L, ip, port, echo(12345), nowMs = t + 2000L) { it == 10L }
+        assertTrue(act1 is VoiceEchoAction.DropRedundantRotate && act1.activeAssocId == 10L && act1.logOnce)
+        val act2 = guard.onOutboundEcho(12L, ip, port, echo(12345), nowMs = t + 3000L) { it == 10L }
+        assertTrue(act2 is VoiceEchoAction.DropRedundantRotate && !act2.logOnce)
+
+        // If active assoc 10 closed, echo passes immediately
+        assertEquals(VoiceEchoAction.Pass, guard.onOutboundEcho(13L, ip, port, echo(12345), nowMs = t + 3500L) { false })
+
+        // If ping is overdue (> 2s), echo passes immediately
+        assertTrue(guard.onOutboundPing(10L, ip, port, ping(5), nowMs = t + 4000L))
+        assertEquals(VoiceEchoAction.Pass, guard.onOutboundEcho(14L, ip, port, echo(12345), nowMs = t + 6500L) { true })
+
+        // Re-establish healthy streak then start a brand-new call with new SSRC -> unpins immediately
+        t += 10_000L
+        for (s in 6..9) {
+            t += 5000L
+            assertTrue(guard.onOutboundPing(10L, ip, port, ping(s), nowMs = t))
+            assertTrue(guard.onInboundPong(ip, port, 10L, pong(s), nowMs = t + 50L))
+        }
+        assertEquals(VoiceEchoAction.Pass, guard.onOutboundEcho(15L, ip, port, echo(99999), nowMs = t + 1000L) { true })
+    }
+
+    @Test
+    fun testDnsWatchdogThreeStrikesAndNoDataVsNxDomain() {
+        val router = LocalSocks5Router(BrasletConfig(), protectSocket = { true }, protectDatagram = { true })
+        val t0 = 10_000L
+        // 1st and 2nd transient failures do not flip global poison flag; clean response resets counter
+        assertFalse(router.recordPlainDnsFailure(t0))
+        assertFalse(router.recordPlainDnsFailure(t0 + 1000L))
+        router.recordPlainDnsSuccess()
+        assertFalse(router.recordPlainDnsFailure(t0 + 2000L))
+        assertFalse(router.recordPlainDnsFailure(t0 + 3000L))
+        assertTrue(router.recordPlainDnsFailure(t0 + 4000L))
+
+        val q = DnsParser.buildAQuery("ipv6only.example.org", txId = 0x55AA)!!
+        val pq = DnsParser.parseQuestion(q)!!
+        val noDataPkt = DnsParser.buildEmptyNoError(q, pq.qEnd, hasEdns = false)
+        val nxPkt = DnsParser.buildNxDomain(q, pq.qEnd, hasEdns = false)
+        val stubPkt = DnsParser.buildAResponse(q, pq.qEnd, listOf("127.0.0.1"), ttl = 60, hasEdns = false)!!
+        val okPkt = DnsParser.buildAResponse(q, pq.qEnd, listOf("142.250.74.206"), ttl = 60, hasEdns = false)!!
+
+        assertEquals(LocalSocks5Router.SecureDnsResult.NoData, router.parseSecureDnsAnswer(noDataPkt))
+        assertEquals(LocalSocks5Router.SecureDnsResult.NxDomain, router.parseSecureDnsAnswer(nxPkt))
+        assertEquals(
+            LocalSocks5Router.SecureDnsResult.Addresses(listOf("142.250.74.206")),
+            router.parseSecureDnsAnswer(okPkt),
+        )
+        assertTrue(LocalSocks5Router.isSpoofedDnsAResponse(stubPkt))
+        assertFalse(LocalSocks5Router.isSpoofedDnsAResponse(okPkt))
+    }
+
+    @Test
+    fun testEvoStrictHttpValidationAutosaveAndDomainParity() {
+        val g = EvoStrategyFinder.parseEvoCode("evo1:0300/0304:tls_1w:sni_mid:0ms:none")!!
+        // HTTP 403 / 500 / malformed status / short body (< 24KB) must NOT pass
+        val err403 = "HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.US_ASCII) + ByteArray(30_000)
+        assertEquals("TLS_OK", EvoStrategyFinder.classifyHttpResponse(err403, 120, g).stage)
+        val malformed = "GARBAGE 200 OK\r\n\r\n".toByteArray(Charsets.US_ASCII) + ByteArray(30_000)
+        assertEquals("TLS_OK", EvoStrategyFinder.classifyHttpResponse(malformed, 120, g).stage)
+        val shortOk = "HTTP/1.1 200 OK\r\n\r\n".toByteArray(Charsets.US_ASCII) + ByteArray(2048)
+        assertEquals("TLS_OK", EvoStrategyFinder.classifyHttpResponse(shortOk, 120, g).stage)
+
+        // Unknown family must NOT silently fall back to youtube
+        assertNull(EvoStrategyFinder.familyTarget("unknown_site"))
+        assertEquals("youtube", EvoStrategyFinder.familyTarget("google")?.id)
+        assertNull(EvoStrategyFinder.familyForHost("cloudcode-pa.googleapis.com"))
+        assertEquals("youtube", EvoStrategyFinder.familyForHost("youtubei.googleapis.com"))
+
+        // Autosave requires verified2Of2 + consistent splitMode
+        val unverified = EvoResult("youtube", "www.youtube.com", "1.2.3.4", "UNVERIFIED", g.code(), 90.0, false, 500, 30000, 10, 1)
+        assertFalse(unverified.canAutoSave())
+        val verifiedPass = unverified.copy(status = "PASS", verified2Of2 = true)
+        assertTrue(verifiedPass.canAutoSave())
+        val mismatchPlain = verifiedPass.copy(bestCode = "evo1:PLAIN")
+        assertFalse(mismatchPlain.canAutoSave())
+
+        // Custom domains whitespace/port normalization + URI default all=0 + LOCAL_INFRA_SKIP
+        val (valid, invalid) = BrasletConfig.normalizeCustomDomains(
+            "example.org, https://News.Example.ORG:443/path  *.sub.site.io\nfoo.bar;bad_domain"
+        )
+        assertEquals(listOf("example.org", "news.example.org", "sub.site.io", "foo.bar"), valid)
+        assertEquals(listOf("bad_domain"), invalid)
+
+        val (uriDefault, errDefault) = BrasletConfig.parseProfileUri("quicbraslet://v1?eu=203.0.113.10:8444&token=MySecretTok99")
+        assertEquals("", errDefault)
+        assertFalse(uriDefault!!.routeAllApps)
+        val (uriAll, errAll) = BrasletConfig.parseProfileUri("quicbraslet://v1?eu=203.0.113.10:8444&token=MySecretTok99&all=1")
+        assertEquals("", errAll)
+        assertTrue(uriAll!!.routeAllApps)
+        assertTrue(uriAll.toShareUri().contains("all=1"))
+        assertFalse(uriDefault.toShareUri().contains("all="))
+
+        assertTrue(DomainRouter.domainMatches("dns-ai.ru", DomainRouter.LOCAL_INFRA_SKIP))
+        assertTrue(DomainRouter.domainMatches("ag-proxy3.nova-app.eu", DomainRouter.LOCAL_INFRA_SKIP))
     }
 
     private fun buildMinimalTlsClientHelloRecord(host: String, includeEch: Boolean = false): ByteArray {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.quicbraslet.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 32
-        versionName = "2.0.1-beta.1"
+        versionCode = 38
+        versionName = "2.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("ru", "en")
         ndk {

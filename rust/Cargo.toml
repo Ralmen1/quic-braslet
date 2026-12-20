@@ -1,6 +1,6 @@
 [package]
 name = "quic-braslet"
-version = "2.0.1-beta.1"
+version = "2.0.1"
 edition = "2021"
 description = "QuicBraslet native Rust Windows client (RFC 9000 QUIC Migration + SPLIT_0300_0304 + Evo-Engine + StallBreak + DNS-Ignition)"
 license = "MIT"

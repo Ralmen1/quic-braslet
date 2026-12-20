@@ -514,6 +514,8 @@
     else if (top.type === "servers") renderServersPage(stage);
     else if (top.type === "profile_editor") renderProfileEditorPage(stage, top.profileId);
     else if (top.type === "services") renderServicesPage(stage);
+    else if (top.type === "custom_domains") renderCustomDomainsPage(stage);
+    else if (top.type === "custom_apps") renderCustomAppsPage(stage);
     else if (top.type === "ring") renderRingPage(stage);
     else if (top.type === "display") renderDisplayPage(stage);
     else if (top.type === "alerts") renderAlertsPage(stage);
@@ -532,7 +534,8 @@
       use_tls: true,
       eu_endpoint: "95.182.96.140:8443",
       route_all_apps: false,
-      extra_tcp_domains: []
+      extra_tcp_domains: [],
+      extra_apps: []
     };
   }
 
@@ -544,7 +547,9 @@
       p.enable_chatgpt, p.enable_claude, p.enable_instagram,
       p.enable_telegram, p.enable_discord_tcp, p.enable_books_forums, p.enable_supercell
     ].filter(Boolean).length;
-    return `${p.name} | Группы ${cnt} из 7 | Домены ${(p.extra_tcp_domains || []).length}`;
+    const appsCnt = (p.extra_apps || []).length;
+    const appsPart = appsCnt > 0 ? ` | Приложения ${appsCnt}` : "";
+    return `${p.name} | Группы ${cnt} из 7 | Домены ${(p.extra_tcp_domains || []).length}${appsPart}`;
   }
 
   // 1) Settings Menu
@@ -858,7 +863,8 @@
         enable_discord_tcp: ro ? true : !!prof.enable_discord_tcp,
         enable_books_forums: ro ? true : !!prof.enable_books_forums,
         enable_supercell: ro ? false : !!prof.enable_supercell,
-        extra_text: ro ? "" : (prof.extra_tcp_domains || []).join(", "),
+        extra_text: ro ? "" : (prof.extra_tcp_domains || []).join("\n"),
+        extra_apps: ro ? [] : [...(prof.extra_apps || [])],
         err: ""
       };
       state.services_dirty = false;
@@ -875,6 +881,15 @@
     ];
     if (!ro) groups.push(["enable_supercell", "Игры Supercell (Brawl Stars)"]);
 
+    const domList = parseDraftDomains(sd.extra_text);
+    const domPreview = domList.length
+      ? domList.slice(0, 2).join(", ") + (domList.length > 2 ? ` +${domList.length - 2}` : "")
+      : "Не добавлены";
+    const appList = sd.extra_apps || [];
+    const appPreview = appList.length
+      ? appList.slice(0, 2).join(", ") + (appList.length > 2 ? ` +${appList.length - 2}` : "")
+      : "Не выбраны";
+
     el.innerHTML = `
       <div class="summary-box">
         <div style="font-size:13px;font-weight:700;color:var(--text)">Профиль: ${esc(prof.name)}</div>
@@ -888,7 +903,28 @@
         <div class="hint-txt">Зарубежные сайты и приложения идут через ваш сервер автоматически. РФ-сайты, банки и игры работают напрямую.</div>
         <div class="divider"></div>
       `}
-      <div id="svc-manual" class="${!ro && sd.route_all_apps ? "hidden" : ""}" style="display:flex;flex-direction:column;gap:2px">
+      <div id="svc-manual" class="${!ro && sd.route_all_apps ? "hidden" : ""}" style="display:flex;flex-direction:column;gap:4px">
+        ${ro ? "" : `
+          <div class="svc-nav-group">
+            <button id="svc-open-domains" class="svc-nav-row" type="button">
+              <span class="svc-nav-ico">${domainIconSvg(16)}</span>
+              <div class="svc-nav-info">
+                <div class="svc-nav-title"><span>Свои домены</span><span class="svc-nav-cnt">${domList.length}</span></div>
+                <div class="svc-nav-sub">${esc(domPreview)}</div>
+              </div>
+              <svg class="svc-nav-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+            <button id="svc-open-apps" class="svc-nav-row" type="button">
+              <span class="svc-nav-ico">${appFallbackSvg(16)}</span>
+              <div class="svc-nav-info">
+                <div class="svc-nav-title"><span>Свои приложения</span><span class="svc-nav-cnt">${appList.length}</span></div>
+                <div class="svc-nav-sub">${esc(appPreview)}</div>
+              </div>
+              <svg class="svc-nav-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+          ${sd.err ? `<div class="field-err">${esc(sd.err)}</div>` : ""}
+        `}
         ${groups.map(([k, lbl], idx) => `
           ${idx > 0 ? '<div class="divider"></div>' : ""}
           <div class="toggle-row">
@@ -896,11 +932,6 @@
             <button class="switch svc-sw${sd[k] ? " on" : ""}" data-key="${k}" type="button" ${ro ? "disabled" : ""}></button>
           </div>
         `).join("")}
-        ${ro ? "" : `
-          <div class="field-label" style="margin-top:6px">Свои домены через запятую</div>
-          <input id="svc-extra" class="text-input${sd.err ? " error" : ""}" type="text" placeholder="example.org, news.example.org" value="${esc(sd.extra_text)}" />
-          ${sd.err ? `<div class="field-err">${esc(sd.err)}</div>` : ""}
-        `}
       </div>
       <div class="hint-txt">${ro
         ? "Настройки встроенного EU-сервера фиксированы (только просмотр). Чтобы включить режим «Все сайты» или добавить свои домены, выберите свой сервер."
@@ -923,12 +954,23 @@
           renderServicesPage(el);
         };
       });
-      const inExtra = el.querySelector("#svc-extra");
-      inExtra.oninput = () => {
-        sd.extra_text = inExtra.value;
-        sd.err = "";
-        state.services_dirty = true;
-      };
+      const btnDom = el.querySelector("#svc-open-domains");
+      if (btnDom) {
+        btnDom.onclick = () => pushSheetPage({ type: "custom_domains", title: "Свои домены", showBack: true });
+      }
+      const btnApps = el.querySelector("#svc-open-apps");
+      if (btnApps) {
+        btnApps.onclick = () => {
+          state._appsSub = {
+            loading: true,
+            filter: "all",
+            query: "",
+            apps: (state._appsSub && state._appsSub.apps) ? state._appsSub.apps : []
+          };
+          pushSheetPage({ type: "custom_apps", title: "Свои приложения", showBack: true });
+          post({ cmd: "list_running_apps" });
+        };
+      }
       el.querySelector("#svc-save").onclick = () => {
         post({
           cmd: "save_services",
@@ -941,11 +983,249 @@
             enable_discord_tcp: sd.enable_discord_tcp,
             enable_books_forums: sd.enable_books_forums,
             enable_supercell: sd.enable_supercell,
-            extra_tcp_domains_raw: sd.extra_text
+            extra_tcp_domains_raw: sd.extra_text,
+            extra_apps: sd.extra_apps
           }
         });
       };
     }
+  }
+
+  const DOMAIN_BADGE_COLORS = ["#10B981", "#3B82F6", "#8B5CF6", "#F59E0B", "#EC4899", "#06B6D4", "#6366F1"];
+  function domainBadgeColor(dom) {
+    let h = 0;
+    for (let i = 0; i < dom.length; i++) h = ((h * 31) + dom.charCodeAt(i)) >>> 0;
+    return DOMAIN_BADGE_COLORS[h % DOMAIN_BADGE_COLORS.length];
+  }
+
+  function parseDraftDomains(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const chunk of String(raw || "").split(/[,;\s]+/)) {
+      let item = chunk.trim().toLowerCase();
+      if (!item) continue;
+      const idxProto = item.indexOf("://");
+      if (idxProto >= 0) item = item.slice(idxProto + 3);
+      const idxSlash = item.indexOf("/");
+      if (idxSlash >= 0) item = item.slice(0, idxSlash);
+      const idxPort = item.lastIndexOf(":");
+      if (idxPort > 0 && /^\d+$/.test(item.slice(idxPort + 1))) {
+        item = item.slice(0, idxPort);
+      }
+      item = item.replace(/^\.+|\.+$/g, "");
+      if (item.startsWith("*.")) item = item.slice(2);
+      if (item && item.includes(".") && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  function domainIconSvg(size = 14) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+  }
+
+  function appFallbackSvg(size = 14) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>`;
+  }
+
+  function appIconHtml(exe, cls, iconUrl) {
+    const key = String(exe || "").toLowerCase();
+    const src = iconUrl || (state.app_icons && state.app_icons[key]) || "";
+    if (src) {
+      return `<img class="${cls}" src="${src}" alt="" />`;
+    }
+    return `<span class="${cls}">${appFallbackSvg(15)}</span>`;
+  }
+
+  function renderCustomDomainsPage(el) {
+    const sd = state.services_draft;
+    if (!sd) {
+      doPopOrClose();
+      return;
+    }
+    const doms = parseDraftDomains(sd.extra_text);
+    el.innerHTML = `
+      <div class="row-flex">
+        <input id="dom-input" class="text-input grow" type="text" placeholder="ubisoft.com, x.com или пачкой..." />
+        <button id="dom-add" class="btn-primary btn-sm" type="button">Добавить</button>
+      </div>
+      <div class="row-flex" style="justify-content:space-between">
+        <span class="hint-txt">Через запятую, пробел или вставкой пачкой</span>
+        ${doms.length ? `<button id="dom-clear" class="link-btn danger" type="button">Очистить</button>` : ""}
+      </div>
+      <div class="domain-list subpage-scroll" id="dom-list">
+        ${doms.length ? doms.map((d) => `
+          <div class="domain-row">
+            <span class="domain-badge" style="background:${domainBadgeColor(d)}">${esc(d[0].toUpperCase())}</span>
+            <span class="domain-name">${esc(d)}</span>
+            <button class="app-chip-del domain-del" data-dom="${esc(d)}" type="button" aria-label="Удалить">&times;</button>
+          </div>
+        `).join("") : `<div class="hint-txt" style="text-align:center;padding:28px 8px">Список пуст. Введите домены выше и нажмите Enter.</div>`}
+      </div>
+      <button id="dom-done" class="btn-primary" type="button" style="margin-top:4px">Готово (${doms.length})</button>
+    `;
+
+    const inp = el.querySelector("#dom-input");
+    const addFn = () => {
+      const added = parseDraftDomains(inp.value);
+      if (!added.length) return;
+      const cur = parseDraftDomains(sd.extra_text);
+      for (const d of added) {
+        if (!cur.includes(d)) cur.unshift(d);
+      }
+      sd.extra_text = cur.join("\n");
+      sd.err = "";
+      state.services_dirty = true;
+      renderCustomDomainsPage(el);
+      const inp2 = el.querySelector("#dom-input");
+      if (inp2) inp2.focus();
+    };
+    el.querySelector("#dom-add").onclick = addFn;
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addFn();
+      }
+    };
+    const btnClr = el.querySelector("#dom-clear");
+    if (btnClr) {
+      btnClr.onclick = () => {
+        sd.extra_text = "";
+        sd.err = "";
+        state.services_dirty = true;
+        renderCustomDomainsPage(el);
+      };
+    }
+    el.querySelectorAll(".domain-del").forEach((btn) => {
+      btn.onclick = () => {
+        const target = (btn.getAttribute("data-dom") || "").toLowerCase();
+        const kept = parseDraftDomains(sd.extra_text).filter((d) => d !== target);
+        sd.extra_text = kept.join("\n");
+        state.services_dirty = true;
+        renderCustomDomainsPage(el);
+      };
+    });
+    el.querySelector("#dom-done").onclick = () => doPopOrClose();
+  }
+
+  function renderCustomAppsPage(el) {
+    const sd = state.services_draft;
+    if (!sd) {
+      doPopOrClose();
+      return;
+    }
+    if (!state._appsSub) {
+      state._appsSub = { loading: true, filter: "all", query: "", apps: [] };
+    }
+    const sub = state._appsSub;
+    const selSet = new Set((sd.extra_apps || []).map((x) => x.toLowerCase()));
+    el.innerHTML = `
+      <div class="row-flex">
+        <input id="app-search" class="text-input grow" type="text" placeholder="Поиск приложения..." value="${esc(sub.query || "")}" />
+        <button id="app-pick-exe" class="btn-secondary btn-sm" type="button">+ .exe</button>
+      </div>
+      <div class="row-flex" style="justify-content:space-between">
+        <div class="seg-tabs">
+          <button id="app-flt-all" class="seg-tab${sub.filter === "all" ? " active" : ""}" type="button">Все (${(sub.apps || []).length})</button>
+          <button id="app-flt-sel" class="seg-tab${sub.filter === "selected" ? " active" : ""}" type="button">Выбранные (${selSet.size})</button>
+        </div>
+        <button id="app-refresh" class="link-btn" type="button">Обновить</button>
+      </div>
+      <div class="proc-list subpage-scroll" id="proc-list"></div>
+      <button id="app-done" class="btn-primary" type="button" style="margin-top:4px">Готово (${selSet.size})</button>
+    `;
+
+    const inp = el.querySelector("#app-search");
+    inp.oninput = () => {
+      sub.query = inp.value;
+      updateCustomAppsList();
+    };
+    el.querySelector("#app-pick-exe").onclick = () => post({ cmd: "pick_exe_file" });
+    el.querySelector("#app-flt-all").onclick = () => {
+      sub.filter = "all";
+      renderCustomAppsPage(el);
+    };
+    el.querySelector("#app-flt-sel").onclick = () => {
+      sub.filter = "selected";
+      renderCustomAppsPage(el);
+    };
+    el.querySelector("#app-refresh").onclick = () => {
+      sub.loading = true;
+      updateCustomAppsList();
+      post({ cmd: "list_running_apps" });
+    };
+    el.querySelector("#app-done").onclick = () => doPopOrClose();
+    updateCustomAppsList();
+  }
+
+  function updateCustomAppsList() {
+    const sd = state.services_draft;
+    const sub = state._appsSub;
+    const listEl = $("proc-list");
+    if (!sd || !sub || !listEl) return;
+    const selSet = new Set((sd.extra_apps || []).map((x) => x.toLowerCase()));
+    const byKey = new Map();
+    for (const a of (sub.apps || [])) {
+      const k = String(a.exe || "").toLowerCase();
+      if (k && !byKey.has(k)) byKey.set(k, a);
+    }
+    for (const k of selSet) {
+      if (!byKey.has(k)) {
+        byKey.set(k, { exe: k, path: "Добавлено вручную", pid: 0, icon: (state.app_icons && state.app_icons[k]) || "" });
+      }
+    }
+    const allItems = Array.from(byKey.values());
+    const q = (sub.query || "").trim().toLowerCase();
+    const filtered = allItems.filter((a) => {
+      const k = String(a.exe || "").toLowerCase();
+      if (sub.filter === "selected" && !selSet.has(k)) return false;
+      if (!q) return true;
+      return k.includes(q) || String(a.path || "").toLowerCase().includes(q);
+    });
+
+    const btnAll = $("app-flt-all");
+    const btnSel = $("app-flt-sel");
+    const btnDone = $("app-done");
+    if (btnAll) btnAll.textContent = `Все (${allItems.length})`;
+    if (btnSel) btnSel.textContent = `Выбранные (${selSet.size})`;
+    if (btnDone) btnDone.textContent = `Готово (${selSet.size})`;
+
+    if (sub.loading && !allItems.length) {
+      listEl.innerHTML = `<div class="hint-txt" style="text-align:center;padding:24px 8px">Загрузка списка процессов...</div>`;
+      return;
+    }
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="hint-txt" style="text-align:center;padding:24px 8px">Ничего не найдено</div>`;
+      return;
+    }
+    listEl.innerHTML = filtered.map((a) => {
+      const key = String(a.exe || "").toLowerCase();
+      const on = selSet.has(key);
+      return `
+        <div class="proc-row${on ? " checked" : ""}" data-exe="${esc(key)}">
+          ${appIconHtml(a.exe, "proc-ico", a.icon)}
+          <div class="proc-info">
+            <div class="proc-exe">${esc(a.exe)}</div>
+            <div class="proc-path">${esc(a.path || `PID ${a.pid}`)}</div>
+          </div>
+          <span class="switch${on ? " on" : ""}" style="pointer-events:none"></span>
+        </div>
+      `;
+    }).join("");
+    listEl.querySelectorAll(".proc-row").forEach((row) => {
+      row.onclick = () => {
+        const key = row.getAttribute("data-exe") || "";
+        if (!key) return;
+        const set = new Set((sd.extra_apps || []).map((x) => x.toLowerCase()));
+        if (set.has(key)) set.delete(key);
+        else set.add(key);
+        sd.extra_apps = Array.from(set).sort();
+        state.services_dirty = true;
+        updateCustomAppsList();
+      };
+    });
   }
 
   // 5) Evo-Engine Page
@@ -1678,6 +1958,41 @@
           "Переподключиться",
           () => post({ cmd: "reconnect_now" })
         );
+      }
+    } else if (msg.type === "running_apps_done") {
+      const list = Array.isArray(msg.apps) ? msg.apps : [];
+      if (!state.app_icons) state.app_icons = {};
+      for (const a of list) {
+        if (a && a.exe && a.icon) {
+          state.app_icons[String(a.exe).toLowerCase()] = a.icon;
+        }
+      }
+      if (!state._appsSub) state._appsSub = { loading: false, filter: "all", query: "", apps: [] };
+      state._appsSub.loading = false;
+      state._appsSub.apps = list;
+      const top = state.sheet_stack[state.sheet_stack.length - 1];
+      if (top && top.type === "custom_apps") {
+        updateCustomAppsList();
+      }
+    } else if (msg.type === "exe_picked") {
+      const exe = (msg.exe || "").trim().toLowerCase();
+      if (exe && msg.icon) {
+        if (!state.app_icons) state.app_icons = {};
+        state.app_icons[exe] = msg.icon;
+      }
+      if (exe && state.services_draft) {
+        if (!state.services_draft.extra_apps.includes(exe)) {
+          state.services_draft.extra_apps.push(exe);
+          state.services_draft.extra_apps.sort();
+          state.services_dirty = true;
+        }
+        const top = state.sheet_stack[state.sheet_stack.length - 1];
+        const stage = $("sheet-body").querySelector(".page-stage");
+        if (top && top.type === "custom_apps") {
+          updateCustomAppsList();
+        } else if (stage && top && top.type === "services") {
+          renderServicesPage(stage);
+        }
       }
     } else if (msg.type === "services_error") {
       if (state.services_draft) {

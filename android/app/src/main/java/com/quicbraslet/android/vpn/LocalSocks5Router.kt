@@ -13,8 +13,11 @@ import com.quicbraslet.android.core.HelperRelayClient
 import com.quicbraslet.android.core.QuicInitialParser
 import com.quicbraslet.android.core.RuntimeStats
 import com.quicbraslet.android.core.StrategyGenome
+import com.quicbraslet.android.core.StunVoiceTracker
 import com.quicbraslet.android.core.TelegramWsBridge
 import com.quicbraslet.android.core.TlsSniParser
+import com.quicbraslet.android.core.VoiceEchoAction
+import com.quicbraslet.android.core.VoiceSocketGuard
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -30,8 +33,10 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-process RFC 1928 SOCKS5 server (TCP CONNECT + UDP ASSOCIATE) fed by hev-socks5-tunnel.
@@ -65,9 +70,17 @@ class LocalSocks5Router(
     private val localIpv4Cache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val secureDnsCache = ConcurrentHashMap<String, Pair<List<String>, Long>>()
     private val secureDnsInFlight = ConcurrentHashMap<String, SecureDnsWaiter>()
-    private val secureDnsNegUntilMs = ConcurrentHashMap<String, Long>()
+    private val secureDnsNegCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+    private val dnsSemaphore = Semaphore(64)
+    private val dnsFailureLock = Any()
+    private var dnsFailureWindowStartMs = 0L
+    private var dnsFailureCount = 0
     private val preferredEncryptedDnsIdx = AtomicInteger(0)
     @Volatile private var udpDnsPoisonedUntilMs: Long = 0L
+    private val stunVoiceTracker = StunVoiceTracker()
+    private val voiceSocketGuard = VoiceSocketGuard()
+    private val nextUdpAssocId = AtomicLong(1L)
+    private val activeVoiceAssocs = ConcurrentHashMap<Long, AtomicBoolean>()
     private val quicIncompatibleUntilMs = ConcurrentHashMap<String, Long>()
     private val nextFid = AtomicInteger(1)
     private val nextCid = AtomicInteger(1)
@@ -78,6 +91,7 @@ class LocalSocks5Router(
     private val tlsRecOobWins = AtomicInteger(0)
     private val ggcQuicDirectValidated = AtomicInteger(0)
     private val ggcQuicFailCount = AtomicInteger(0)
+    private val bridgeBypassUntilMs = ConcurrentHashMap<String, Long>()
     private val fallbackWinDomains = ConcurrentHashMap<BypassStrategy, MutableSet<String>>()
     private val deadIpv4UntilMs = ConcurrentHashMap<String, Long>()
     private val deadIpv6UntilMs = ConcurrentHashMap<String, Long>()
@@ -85,9 +99,15 @@ class LocalSocks5Router(
     private val healthyInstagramIpv4s = CopyOnWriteArrayList<String>()
     @Volatile private var lastFallbackWinner: BypassStrategy? = null
 
+    internal sealed class SecureDnsResult {
+        data class Addresses(val ips: List<String>) : SecureDnsResult()
+        object NoData : SecureDnsResult()
+        object NxDomain : SecureDnsResult()
+    }
+
     private class SecureDnsWaiter {
         val latch = java.util.concurrent.CountDownLatch(1)
-        @Volatile var result: List<String>? = null
+        @Volatile var result: SecureDnsResult? = null
     }
 
     private fun isPublicIpv4(host: String): Boolean = Companion.isPublicIpv4(host)
@@ -97,8 +117,32 @@ class LocalSocks5Router(
         return until > 0L && nowMs < until
     }
 
+    internal fun recordPlainDnsSuccess() {
+        synchronized(dnsFailureLock) {
+            dnsFailureWindowStartMs = 0L
+            dnsFailureCount = 0
+        }
+    }
+
+    internal fun recordPlainDnsFailure(nowMs: Long = System.currentTimeMillis()): Boolean {
+        synchronized(dnsFailureLock) {
+            if (dnsFailureWindowStartMs == 0L || nowMs - dnsFailureWindowStartMs > DNS_FAILURE_WINDOW_MS) {
+                dnsFailureWindowStartMs = nowMs
+                dnsFailureCount = 0
+            }
+            dnsFailureCount++
+            if (dnsFailureCount < DNS_FAILURE_THRESHOLD) {
+                return false
+            }
+            dnsFailureWindowStartMs = 0L
+            dnsFailureCount = 0
+            return true
+        }
+    }
+
     private fun markUdpDnsPoisoned(sampleHost: String, nowMs: Long = System.currentTimeMillis()) {
         udpDnsPoisonedUntilMs = nowMs + UDP_DNS_POISONED_TTL_MS
+        recordPlainDnsSuccess()
         if (addSeenLog("dns:encrypted-fallback")) {
             RuntimeStats.log("[DNS-ЗАЩИТА] Провайдер блокирует/подменяет обычный DNS ($sampleHost) -> перехожу на шифрованный DoT/DoH")
         }
@@ -146,6 +190,33 @@ class LocalSocks5Router(
             isHelperHost(h)
     }
 
+    internal fun isBridgeBypassed(host: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        val until = bridgeBypassUntilMs[h]
+        if (until != null) {
+            if (nowMs < until) return true
+            bridgeBypassUntilMs.remove(h, until)
+        }
+        val ck = ggcClusterKey(h)
+        if (ck != null) {
+            val cUntil = bridgeBypassUntilMs[ck]
+            if (cUntil != null) {
+                if (nowMs < cUntil) return true
+                bridgeBypassUntilMs.remove(ck, cUntil)
+            }
+        }
+        return false
+    }
+
+    internal fun markBridgeBypassed(host: String, ttlMs: Long = 900_000L, nowMs: Long = System.currentTimeMillis()) {
+        val h = host.lowercase().trimEnd('.')
+        if (h.isEmpty()) return
+        if (bridgeBypassUntilMs.size > 512) bridgeBypassUntilMs.clear()
+        val exp = nowMs + ttlMs
+        bridgeBypassUntilMs[h] = exp
+        ggcClusterKey(h)?.let { ck -> bridgeBypassUntilMs[ck] = exp }
+    }
+
     private fun isQuicIncompatible(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
         val now = System.currentTimeMillis()
@@ -187,6 +258,7 @@ class LocalSocks5Router(
         strategyCache.clear()
         evoRecipeBypassedFamilies.clear()
         stallEscalatedDomains.clear()
+        bridgeBypassUntilMs.clear()
         tlsRecOobWins.set(0)
         ggcQuicDirectValidated.set(0)
         ggcQuicFailCount.set(0)
@@ -200,9 +272,12 @@ class LocalSocks5Router(
         dnsCache.clear()
         localIpv4Cache.clear()
         secureDnsCache.clear()
-        secureDnsNegUntilMs.clear()
+        secureDnsNegCache.clear()
+        recordPlainDnsSuccess()
         udpDnsPoisonedUntilMs = 0L
         preferredEncryptedDnsIdx.set(0)
+        stunVoiceTracker.clear()
+        voiceSocketGuard.clear()
         seenDebugUdp.clear()
         TelegramWsBridge.clearDirectTgBlocked()
         if (isDebug()) RuntimeStats.debug("[DEV-NET] Сеть изменилась -> сброс кэша стратегий и DNS")
@@ -300,7 +375,7 @@ class LocalSocks5Router(
         deadIpv6UntilMs[ip] = System.currentTimeMillis() + ttlMs
     }
 
-    private fun queryDoTEndpoint(ep: SecureDnsEndpoint, query: ByteArray): List<String>? {
+    private fun queryDoTEndpoint(ep: SecureDnsEndpoint, query: ByteArray): SecureDnsResult? {
         val factory = try {
             javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
         } catch (_: Exception) {
@@ -341,7 +416,7 @@ class LocalSocks5Router(
         }
     }
 
-    private fun queryTcpDnsEndpoint(ep: SecureDnsEndpoint, query: ByteArray): List<String>? {
+    private fun queryTcpDnsEndpoint(ep: SecureDnsEndpoint, query: ByteArray): SecureDnsResult? {
         var raw: Socket? = null
         try {
             raw = Socket()
@@ -368,15 +443,16 @@ class LocalSocks5Router(
         }
     }
 
-    /** null = transport/server failure (try next endpoint), empty = authoritative negative (NXDOMAIN / NODATA). */
-    private fun parseSecureDnsAnswer(resp: ByteArray, length: Int = resp.size): List<String>? {
+    /** null = transport/server failure (try next endpoint), NoData/NxDomain = authoritative negative. */
+    internal fun parseSecureDnsAnswer(resp: ByteArray, length: Int = resp.size): SecureDnsResult? {
         val rc = DnsParser.parseRcode(resp, length)
-        if (rc == 3) return emptyList()
+        if (rc == 3) return SecureDnsResult.NxDomain
         if (rc != 0) return null
-        return DnsParser.parseAAnswers(resp, length).filter { isPublicIpv4(it) }.distinct()
+        val ips = DnsParser.parseAAnswers(resp, length).filter { isPublicIpv4(it) }.distinct()
+        return if (ips.isNotEmpty()) SecureDnsResult.Addresses(ips) else SecureDnsResult.NoData
     }
 
-    private fun queryDoHEndpoint(ep: SecureDnsEndpoint, query: ByteArray): List<String>? {
+    private fun queryDoHEndpoint(ep: SecureDnsEndpoint, query: ByteArray): SecureDnsResult? {
         val factory = try {
             javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
         } catch (_: Exception) {
@@ -469,17 +545,19 @@ class LocalSocks5Router(
     }
 
     /**
-     * Returns public IPv4 list on success, empty list on authoritative negative (NXDOMAIN / NODATA),
+     * Returns public IPv4 Addresses on success, authoritative NoData/NxDomain on negative answer,
      * or null when every encrypted endpoint (and helper) failed.
      */
-    private fun resolveIpv4Encrypted(host: String, allowRelayFallback: Boolean = true): List<String>? {
+    private fun resolveIpv4EncryptedResult(host: String, allowRelayFallback: Boolean = true): SecureDnsResult? {
         val h = host.lowercase().trimEnd('.')
-        if (h.isEmpty() || !h.contains('.')) return emptyList()
-        getCachedSecureDns(h)?.let { return it }
-        val negUntil = secureDnsNegUntilMs[h]
-        if (negUntil != null) {
-            if (System.currentTimeMillis() < negUntil) return emptyList()
-            secureDnsNegUntilMs.remove(h, negUntil)
+        if (h.isEmpty() || !h.contains('.')) return SecureDnsResult.NoData
+        getCachedSecureDns(h)?.let { return SecureDnsResult.Addresses(it) }
+        val negEntry = secureDnsNegCache[h]
+        if (negEntry != null) {
+            if (System.currentTimeMillis() < negEntry.second) {
+                return if (negEntry.first) SecureDnsResult.NxDomain else SecureDnsResult.NoData
+            }
+            secureDnsNegCache.remove(h, negEntry)
         }
 
         val newWaiter = SecureDnsWaiter()
@@ -489,8 +567,7 @@ class LocalSocks5Router(
             return existing.result
         }
 
-        var resolved: List<String>? = null
-        var negative = false
+        var resolved: SecureDnsResult? = null
         try {
             val query = DnsParser.buildAQuery(h)
             if (query != null) {
@@ -500,44 +577,44 @@ class LocalSocks5Router(
                     if (!running) break
                     val idx = (startIdx + step) % n
                     val ep = ENCRYPTED_DNS_ENDPOINTS[idx]
-                    val ips = when (ep.transport) {
+                    val ans = when (ep.transport) {
                         DNS_TRANSPORT_DOH -> queryDoHEndpoint(ep, query)
                         DNS_TRANSPORT_TCP53 -> queryTcpDnsEndpoint(ep, query)
                         else -> queryDoTEndpoint(ep, query)
                     } ?: continue
-                    if (ips.isEmpty()) {
-                        // Encrypted resolver answered NXDOMAIN/NODATA: stop here instead of hammering all endpoints
-                        preferredEncryptedDnsIdx.set(idx)
-                        negative = true
-                        break
-                    }
                     preferredEncryptedDnsIdx.set(idx)
-                    resolved = ips
-                    if (isDebug()) {
-                        RuntimeStats.debug("[DEV-DNS] SECURE(${ep.label}) $h -> ${ips.joinToString(",")}")
+                    resolved = ans
+                    if (ans is SecureDnsResult.Addresses && isDebug()) {
+                        RuntimeStats.debug("[DEV-DNS] SECURE(${ep.label}) $h -> ${ans.ips.joinToString(",")}")
                     }
                     break
                 }
             }
-            if (resolved == null && !negative && allowRelayFallback) {
+            if (resolved == null && allowRelayFallback) {
                 val eu = relayEu
                 if (eu != null && config.mode == BrasletConfig.MODE_ONLINE) {
                     val remoteIp = resolveRemoteIpv4(h, eu)
                     if (remoteIp != null && isPublicIpv4(remoteIp)) {
-                        resolved = listOf(remoteIp)
+                        resolved = SecureDnsResult.Addresses(listOf(remoteIp))
                         if (isDebug()) {
                             RuntimeStats.debug("[DEV-DNS] SECURE(helper) $h -> $remoteIp")
                         }
                     }
                 }
             }
-            val r = resolved
-            if (r != null && r.isNotEmpty()) {
-                putCachedSecureDns(h, r)
-            } else if (negative) {
-                resolved = emptyList()
-                if (secureDnsNegUntilMs.size > 512) secureDnsNegUntilMs.clear()
-                secureDnsNegUntilMs[h] = System.currentTimeMillis() + 60_000L
+            when (val r = resolved) {
+                is SecureDnsResult.Addresses -> {
+                    if (r.ips.isNotEmpty()) putCachedSecureDns(h, r.ips)
+                }
+                SecureDnsResult.NxDomain -> {
+                    if (secureDnsNegCache.size > 512) secureDnsNegCache.clear()
+                    secureDnsNegCache[h] = true to (System.currentTimeMillis() + 60_000L)
+                }
+                SecureDnsResult.NoData -> {
+                    if (secureDnsNegCache.size > 512) secureDnsNegCache.clear()
+                    secureDnsNegCache[h] = false to (System.currentTimeMillis() + 60_000L)
+                }
+                null -> {}
             }
         } finally {
             newWaiter.result = resolved
@@ -548,7 +625,7 @@ class LocalSocks5Router(
     }
 
     private fun resolveIpv4ViaDoT(host: String): List<String> =
-        resolveIpv4Encrypted(host, allowRelayFallback = false) ?: emptyList()
+        (resolveIpv4EncryptedResult(host, allowRelayFallback = false) as? SecureDnsResult.Addresses)?.ips ?: emptyList()
 
     private fun resolveLocalIpv4ForSni(sni: String): String? {
         val h = sni.lowercase().trimEnd('.')
@@ -704,6 +781,7 @@ class LocalSocks5Router(
     }
 
     private class PipeStats {
+        var videoStartMs: Long? = null
         @Volatile var txBytes: Long = 0L
         @Volatile var rxBytes: Long = 0L
         @Volatile var firstRxAtMs: Long = 0L
@@ -793,6 +871,9 @@ class LocalSocks5Router(
             try { ds.close() } catch (_: Exception) {}
         }
         activeDatagrams.clear()
+        activeVoiceAssocs.clear()
+        stunVoiceTracker.clear()
+        voiceSocketGuard.clear()
         try { relayEu?.close() } catch (_: Exception) {}
         relayEu = null
         try { relayMsk?.close() } catch (_: Exception) {}
@@ -943,13 +1024,16 @@ class LocalSocks5Router(
                     }
                 }
                 val connectTimeoutMs = if (isTg) 1500 else if (dstPort == 443) 2000 else 5000
+                var initialConnectMs: Long? = null
                 if (!skipInitialConnect) {
                     up = Socket()
                     if (!trackSocket(up)) return
                     protectSocket(up)
                     up.tcpNoDelay = true
                     try {
+                        val connectStart = System.nanoTime()
                         up.connect(InetSocketAddress(dstHost, dstPort), connectTimeoutMs)
+                        initialConnectMs = (System.nanoTime() - connectStart) / 1_000_000L
                     } catch (e: Exception) {
                         if (dbg) {
                             val ms = System.currentTimeMillis() - t0
@@ -1089,6 +1173,7 @@ class LocalSocks5Router(
                     label = tls.sni
                     val res = handshakeWithAutoAdapt(
                         initialUp = up,
+                        initialConnectMs = initialConnectMs,
                         cliOut = out,
                         dstHost = dstHost,
                         dstPort = dstPort,
@@ -1276,15 +1361,17 @@ class LocalSocks5Router(
                 // at 0 server bytes) so YouTube assigns Russian ISP GGC nodes. On a personal EU server where
                 // googlevideo.com is bridged via EU, keep youtubei.googleapis.com on EU too so YouTube assigns
                 // reachable EU GGC nodes instead of Russian ISP GGCs that drop EU traffic.
-                val preferLocalForGeo = (isPublicHelper && sni.equals("youtubei.googleapis.com", ignoreCase = true)) ||
-                    isAltTlsPort ||
-                    DomainRouter.domainMatches(sni, listOf("discord.media")) ||
+                val preferLocalForGeo = (isPublicHelper && (
+                    sni.equals("youtubei.googleapis.com", ignoreCase = true) ||
+                        isAltTlsPort ||
+                        DomainRouter.domainMatches(sni, listOf("discord.media"))
+                    )) ||
                     DomainRouter.isStunOrTurnHost(sni) ||
                     DomainRouter.isDnsIgnitionDomain(sni)
                 val isStallEscalated = sni.isNotEmpty() &&
                     (stallEscalatedDomains[sni]?.let { System.currentTimeMillis() < it } == true)
                 val euOnlineReachable = (relayEu != null && relayEu?.isClosed != true)
-                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && euOnlineReachable && !isLocalInfraOrDirect(sni) && !preferLocalForGeo && (
+                val shouldUseBridge = sni.isNotEmpty() && !tcpBridgeDisabled && euOnlineReachable && !isLocalInfraOrDirect(sni) && !preferLocalForGeo && !isBridgeBypassed(sni) && (
                     if (isPublicHelper) DomainRouter.domainMatches(sni, activePublicAiDomains) ||
                         (isStallEscalated && DomainRouter.domainMatches(sni, activePublicFallbackDomains))
                     else if (routeAllApps || isStallEscalated) true
@@ -1309,17 +1396,18 @@ class LocalSocks5Router(
                         RuntimeStats.tcpBridgeBytes.addAndGet(firstBuf.size.toLong())
                         val ps = if (dbg) PipeStats().apply { txBytes += firstBuf.size } else null
                         // Russian ISP-hosted GGC caches accept TCP SYN from EU helper but silently drop EU TLS ClientHello.
-                        // Probe first ServerHello chunk (3.0s) for *.googlevideo.com so stale ISP GGCs fall back cleanly to local bypass!
+                        // Probe first ServerHello chunk (1.5s) for *.googlevideo.com so stale ISP GGCs fall back cleanly to local bypass!
                         if (dstPort == 443 && tls != null && sni.endsWith(".googlevideo.com")) {
                             val probeBuf = ByteArray(16384)
-                            up.soTimeout = 3000
+                            up.soTimeout = 1500
                             val pr = try {
                                 up.getInputStream().read(probeBuf)
                             } catch (_: SocketTimeoutException) {
                                 -1
                             }
                             if (pr <= 0) {
-                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] BRIDGE-GGC-SILENT $sni ($resolvedIp) -> fallback local")
+                                markBridgeBypassed(sni)
+                                if (dbg) RuntimeStats.debug("[DEV-TCP#$cid] BRIDGE-GGC-SILENT $sni ($resolvedIp) -> cache bypass & fallback local")
                                 untrackSocket(up)
                                 up = null
                                 throw IllegalStateException("GGC_BRIDGE_SILENT")
@@ -1335,7 +1423,10 @@ class LocalSocks5Router(
                                 ps.rxBytes += pr
                             }
                         }
-                        pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = (dstPort == 443))
+                        if (ps != null && !isPublicHelper && dstPort == 443 && DomainRouter.isPostHeaderVideo(sni)) {
+                            ps.videoStartMs = t0
+                        }
+                        pipeBidirectional(cli, up, { n -> RuntimeStats.tcpBridgeBytes.addAndGet(n.toLong()) }, ps, captureRxHex = (dstPort == 443), cid = cid)
                         if (dbg && ps != null) logTcpEnd(cid, label, dstHost, dstPort, ipVer, action, t0, ps)
                         return
                     } catch (e: Exception) {
@@ -1344,8 +1435,11 @@ class LocalSocks5Router(
                         if (msg.contains("TCP_BRIDGE_DISABLED")) {
                             tcpBridgeDisabled = true
                             RuntimeStats.log("[ИНФО] Сервер без TCP-моста -> перехожу на локальный TCP-обход.")
-                        } else if (!msg.contains("DOMAIN_FORBIDDEN") && !msg.contains("DNS_FAILED") && !msg.contains("CONNECT_FAILED") && !msg.contains("GGC_BRIDGE_SILENT")) {
+                        } else if (!msg.contains("DOMAIN_FORBIDDEN") && !msg.contains("PORT_FORBIDDEN") && !msg.contains("DNS_FAILED") && !msg.contains("CONNECT_FAILED") && !msg.contains("GGC_BRIDGE_SILENT")) {
                             throw e
+                        } else if (sni.endsWith(".googlevideo.com") || sni.endsWith(".xn--ngstr-lra8j.com")) {
+                            // Cache unreachable Russian ISP GGC cluster so audio/video/seek streams skip EU bridge immediately
+                            markBridgeBypassed(sni)
                         }
                         // On DOMAIN_FORBIDDEN / TCP_BRIDGE_DISABLED / DNS_FAILED / CONNECT_FAILED / GGC_BRIDGE_SILENT
                         // (e.g. cached Russian ISP GGC unreachable from EU), fall through cleanly to direct local bypass!
@@ -1370,7 +1464,7 @@ class LocalSocks5Router(
                         ps = ps,
                     )
                     if (res == null) {
-                        if (!tcpBridgeDisabled && euOnlineReachable && !shouldUseBridge && !isAltTlsPort && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicFallbackDomains))) {
+                        if (!tcpBridgeDisabled && euOnlineReachable && !shouldUseBridge && (!isAltTlsPort || !isPublicHelper) && (!isPublicHelper || DomainRouter.domainMatches(tls.sni, activePublicFallbackDomains))) {
                             try {
                                 val (bridgeSock, resolvedIp) = HelperRelayClient.openTcpBridge(
                                     euHost, euPort, config.token.trim(), effectiveUseTls, tls.sni, dstPort, protectSocket, spkiPins
@@ -1508,11 +1602,14 @@ class LocalSocks5Router(
         hasEch: Boolean = false,
         cid: Int,
         ps: PipeStats?,
+        initialConnectMs: Long? = null,
     ): Triple<Socket, BypassStrategy, Long>? {
         val dbg = isDebug()
-        val key = strategyKey(sni)
+        val family = strategyKey(sni)
+        val local = config.mode == BrasletConfig.MODE_LOCAL
+        val key = strategyCacheKey(sni, family, local)
         val noOob = DomainRouter.isNoOobTlsSplit(sni)
-        val isGgcMedia = (key == "*.googlevideo.com")
+        val isGgcMedia = (family == "*.googlevideo.com")
         val cachedStrat = strategyCache[key]
         val candidates = buildStrategyCandidates(
             noOob = noOob,
@@ -1623,6 +1720,7 @@ class LocalSocks5Router(
             } else {
                 null
             }
+            var connectMs = initialConnectMs
             while (sock == null && running) {
                 val ns = Socket()
                 if (!trackSocket(ns)) break
@@ -1630,7 +1728,9 @@ class LocalSocks5Router(
                 ns.tcpNoDelay = true
                 try {
                     // 3800ms covers Linux's 3rd TCP SYN retransmit (0s, 1s, 3s) on congested mobile LTE cells
+                    val connectStart = System.nanoTime()
                     ns.connect(InetSocketAddress(activeDstHost, dstPort), 3800)
+                    connectMs = (System.nanoTime() - connectStart) / 1_000_000L
                     sock = ns
                 } catch (e: Exception) {
                     untrackSocket(ns)
@@ -1688,7 +1788,9 @@ class LocalSocks5Router(
                 sendWithStrategy(activeSock, activeSock.getOutputStream(), firstBuf, splitOffsets, activeIsIpv6, strat, cid)
                 val isDisorder = isDisorderStrategy(strat)
                 val isCachedFirst = (idx == 0 && strat == cachedStrat)
-                activeSock.soTimeout = if (isCachedFirst) 1500 else if (isDisorder) 1150 else 1100
+                activeSock.soTimeout = helloTimeoutMs(
+                    local && isGgcMedia, connectMs, idx, isCachedFirst, isDisorder
+                )
                 val r = activeSock.getInputStream().read(respBuf)
                 // Require genuine TLS Handshake record (0x16 0x03 ..) so DPI HTTP 302 block pages or TLS Alerts are NEVER cached as winners!
                 val isTlsServerHello = r >= 5 &&
@@ -1710,11 +1812,13 @@ class LocalSocks5Router(
                     if (!keepStrongerDisorder) {
                         strategyCache[key] = strat
                     }
-                    if (strat == BypassStrategy.TLSREC_OOB) {
+                    // A single video edge must not change the first attempt for the API or thumbnails.
+                    val shareWinner = !(local && isGgcMedia)
+                    if (shareWinner && strat == BypassStrategy.TLSREC_OOB) {
                         tlsRecOobWins.incrementAndGet()
                         // If a TTL=1 disorder strategy was promoted earlier, clear it once TLSREC_OOB is proven alive
                         lastFallbackWinner?.let { w -> if (isDisorderStrategy(w)) lastFallbackWinner = null }
-                    } else if (!noOob) {
+                    } else if (shareWinner && !noOob) {
                         if (!isDisorder) {
                             lastFallbackWinner = strat
                         } else if (tlsRecOobWins.get() == 0) {
@@ -2023,9 +2127,10 @@ class LocalSocks5Router(
     }
 
     private fun handleStallBreak(sni: String, failedStrat: BypassStrategy?, clientSock: Socket, upstreamSock: Socket, rxAtStall: Long, cid: Int) {
-        val key = strategyKey(sni)
+        val family = strategyKey(sni)
+        val key = strategyCacheKey(sni, family, config.mode == BrasletConfig.MODE_LOCAL)
         val noOob = DomainRouter.isNoOobTlsSplit(sni)
-        val isGgcMedia = (key == "*.googlevideo.com")
+        val isGgcMedia = (family == "*.googlevideo.com")
         val order = buildStrategyCandidates(
             noOob = noOob,
             cachedStrategy = null,
@@ -2107,6 +2212,12 @@ class LocalSocks5Router(
                             if (captureRxHex) stats.firstRxHex = hexPreview(buf, n, 7)
                         }
                         stats.rxBytes += n
+                        stats.videoStartMs?.let { started ->
+                            if (stats.rxBytes >= 65536L) {
+                                stats.videoStartMs = null
+                                RuntimeStats.debug("[DEV-VIDEO#$cid] bridge64KiB=${System.currentTimeMillis() - started}ms")
+                            }
+                        }
                     } else {
                         stats.txBytes += n
                     }
@@ -2184,12 +2295,13 @@ class LocalSocks5Router(
         ctrlOut.flush()
         ctrlSock.soTimeout = 0
 
+        val assocId = nextUdpAssocId.getAndIncrement()
         val assocAlive = AtomicBoolean(true)
+        activeVoiceAssocs[assocId] = assocAlive
         val directMap = ConcurrentHashMap<String, DirectUdpSession>()
         val quicFlows = ConcurrentHashMap<String, QuicBrasletFlow>()
         val quicPending = ConcurrentHashMap<String, Triple<MutableList<ByteArray>, QuicInitialParser.StreamReassembler, Long>>()
         val localDropKeys = ConcurrentHashMap<String, Long>()
-        val voiceFlowTriggers = HashMap<String, Pair<Int, Long>>()
         var tunPeer: InetSocketAddress? = null
 
         fun sendBackToTun(srcIp: String, srcPort: Int, payload: ByteArray, len: Int = payload.size) {
@@ -2238,7 +2350,11 @@ class LocalSocks5Router(
                     while (running && assocAlive.get() && !ds.isClosed) {
                         try {
                             ds.receive(rp)
-                            sess.lastActivity = System.currentTimeMillis()
+                            val rxNow = System.currentTimeMillis()
+                            sess.lastActivity = rxNow
+                            if (rp.length == 8 && DiscordVoiceHelper.isDiscordVoicePort(dstPort)) {
+                                voiceSocketGuard.onInboundPong(dstIp, dstPort, assocId, rb, rp.length, rxNow)
+                            }
                             sendBackToTun(dstIp, dstPort, rb, rp.length)
                         } catch (_: SocketTimeoutException) {
                             if (System.currentTimeMillis() - sess.lastActivity > 45_000L) break
@@ -2325,7 +2441,7 @@ class LocalSocks5Router(
                 if ((wins == 0 && fails >= 2) || (fails >= 3 && fails >= wins * 2)) {
                     markQuicIncompatible("*.googlevideo.com", ttlMs = 1_800_000L, markCluster = false)
                     if (addSeenLog("quic:ggc-disabled-net")) {
-                        RuntimeStats.log("[АВТООТКАТ->TCP] Сеть нестабильна для видео-QUIC ($fails сбоев) -> мгновенный локальный TCP (до смены сети)")
+                        RuntimeStats.log("[АВТООТКАТ->TCP] Сбои видео-QUIC ($fails). Новые подключения видео через TCP до 30 минут или смены сети.")
                     }
                 }
             }
@@ -2542,62 +2658,75 @@ class LocalSocks5Router(
                                     continue
                                 }
                             }
-                            pool.execute {
-                                if (!running || !assocAlive.get()) return@execute
-                                val wasPoisoned = isUdpDnsPoisoned()
-                                fun plainProbe(): Pair<ByteArray, Int>? {
-                                    var probeDs: DatagramSocket? = null
+                            if (dnsSemaphore.tryAcquire()) {
+                                pool.execute {
                                     try {
-                                        probeDs = DatagramSocket()
-                                        if (!trackDatagram(probeDs)) return null
-                                        protectDatagram(probeDs)
-                                        probeDs.soTimeout = PLAIN_UDP_DNS_TIMEOUT_MS
-                                        probeDs.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 53))
-                                        val rb = ByteArray(2048)
-                                        val rp = DatagramPacket(rb, rb.size)
-                                        probeDs.receive(rp)
-                                        if (rp.length >= 12) return rb to rp.length
-                                    } catch (_: Exception) {
+                                        if (!running || !assocAlive.get()) return@execute
+                                        val wasPoisoned = isUdpDnsPoisoned()
+                                        fun plainProbe(): Pair<ByteArray, Int>? {
+                                            var probeDs: DatagramSocket? = null
+                                            try {
+                                                probeDs = DatagramSocket()
+                                                if (!trackDatagram(probeDs)) return null
+                                                protectDatagram(probeDs)
+                                                probeDs.soTimeout = PLAIN_UDP_DNS_TIMEOUT_MS
+                                                probeDs.send(DatagramPacket(payload, payload.size, InetAddress.getByName(dstIp), 53))
+                                                val rb = ByteArray(2048)
+                                                val rp = DatagramPacket(rb, rb.size)
+                                                probeDs.receive(rp)
+                                                if (rp.length >= 12) return rb to rp.length
+                                            } catch (_: Exception) {
+                                            } finally {
+                                                untrackDatagram(probeDs)
+                                            }
+                                            return null
+                                        }
+                                        var raw: Pair<ByteArray, Int>? = null
+                                        if (!wasPoisoned) {
+                                            raw = plainProbe()
+                                            val r0 = raw
+                                            if (r0 != null && isCleanDnsAResponse(r0.first, r0.second)) {
+                                                recordPlainDnsSuccess()
+                                                if (assocAlive.get()) sendBackToTun(dstIp, 53, r0.first, r0.second)
+                                                return@execute
+                                            }
+                                        }
+                                        // Plain UDP:53 timed out, errored, or returned NXDOMAIN/SERVFAIL/empty/spoofed stub
+                                        // (or ISP was already flagged as poisoning UDP:53) -> resolve via encrypted DoT/DoH/TCP53!
+                                        val ans = resolveIpv4EncryptedResult(q.qname, allowRelayFallback = true)
+                                        if (!assocAlive.get()) return@execute
+                                        if (ans is SecureDnsResult.Addresses && ans.ips.isNotEmpty()) {
+                                            if (!wasPoisoned) {
+                                                val explicitStub = raw != null && isSpoofedDnsAResponse(raw.first, raw.second)
+                                                if (explicitStub || recordPlainDnsFailure()) {
+                                                    markUdpDnsPoisoned(q.qname)
+                                                }
+                                            }
+                                            val synth = DnsParser.buildAResponse(payload, q.qEnd, ans.ips, ttl = 120, hasEdns = q.hasEdns)
+                                            if (synth != null) {
+                                                sendBackToTun(dstIp, 53, synth)
+                                                return@execute
+                                            }
+                                        }
+                                        val r1 = raw
+                                        if (r1 != null) {
+                                            // Domain really does not exist (or encrypted DNS unavailable): return the ISP answer as is
+                                            sendBackToTun(dstIp, 53, r1.first, r1.second)
+                                        } else if (ans is SecureDnsResult.NxDomain) {
+                                            sendBackToTun(dstIp, 53, DnsParser.buildNxDomain(payload, q.qEnd, q.hasEdns))
+                                        } else if (ans is SecureDnsResult.NoData) {
+                                            sendBackToTun(dstIp, 53, DnsParser.buildEmptyNoError(payload, q.qEnd, q.hasEdns))
+                                        } else if (wasPoisoned) {
+                                            // Every encrypted endpoint failed: last resort plain answer so apps do not hang
+                                            val r2 = plainProbe()
+                                            if (r2 != null) sendBackToTun(dstIp, 53, r2.first, r2.second)
+                                        }
                                     } finally {
-                                        untrackDatagram(probeDs)
-                                    }
-                                    return null
-                                }
-                                var raw: Pair<ByteArray, Int>? = null
-                                if (!wasPoisoned) {
-                                    raw = plainProbe()
-                                    val r0 = raw
-                                    if (r0 != null && isCleanDnsAResponse(r0.first, r0.second)) {
-                                        if (assocAlive.get()) sendBackToTun(dstIp, 53, r0.first, r0.second)
-                                        return@execute
+                                        dnsSemaphore.release()
                                     }
                                 }
-                                // Plain UDP:53 timed out, errored, or returned NXDOMAIN/SERVFAIL/empty/spoofed stub
-                                // (or ISP was already flagged as poisoning UDP:53) -> resolve via encrypted DoT/DoH/TCP53!
-                                val ips = resolveIpv4Encrypted(q.qname, allowRelayFallback = true)
-                                if (!assocAlive.get()) return@execute
-                                if (ips != null && ips.isNotEmpty()) {
-                                    if (!wasPoisoned) markUdpDnsPoisoned(q.qname)
-                                    val synth = DnsParser.buildAResponse(payload, q.qEnd, ips, ttl = 120, hasEdns = q.hasEdns)
-                                    if (synth != null) {
-                                        sendBackToTun(dstIp, 53, synth)
-                                        return@execute
-                                    }
-                                }
-                                val r1 = raw
-                                if (r1 != null) {
-                                    // Domain really does not exist (or encrypted DNS unavailable): return the ISP answer as is
-                                    sendBackToTun(dstIp, 53, r1.first, r1.second)
-                                } else if (ips != null) {
-                                    // Poisoned network + encrypted resolver says NXDOMAIN/NODATA -> answer immediately
-                                    sendBackToTun(dstIp, 53, DnsParser.buildNxDomain(payload, q.qEnd, q.hasEdns))
-                                } else if (wasPoisoned) {
-                                    // Every encrypted endpoint failed: last resort plain answer so apps do not hang
-                                    val r2 = plainProbe()
-                                    if (r2 != null) sendBackToTun(dstIp, 53, r2.first, r2.second)
-                                }
+                                continue
                             }
-                            continue
                         }
                         if (isDebug()) {
                             RuntimeStats.debug("[DEV-DNS] FWD ${q.qname} t=${q.qtype} -> $dstIp")
@@ -2612,29 +2741,35 @@ class LocalSocks5Router(
                     continue
                 }
 
-                // 2) Native STUN & Discord Voice UDP desync (0 bytes on server, per-flow n3 cutoff / 30s idle reset)
+                // 2) Native STUN & Discord Voice UDP desync + VoiceSocketGuard (0 bytes on server)
                 if (DiscordVoiceHelper.isVoiceOrStunPort(dstPort)) {
+                    val nowMs = System.currentTimeMillis()
+                    if (DiscordVoiceHelper.isDiscordVoicePort(dstPort)) {
+                        if (DiscordVoiceHelper.isDiscordUdpPing(payload)) {
+                            voiceSocketGuard.onOutboundPing(assocId, dstIp, dstPort, payload, payload.size, nowMs)
+                        } else if (DiscordVoiceHelper.isIpDiscoveryPacket(payload)) {
+                            val echoAct = voiceSocketGuard.onOutboundEcho(
+                                assocId, dstIp, dstPort, payload, payload.size, nowMs
+                            ) { activeId -> activeVoiceAssocs[activeId]?.get() == true }
+                            if (echoAct is VoiceEchoAction.DropRedundantRotate) {
+                                if (echoAct.logOnce) {
+                                    RuntimeStats.log("[ГОЛОС/ЗАЩИТА] Удерживаю живой сокет ($dstIp:$dstPort) - лишняя ротация пропущена")
+                                }
+                                continue
+                            }
+                        }
+                    }
                     val sess = getOrOpenDirect(dstIp, dstPort)
                     val addr = InetAddress.getByName(dstIp)
-                    if (DiscordVoiceHelper.isDiscoveryOrStun(payload)) {
-                        val vKey = "$dstIp:$dstPort"
-                        val nowMs = System.currentTimeMillis()
-                        val isIpDiscovery = DiscordVoiceHelper.isIpDiscoveryPacket(payload)
-                        val prev = voiceFlowTriggers[vKey]
-                        val prevCount = if (isIpDiscovery || prev == null || (nowMs - prev.second) > DISCORD_VOICE_IDLE_RESET_MS) 0 else prev.first
-                        if (prevCount < DISCORD_VOICE_MAX_TRIGGERS) {
-                            if (voiceFlowTriggers.size >= 512) voiceFlowTriggers.clear()
-                            voiceFlowTriggers[vKey] = Pair(prevCount + 1, nowMs)
-                            val decoy = DiscordVoiceHelper.buildDecoyPacket()
-                            repeat(DiscordVoiceHelper.DECOY_REPEATS) {
-                                sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
-                            }
-                            RuntimeStats.voiceBypassed.incrementAndGet()
-                            if (addSeenLog("voice:$dstIp:$dstPort")) {
-                                RuntimeStats.log("[STUN/ГОЛОС] Обход голоса/звонка ($dstIp:$dstPort) -> локально")
-                            }
-                        } else {
-                            voiceFlowTriggers[vKey] = Pair(prevCount, nowMs)
+                    val injectLog = stunVoiceTracker.shouldInject(assocId, dstIp, dstPort, payload, payload.size, nowMs)
+                    if (injectLog != null) {
+                        val decoy = DiscordVoiceHelper.buildDecoyPacket()
+                        repeat(DiscordVoiceHelper.DECOY_REPEATS) {
+                            sess.sock.send(DatagramPacket(decoy, decoy.size, addr, dstPort))
+                        }
+                        RuntimeStats.voiceBypassed.incrementAndGet()
+                        if (injectLog && addSeenLog("voice:$dstIp:$dstPort")) {
+                            RuntimeStats.log("[STUN/ГОЛОС] Обход голоса/звонка ($dstIp:$dstPort) -> локально")
                         }
                     }
                     sess.sock.send(DatagramPacket(payload, payload.size, addr, dstPort))
@@ -2933,6 +3068,7 @@ class LocalSocks5Router(
             }
         } finally {
             assocAlive.set(false)
+            activeVoiceAssocs.remove(assocId, assocAlive)
             untrackDatagram(udpRelay)
             untrackSocket(ctrlSock)
             for ((_, s) in directMap) try { s.sock.close() } catch (_: Exception) {}
@@ -2974,8 +3110,8 @@ class LocalSocks5Router(
     companion object {
         private val ALT_TLS_PORTS = setOf(2053, 2083, 2087, 2096, 8443)
         private const val SUPERCELL_GAME_PORT = 9339
-        private const val DISCORD_VOICE_MAX_TRIGGERS = 3
-        private const val DISCORD_VOICE_IDLE_RESET_MS = 30_000L
+        private const val DNS_FAILURE_WINDOW_MS = 30_000L
+        private const val DNS_FAILURE_THRESHOLD = 3
         private const val STALL_BREAK_TIMEOUT_MS = 3500
         private const val STALL_BREAK_MIN_BYTES = 14_336L
         private const val STALL_BREAK_MAX_BYTES = 22_528L
@@ -3032,6 +3168,12 @@ class LocalSocks5Router(
             return ips.all { isPublicIpv4(it) }
         }
 
+        internal fun isSpoofedDnsAResponse(resp: ByteArray, length: Int = resp.size): Boolean {
+            if (DnsParser.parseRcode(resp, length) != 0) return false
+            val ips = DnsParser.parseAAnswers(resp, length)
+            return ips.isNotEmpty() && ips.any { !isPublicIpv4(it) }
+        }
+
         internal fun findCrlfCrlf(buf: ByteArray, length: Int = buf.size): Int {
             val limit = length - 4
             var i = 0
@@ -3076,6 +3218,18 @@ class LocalSocks5Router(
             strat == BypassStrategy.DISOOB_MID ||
                 strat == BypassStrategy.TLSREC_DISOOB ||
                 strat == BypassStrategy.DISORDER_MID
+
+        internal fun strategyCacheKey(sni: String, family: String, local: Boolean): String = family
+
+        internal fun helloTimeoutMs(
+            localMedia: Boolean, connectMs: Long?, attempt: Int, cached: Boolean, disorder: Boolean
+        ): Int {
+            val normal = if (cached) 1500 else if (disorder) 1150 else 1100
+            // Only shorten the early ServerHello waits on a fast local path. Keep full
+            // waits for slow cellular connections, late retries and the data stream.
+            if (!localMedia || connectMs == null || connectMs !in 0L..150L || attempt >= 4) return normal
+            return (connectMs.toInt() * 6 + 200).coerceIn(700, normal)
+        }
 
         internal fun strategyKey(sni: String): String {
             val h = sni.lowercase().trimEnd('.')

@@ -5,7 +5,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,9 +14,12 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use x509_parser::prelude::FromDer;
 
-use super::evo_engine::{parse_evo_code, transform_client_hello_chunks, StrategyGenome};
-use super::quic_core::{parse_sni_from_client_hello, transform_client_hello_split};
-use super::types::{domain_matches, safe_log, HelperProbeResult, PortExclusions};
+use super::evo_engine::{recipe_for_host, HelloPlan, StrategyGenome};
+use super::quic_core::parse_sni_from_client_hello;
+use super::types::{
+    domain_matches, is_local_infra_or_direct, safe_log, HelperProbeResult,
+    PortExclusions,
+};
 
 pub fn compute_cert_spki_sha256(der_cert: &[u8]) -> Result<String, String> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der_cert)
@@ -55,8 +58,9 @@ impl ServerCertVerifier for SpkiPinVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let got = compute_cert_spki_sha256(end_entity.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let got = compute_cert_spki_sha256(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         if self.pins.iter().any(|p| p == &got) {
             Ok(ServerCertVerified::assertion())
         } else {
@@ -245,7 +249,11 @@ async fn connect_tcp_with_exclusions(
     timeout: Duration,
     exclusions: Option<&PortExclusions>,
 ) -> Result<(TcpStream, Option<super::types::PortGuard>), String> {
-    let addr = if let Ok(ip) = host.trim().trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    let addr = if let Ok(ip) = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         SocketAddr::new(ip, port)
     } else {
         tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
@@ -324,7 +332,8 @@ pub async fn connect_helper_stream_async(
             Ok(Ok(tls)) => return Ok((HelperStream::Tls(tls), guard)),
             Ok(Err(_)) => {
                 // Retry with unverified TLS (for self-signed helper without pin)
-                let (tcp2, guard2) = connect_tcp_with_exclusions(host, port, timeout, exclusions).await?;
+                let (tcp2, guard2) =
+                    connect_tcp_with_exclusions(host, port, timeout, exclusions).await?;
                 let cfg_no = build_helper_tls_config(&[], false);
                 let conn_no = TlsConnector::from(cfg_no);
                 let tls = tokio::time::timeout(timeout, conn_no.connect(server_name, tcp2))
@@ -359,7 +368,9 @@ pub struct TokenRelayClient {
     pub host: String,
     pub port: u16,
     shared: Arc<Mutex<RelayShared>>,
-    tx_cmd: mpsc::UnboundedSender<String>,
+    tx_cmd: mpsc::Sender<String>,
+    shutdown: Arc<tokio::sync::Notify>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     connected: Arc<AtomicBool>,
     user_closed: Arc<AtomicBool>,
     connect_rtt_ms: Arc<AtomicU32>,
@@ -381,7 +392,9 @@ impl TokenRelayClient {
         log_cb: Option<Arc<dyn Fn(String) + Send + Sync>>,
         exclusions: Option<PortExclusions>,
     ) -> Result<Arc<Self>, String> {
-        let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<String>();
+        let (tx_cmd, mut rx_cmd) = mpsc::channel::<String>(512);
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let stop = shutdown.clone();
         let shared = Arc::new(Mutex::new(RelayShared {
             callbacks: HashMap::new(),
             dns_waiters: HashMap::new(),
@@ -405,7 +418,7 @@ impl TokenRelayClient {
         let reconn_c = reconnect_count.clone();
         let ex_c = exclusions.clone();
 
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(format!("relay-{}", name))
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -413,118 +426,123 @@ impl TokenRelayClient {
                     .build()
                     .expect("tokio relay runtime");
                 rt.block_on(async move {
-                    let mut first_attempt = true;
-                    let mut backoff = Duration::from_millis(500);
-                    let mut init_tx = Some(init_tx);
+                    let session = async move {
+                        let mut first_attempt = true;
+                        let mut backoff = Duration::from_millis(500);
+                        let mut init_tx = Some(init_tx);
 
-                    while !closed_c.load(Ordering::Relaxed) {
-                        let t0 = Instant::now();
-                        let conn_res = Self::connect_and_auth(
-                            &name_s,
-                            &host_s,
-                            port,
-                            &tok_s,
-                            use_tls,
-                            timeout,
-                            &pins_v,
-                            ex_c.as_ref(),
-                        )
-                        .await;
+                        while !closed_c.load(Ordering::Relaxed) {
+                            let t0 = Instant::now();
+                            let conn_res = Self::connect_and_auth(
+                                &name_s,
+                                &host_s,
+                                port,
+                                &tok_s,
+                                use_tls,
+                                timeout,
+                                &pins_v,
+                                ex_c.as_ref(),
+                            )
+                            .await;
 
-                        let (stream, _guard) = match conn_res {
-                            Ok((s, g)) => {
-                                let rtt = t0.elapsed().as_millis().max(1) as u32;
-                                rtt_c.store(rtt, Ordering::Relaxed);
-                                connected_c.store(true, Ordering::Relaxed);
-                                if let Some(tx) = init_tx.take() {
-                                    let _ = tx.send(Ok(()));
-                                } else {
-                                    let rc = reconn_c.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let _ = rc;
-                                    safe_log(
-                                        &format!(
+                            let (stream, _guard) = match conn_res {
+                                Ok((s, g)) => {
+                                    let rtt = t0.elapsed().as_millis().max(1) as u32;
+                                    rtt_c.store(rtt, Ordering::Relaxed);
+                                    connected_c.store(true, Ordering::Relaxed);
+                                    if let Some(tx) = init_tx.take() {
+                                        let _ = tx.send(Ok(()));
+                                    } else {
+                                        let rc = reconn_c.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let _ = rc;
+                                        safe_log(
+                                            &format!(
                                             "[РЕЛЕ] Соединение QUIC_MUX восстановлено ({}, {} мс)",
                                             name_s, rtt
                                         ),
-                                        log_cb.as_ref(),
-                                    );
-                                }
-                                first_attempt = false;
-                                backoff = Duration::from_millis(500);
-                                (s, g)
-                            }
-                            Err(e) => {
-                                if first_attempt {
-                                    if let Some(tx) = init_tx.take() {
-                                        let _ = tx.send(Err(e));
+                                            log_cb.as_ref(),
+                                        );
                                     }
-                                    return;
+                                    first_attempt = false;
+                                    backoff = Duration::from_millis(500);
+                                    (s, g)
                                 }
-                                if !auto_reconnect || closed_c.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                tokio::time::sleep(backoff).await;
-                                backoff = (backoff * 2).min(Duration::from_secs(5));
-                                continue;
-                            }
-                        };
-
-                        let (rh, mut wh) = tokio::io::split(stream);
-                        let mut lines = BufReader::new(rh).lines();
-                        let mut keepalive = tokio::time::interval(Duration::from_secs(Self::KEEPALIVE_INTERVAL_S));
-                        keepalive.tick().await;
-
-                        loop {
-                            tokio::select! {
-                                _ = keepalive.tick() => {
-                                    if wh.write_all(b"P\n").await.is_err() {
+                                Err(e) => {
+                                    if first_attempt {
+                                        if let Some(tx) = init_tx.take() {
+                                            let _ = tx.send(Err(e));
+                                        }
+                                        return;
+                                    }
+                                    if !auto_reconnect || closed_c.load(Ordering::Relaxed) {
                                         break;
                                     }
+                                    tokio::time::sleep(backoff).await;
+                                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                                    continue;
                                 }
-                                cmd_opt = rx_cmd.recv() => {
-                                    match cmd_opt {
-                                        None => {
-                                            closed_c.store(true, Ordering::Relaxed);
-                                            let _ = wh.write_all(b"Q\n").await;
-                                            let _ = wh.shutdown().await;
+                            };
+
+                            let (rh, mut wh) = tokio::io::split(stream);
+                            let mut lines = BufReader::new(rh).lines();
+                            let mut keepalive = tokio::time::interval(Duration::from_secs(
+                                Self::KEEPALIVE_INTERVAL_S,
+                            ));
+                            keepalive.tick().await;
+
+                            loop {
+                                tokio::select! {
+                                    _ = keepalive.tick() => {
+                                        if wh.write_all(b"P\n").await.is_err() {
                                             break;
                                         }
-                                        Some(line) => {
-                                            if line == "__CLOSE__" {
+                                    }
+                                    cmd_opt = rx_cmd.recv() => {
+                                        match cmd_opt {
+                                            None => {
                                                 closed_c.store(true, Ordering::Relaxed);
                                                 let _ = wh.write_all(b"Q\n").await;
                                                 let _ = wh.shutdown().await;
                                                 break;
                                             }
-                                            if wh.write_all(line.as_bytes()).await.is_err() {
-                                                break;
-                                            }
-                                            if wh.write_all(b"\n").await.is_err() {
-                                                break;
+                                            Some(line) => {
+                                                if wh.write_all(line.as_bytes()).await.is_err() {
+                                                    break;
+                                                }
+                                                if wh.write_all(b"\n").await.is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                line_res = lines.next_line() => {
-                                    match line_res {
-                                        Ok(Some(line)) => {
-                                            Self::handle_server_line(&shared_c, line.trim());
+                                    line_res = lines.next_line() => {
+                                        match line_res {
+                                            Ok(Some(line)) => {
+                                                Self::handle_server_line(&shared_c, line.trim());
+                                            }
+                                            Ok(None) | Err(_) => break,
                                         }
-                                        Ok(None) | Err(_) => break,
                                     }
                                 }
                             }
-                        }
 
-                        connected_c.store(false, Ordering::Relaxed);
-                        {
-                            let mut sh = shared_c.lock().unwrap();
-                            sh.callbacks.clear();
-                            sh.dns_waiters.clear();
+                            connected_c.store(false, Ordering::Relaxed);
+                            {
+                                let mut sh = shared_c.lock().unwrap();
+                                sh.callbacks.clear();
+                                sh.dns_waiters.clear();
+                                while rx_cmd.try_recv().is_ok() {}
+                            }
+                            if !auto_reconnect || closed_c.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
-                        if !auto_reconnect || closed_c.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    };
+                    // Cancellation must work even when the writer or command queue is full.
+                    tokio::select! {
+                        biased;
+                        _ = stop.notified() => {}
+                        _ = session => {}
                     }
                 });
             })
@@ -537,13 +555,18 @@ impl TokenRelayClient {
                 port,
                 shared,
                 tx_cmd,
+                shutdown,
+                worker: Mutex::new(Some(worker)),
                 connected,
                 user_closed,
                 connect_rtt_ms,
                 reconnect_count,
             })),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err("Timed out connecting to helper".to_string()),
+            Err(_) => {
+                shutdown.notify_one();
+                Err("Timed out connecting to helper".to_string())
+            }
         }
     }
 
@@ -558,7 +581,8 @@ impl TokenRelayClient {
         exclusions: Option<&PortExclusions>,
     ) -> Result<(HelperStream, Option<super::types::PortGuard>), String> {
         let (mut stream, guard) =
-            connect_helper_stream_async(host, port, use_tls, timeout, spki_pins, exclusions).await?;
+            connect_helper_stream_async(host, port, use_tls, timeout, spki_pins, exclusions)
+                .await?;
         let auth = format!("AUTH {} QUIC_MUX\n", token);
         tokio::time::timeout(timeout, stream.write_all(auth.as_bytes()))
             .await
@@ -589,7 +613,10 @@ impl TokenRelayClient {
         }
         let line = String::from_utf8_lossy(&resp).trim().to_string();
         if !line.starts_with("OK") {
-            return Err(format!("Helper {} ({}:{}) rejected auth: {}", name, host, port, line));
+            return Err(format!(
+                "Helper {} ({}:{}) rejected auth: {}",
+                name, host, port, line
+            ));
         }
         Ok((stream, guard))
     }
@@ -647,10 +674,10 @@ impl TokenRelayClient {
             }
             sh.dns_seq += 1;
             let rid = sh.dns_seq.to_string();
+            self.tx_cmd.try_send(format!("D {} {}", rid, host)).ok()?;
             sh.dns_waiters.insert(rid.clone(), tx);
             rid
         };
-        let _ = self.tx_cmd.send(format!("D {} {}", req_id, host));
         match rx.recv_timeout(timeout) {
             Ok(ip) => {
                 if ip.is_empty() {
@@ -672,9 +699,15 @@ impl TokenRelayClient {
             if self.user_closed.load(Ordering::Relaxed) || !self.connected.load(Ordering::Relaxed) {
                 return;
             }
+            if self
+                .tx_cmd
+                .try_send(format!("O {} {} {}", fid, dst_ip, dst_port))
+                .is_err()
+            {
+                return;
+            }
             sh.callbacks.insert(fid.to_string(), on_recv);
         }
-        let _ = self.tx_cmd.send(format!("O {} {} {}", fid, dst_ip, dst_port));
     }
 
     pub fn send(&self, fid: &str, data: &[u8]) {
@@ -686,18 +719,19 @@ impl TokenRelayClient {
             {
                 return;
             }
+            // Drop excess UDP datagrams, reserving room for control commands.
+            if self.tx_cmd.capacity() <= 16 {
+                return;
+            }
+            let b64 = B64_STD.encode(data);
+            let _ = self.tx_cmd.try_send(format!("S {} {}", fid, b64));
         }
-        let b64 = B64_STD.encode(data);
-        let _ = self.tx_cmd.send(format!("S {} {}", fid, b64));
     }
 
     pub fn close_flow(&self, fid: &str) {
-        let existed = {
-            let mut sh = self.shared.lock().unwrap();
-            sh.callbacks.remove(fid).is_some()
-        };
-        if existed {
-            let _ = self.tx_cmd.send(format!("C {}", fid));
+        let mut sh = self.shared.lock().unwrap();
+        if sh.callbacks.remove(fid).is_some() {
+            let _ = self.tx_cmd.try_send(format!("C {}", fid));
         }
     }
 
@@ -711,7 +745,13 @@ impl TokenRelayClient {
             sh.callbacks.clear();
             sh.dns_waiters.clear();
         }
-        let _ = self.tx_cmd.send("__CLOSE__".to_string());
+        self.shutdown.notify_one();
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = worker {
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
@@ -742,16 +782,7 @@ pub fn test_helper_connection_detailed(
     let t0 = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.max(500));
     match TokenRelayClient::connect(
-        "TEST",
-        host,
-        port,
-        token,
-        use_tls,
-        timeout,
-        spki_pins,
-        false,
-        None,
-        None,
+        "TEST", host, port, token, use_tls, timeout, spki_pins, false, None, None,
     ) {
         Ok(rc) => {
             let rtt_ms = t0.elapsed().as_millis().max(1) as u32;
@@ -809,7 +840,8 @@ pub fn test_helper_connection_detailed(
         }
         Err(msg) => {
             let low = msg.to_ascii_lowercase();
-            if low.contains("tls_pin_mismatch") || low.contains("отпечаток") || low.contains("tls") {
+            if low.contains("tls_pin_mismatch") || low.contains("отпечаток") || low.contains("tls")
+            {
                 HelperProbeResult {
                     ok: false,
                     category: "tls".to_string(),
@@ -870,9 +902,19 @@ pub async fn open_helper_tcp_bridge_async(
     timeout: Duration,
     exclusions: Option<&PortExclusions>,
 ) -> Result<(HelperStream, Option<super::types::PortGuard>, String), String> {
-    let (mut stream, guard) =
-        connect_helper_stream_async(helper_host, helper_port, use_tls, timeout, spki_pins, exclusions).await?;
-    let auth = format!("AUTH {} TCP_BRIDGE {} {}\n", token, target_host, target_port);
+    let (mut stream, guard) = connect_helper_stream_async(
+        helper_host,
+        helper_port,
+        use_tls,
+        timeout,
+        spki_pins,
+        exclusions,
+    )
+    .await?;
+    let auth = format!(
+        "AUTH {} TCP_BRIDGE {} {}\n",
+        token, target_host, target_port
+    );
     tokio::time::timeout(timeout, stream.write_all(auth.as_bytes()))
         .await
         .map_err(|_| "AUTH write timeout".to_string())?
@@ -950,7 +992,9 @@ pub async fn read_tls_client_hello_and_sni(cli: &mut TcpStream) -> (Vec<u8>, Opt
             raw_all.extend_from_slice(&hdr);
             if hs_buf.is_empty() {
                 let mut extra = vec![0u8; 4096];
-                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(200), cli.read(&mut extra)).await {
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(200), cli.read(&mut extra)).await
+                {
                     raw_all.extend_from_slice(&extra[..n]);
                 }
             }
@@ -1029,15 +1073,17 @@ impl TlsRecordStreamTracker {
             } else {
                 let need = 5 - self.hdr_len;
                 let take = need.min(data.len() - i);
-                self.hdr_buf[self.hdr_len..self.hdr_len + take]
-                    .copy_from_slice(&data[i..i + take]);
+                self.hdr_buf[self.hdr_len..self.hdr_len + take].copy_from_slice(&data[i..i + take]);
                 self.hdr_len += take;
                 i += take;
                 if self.hdr_len == 5 {
                     let ct = self.hdr_buf[0];
                     let ver_hi = self.hdr_buf[1];
                     let rec_len = u16::from_be_bytes([self.hdr_buf[3], self.hdr_buf[4]]) as usize;
-                    if !matches!(ct, 0x14 | 0x15 | 0x16 | 0x17) || ver_hi != 0x03 || rec_len > 18_432 {
+                    if !matches!(ct, 0x14 | 0x15 | 0x16 | 0x17)
+                        || ver_hi != 0x03
+                        || rec_len > 18_432
+                    {
                         self.desynced = true;
                         self.hdr_len = 0;
                         self.rec_rem = 0;
@@ -1235,10 +1281,14 @@ pub(crate) async fn pipe_full_duplex_with_stall_break(
         (ur, cw)
     });
 
-    let mut c2u_done: Option<(tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf)> =
-        None;
-    let mut u2c_done: Option<(tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf)> =
-        None;
+    let mut c2u_done: Option<(
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    )> = None;
+    let mut u2c_done: Option<(
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+    )> = None;
     let mut half_close_deadline: Option<tokio::time::Instant> = None;
     let mut abort_deadline: Option<tokio::time::Instant> = None;
     let mut stalled_bytes: Option<usize> = None;
@@ -1263,7 +1313,10 @@ pub(crate) async fn pipe_full_duplex_with_stall_break(
                 let _ = abort_tx.send(true);
                 abort_deadline = Some(now + Duration::from_millis(250));
             }
-        } else if stalled_bytes.is_none() && elapsed_ms <= 15_500 && rx_total <= STALL_MONITOR_MAX_BYTES {
+        } else if stalled_bytes.is_none()
+            && elapsed_ms <= 15_500
+            && rx_total <= STALL_MONITOR_MAX_BYTES
+        {
             let hello = srv_hello_seen.load(Ordering::Relaxed);
             let desync = srv_desynced.load(Ordering::Relaxed);
             if hello && !desync {
@@ -1325,6 +1378,52 @@ pub(crate) async fn pipe_full_duplex_with_stall_break(
     None
 }
 
+fn youtube_bridge_target(host: &str, port: u16) -> bool {
+    port == 443
+        && domain_matches(
+            host,
+            &[
+                "youtube.com",
+                "youtubei.googleapis.com",
+                "ytimg.com",
+                "googlevideo.com",
+                "discord.com",
+                "discord.gg",
+                "discordapp.com",
+                "discordapp.net",
+            ],
+        )
+}
+
+// Race only the setup of a slow private bridge. No client bytes have been sent yet.
+// Dropping the other future also releases its socket and port exclusion.
+async fn open_with_spare<T, F, Fut>(
+    open: F,
+    delay: Duration,
+    slots: &tokio::sync::Semaphore,
+) -> Result<T, String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let first = open();
+    tokio::pin!(first);
+    if let Ok(result) = tokio::time::timeout(delay, &mut first).await {
+        return result;
+    }
+    let Ok(_permit) = slots.try_acquire() else {
+        return first.await;
+    };
+    tokio::select! {
+        biased;
+        result = &mut first => result,
+        spare = open() => match spare {
+            Ok(stream) => Ok(stream),
+            Err(_) => first.await,
+        },
+    }
+}
+
 pub struct TokenSniBridge {
     pub listen_ip: String,
     pub helper_host: String,
@@ -1334,6 +1433,7 @@ pub struct TokenSniBridge {
     spki_pins: Vec<String>,
     tcp_bridge_disabled: Arc<AtomicBool>,
     bridge_domains: Option<Vec<String>>,
+    spare_slots: tokio::sync::Semaphore,
     relay_resolver: Option<Arc<TokenRelayClient>>,
     ip_host_lookup: Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     on_bridge_unreachable: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -1341,6 +1441,9 @@ pub struct TokenSniBridge {
     log_cb: Option<Arc<dyn Fn(String) + Send + Sync>>,
     exclusions: Option<PortExclusions>,
     evo_recipes: Arc<Mutex<HashMap<String, String>>>,
+    app_reflect_port: AtomicU16,
+    app_orig_port_lookup: Mutex<Option<Arc<dyn Fn(&str, u16) -> u16 + Send + Sync>>>,
+    on_app_sni_seen: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 
     running: Arc<AtomicBool>,
     bound_endpoints: Arc<Mutex<HashSet<(String, u16)>>>,
@@ -1387,9 +1490,15 @@ impl TokenSniBridge {
             use_tls,
             spki_pins,
             tcp_bridge_disabled: Arc::new(AtomicBool::new(false)),
+            spare_slots: tokio::sync::Semaphore::new(2),
             bridge_domains: bridge_domains.map(|v| {
                 v.into_iter()
-                    .map(|s| s.trim().to_ascii_lowercase().trim_start_matches('.').to_string())
+                    .map(|s| {
+                        s.trim()
+                            .to_ascii_lowercase()
+                            .trim_start_matches('.')
+                            .to_string()
+                    })
                     .collect()
             }),
             relay_resolver,
@@ -1399,6 +1508,9 @@ impl TokenSniBridge {
             log_cb,
             exclusions,
             evo_recipes,
+            app_reflect_port: AtomicU16::new(0),
+            app_orig_port_lookup: Mutex::new(None),
+            on_app_sni_seen: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
             bound_endpoints: Arc::new(Mutex::new(HashSet::new())),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1466,6 +1578,21 @@ impl TokenSniBridge {
             .map_err(|_| "sni bridge startup timeout".to_string())?
     }
 
+    pub fn start_app_reflector(
+        self: &Arc<Self>,
+        reflect_port: u16,
+        orig_port_lookup: Arc<dyn Fn(&str, u16) -> u16 + Send + Sync>,
+        on_sni_seen: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> bool {
+        if reflect_port == 0 {
+            return false;
+        }
+        *self.app_orig_port_lookup.lock().unwrap() = Some(orig_port_lookup);
+        *self.on_app_sni_seen.lock().unwrap() = Some(on_sni_seen);
+        self.app_reflect_port.store(reflect_port, Ordering::Relaxed);
+        self.ensure_listen_ip_with_ports("0.0.0.0", &[reflect_port])
+    }
+
     pub fn ensure_listen_ip(self: &Arc<Self>, ip: &str, extra_ports: &[u16]) -> bool {
         let mut ports = vec![443u16, 80u16];
         for &p in extra_ports {
@@ -1503,7 +1630,9 @@ impl TokenSniBridge {
                 .parse()
                 .map_err(|e: std::net::AddrParseError| e.to_string())?;
             let std_listener = StdTcpListener::bind(addr).map_err(|e| e.to_string())?;
-            std_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            std_listener
+                .set_nonblocking(true)
+                .map_err(|e| e.to_string())?;
             let listener = TcpListener::from_std(std_listener).map_err(|e| e.to_string())?;
             bound.insert(key);
 
@@ -1556,6 +1685,9 @@ impl TokenSniBridge {
     }
 
     fn resolve_direct_ipv4(&self, host: &str) -> Option<String> {
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Some(host.to_string());
+        }
         {
             let cache = self.dns_cache.lock().unwrap();
             if let Some((ip, ts)) = cache.get(host) {
@@ -1586,15 +1718,43 @@ impl TokenSniBridge {
         None
     }
 
-    async fn handle_client(self: Arc<Self>, mut cli: TcpStream, port: u16) {
+    async fn handle_client(self: Arc<Self>, mut cli: TcpStream, listen_port: u16) {
         cli.set_nodelay(true).ok();
 
-        let (initial, target_host) = if port == 443 {
+        let reflect_port = self.app_reflect_port.load(Ordering::Relaxed);
+        let is_app_reflect = reflect_port != 0 && listen_port == reflect_port;
+        let (peer_ip, port) = if is_app_reflect {
+            let (pip, pport) = cli
+                .peer_addr()
+                .map(|a| (a.ip().to_string(), a.port()))
+                .unwrap_or_default();
+            let orig_p = self
+                .app_orig_port_lookup
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|f| f(&pip, pport))
+                .unwrap_or(443);
+            (pip, orig_p)
+        } else {
+            (String::new(), listen_port)
+        };
+
+        let is_tls_port = matches!(port, 443 | 2053 | 2083 | 2087 | 2096 | 8443);
+        let (initial, target_host) = if is_tls_port {
             let (raw, sni) = read_tls_client_hello_and_sni(&mut cli).await;
-            let Some(sni) = sni else {
+            if let Some(sni) = sni {
+                if is_app_reflect {
+                    if let Some(cb) = self.on_app_sni_seen.lock().unwrap().clone() {
+                        cb(&sni);
+                    }
+                }
+                (raw, sni)
+            } else if is_app_reflect && !peer_ip.is_empty() {
+                (raw, peer_ip.clone())
+            } else {
                 return;
-            };
-            (raw, sni)
+            }
         } else if port == 9339 {
             let local_ip = cli
                 .local_addr()
@@ -1604,7 +1764,12 @@ impl TokenSniBridge {
                 .ip_host_lookup
                 .as_ref()
                 .and_then(|f| f(&local_ip))
-                .map(|s| s.trim().to_ascii_lowercase().trim_end_matches('.').to_string())
+                .map(|s| {
+                    s.trim()
+                        .to_ascii_lowercase()
+                        .trim_end_matches('.')
+                        .to_string()
+                })
                 .unwrap_or_default();
             if host.is_empty() {
                 return;
@@ -1630,19 +1795,37 @@ impl TokenSniBridge {
                 if line.to_ascii_lowercase().starts_with("host:") {
                     host = line
                         .split_once(':')
-                        .map(|(_, v)| v.trim().split(':').next().unwrap_or("").to_ascii_lowercase())
+                        .map(|(_, v)| {
+                            v.trim()
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                        })
                         .unwrap_or_default();
                     break;
                 }
             }
             if host.is_empty() {
-                return;
+                if is_app_reflect && !peer_ip.is_empty() {
+                    (buf, peer_ip.clone())
+                } else {
+                    return;
+                }
+            } else {
+                if is_app_reflect {
+                    if let Some(cb) = self.on_app_sni_seen.lock().unwrap().clone() {
+                        cb(&host);
+                    }
+                }
+                (buf, host)
             }
-            (buf, host)
         };
 
         let mut allow_bridge = !self.tcp_bridge_disabled.load(Ordering::Relaxed);
-        if allow_bridge {
+        if allow_bridge && is_app_reflect && is_local_infra_or_direct(&target_host) {
+            allow_bridge = false;
+        } else if allow_bridge {
             if let Some(ref bdoms) = self.bridge_domains {
                 let refs: Vec<&str> = bdoms.iter().map(|s| s.as_str()).collect();
                 allow_bridge = domain_matches(&target_host, &refs);
@@ -1650,19 +1833,26 @@ impl TokenSniBridge {
         }
 
         if allow_bridge {
-            match open_helper_tcp_bridge_async(
-                &self.helper_host,
-                self.helper_port,
-                &self.token,
-                &target_host,
-                port,
-                self.use_tls,
-                &self.spki_pins,
-                Duration::from_secs(8),
-                self.exclusions.as_ref(),
-            )
-            .await
-            {
+            let open = || {
+                open_helper_tcp_bridge_async(
+                    &self.helper_host,
+                    self.helper_port,
+                    &self.token,
+                    &target_host,
+                    port,
+                    self.use_tls,
+                    &self.spki_pins,
+                    Duration::from_secs(8),
+                    self.exclusions.as_ref(),
+                )
+            };
+            let result =
+                if self.bridge_domains.is_none() && youtube_bridge_target(&target_host, port) {
+                    open_with_spare(open, Duration::from_millis(1200), &self.spare_slots).await
+                } else {
+                    open().await
+                };
+            match result {
                 Ok((mut up, _guard, resolved_ip)) => {
                     self.total_conns.fetch_add(1, Ordering::Relaxed);
                     {
@@ -1677,17 +1867,20 @@ impl TokenSniBridge {
                             );
                         }
                     }
+                    let mut fallback_local = false;
                     if !initial.is_empty() {
                         if up.write_all(&initial).await.is_err() {
                             return;
                         }
-                        self.total_bytes.fetch_add(initial.len() as u64, Ordering::Relaxed);
-                        self.tx_bytes.fetch_add(initial.len() as u64, Ordering::Relaxed);
+                        self.total_bytes
+                            .fetch_add(initial.len() as u64, Ordering::Relaxed);
+                        self.tx_bytes
+                            .fetch_add(initial.len() as u64, Ordering::Relaxed);
 
                         if port == 443 && target_host.ends_with(".googlevideo.com") {
                             let mut first_rx = vec![0u8; 16384];
                             match tokio::time::timeout(
-                                Duration::from_millis(3500),
+                                Duration::from_millis(1500),
                                 up.read(&mut first_rx),
                             )
                             .await
@@ -1703,57 +1896,63 @@ impl TokenSniBridge {
                                     if let Some(ref cb) = self.on_bridge_unreachable {
                                         cb(&target_host);
                                     }
-                                    return;
+                                    // Fall through cleanly to local SPLIT_0300_0304 fallback
+                                    // instead of dropping the browser socket on a silent Russian GGC.
+                                    fallback_local = true;
                                 }
                             }
                         }
                     }
 
-                    let (mut cr, mut cw) = cli.into_split();
-                    let (mut ur, mut uw) = tokio::io::split(up);
-                    let tot1 = self.total_bytes.clone();
-                    let tot2 = self.total_bytes.clone();
-                    let tx = self.tx_bytes.clone();
-                    let rx = self.rx_bytes.clone();
+                    if !fallback_local {
+                        let (mut cr, mut cw) = cli.into_split();
+                        let (mut ur, mut uw) = tokio::io::split(up);
+                        let tot1 = self.total_bytes.clone();
+                        let tot2 = self.total_bytes.clone();
+                        let tx = self.tx_bytes.clone();
+                        let rx = self.rx_bytes.clone();
 
-                    let t1 = tokio::spawn(async move {
-                        let mut buf = [0u8; 65536];
-                        while let Ok(n) = cr.read(&mut buf).await {
-                            if n == 0 || uw.write_all(&buf[..n]).await.is_err() {
-                                break;
+                        let t1 = tokio::spawn(async move {
+                            let mut buf = [0u8; 65536];
+                            while let Ok(n) = cr.read(&mut buf).await {
+                                if n == 0 || uw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                tot1.fetch_add(n as u64, Ordering::Relaxed);
+                                tx.fetch_add(n as u64, Ordering::Relaxed);
                             }
-                            tot1.fetch_add(n as u64, Ordering::Relaxed);
-                            tx.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        let _ = uw.shutdown().await;
-                    });
-                    let t2 = tokio::spawn(async move {
-                        let mut buf = [0u8; 65536];
-                        while let Ok(n) = ur.read(&mut buf).await {
-                            if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
-                                break;
+                            let _ = uw.shutdown().await;
+                        });
+                        let t2 = tokio::spawn(async move {
+                            let mut buf = [0u8; 65536];
+                            while let Ok(n) = ur.read(&mut buf).await {
+                                if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                tot2.fetch_add(n as u64, Ordering::Relaxed);
+                                rx.fetch_add(n as u64, Ordering::Relaxed);
                             }
-                            tot2.fetch_add(n as u64, Ordering::Relaxed);
-                            rx.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        let _ = cw.shutdown().await;
-                    });
-                    let _ = tokio::join!(t1, t2);
-                    return;
+                            let _ = cw.shutdown().await;
+                        });
+                        let _ = tokio::join!(t1, t2);
+                        return;
+                    }
+                    drop(up);
+                    drop(_guard);
                 }
                 Err(resp) => {
                     if resp.contains("TCP_BRIDGE_DISABLED") {
                         self.tcp_bridge_disabled.store(true, Ordering::Relaxed);
                     } else if resp.contains("DOMAIN_FORBIDDEN") || resp.contains("PORT_FORBIDDEN") {
                         // Fall through to local SPLIT_0300_0304 fallback
-                    } else {
-                        if (resp.contains("DNS_FAILED") || resp.contains("CONNECT_FAILED"))
-                            && target_host.ends_with(".googlevideo.com")
-                        {
-                            if let Some(ref cb) = self.on_bridge_unreachable {
-                                cb(&target_host);
-                            }
+                    } else if (resp.contains("DNS_FAILED") || resp.contains("CONNECT_FAILED"))
+                        && target_host.ends_with(".googlevideo.com")
+                    {
+                        if let Some(ref cb) = self.on_bridge_unreachable {
+                            cb(&target_host);
                         }
+                        // Fall through cleanly to local SPLIT_0300_0304 fallback
+                    } else {
                         return;
                     }
                 }
@@ -1763,10 +1962,11 @@ impl TokenSniBridge {
         // Local fallback with SPLIT_0300_0304 + Evo-Engine recipe + StallBreak (DNS off worker pool!)
         let me_res = self.clone();
         let host_res = target_host.clone();
-        let direct_ip_opt = tokio::task::spawn_blocking(move || me_res.resolve_direct_ipv4(&host_res))
-            .await
-            .ok()
-            .flatten();
+        let direct_ip_opt =
+            tokio::task::spawn_blocking(move || me_res.resolve_direct_ipv4(&host_res))
+                .await
+                .ok()
+                .flatten();
         let Some(direct_ip) = direct_ip_opt else {
             return;
         };
@@ -1781,13 +1981,14 @@ impl TokenSniBridge {
             return;
         };
         self.total_conns.fetch_add(1, Ordering::Relaxed);
-        let (chunks_to_send, strat_lbl) = if !initial.is_empty() && port == 443 {
+        let plan = if !initial.is_empty() && is_tls_port {
             self.select_local_split_payload(&target_host, &initial)
         } else if !initial.is_empty() {
-            (vec![initial], "PLAIN")
+            HelloPlan::raw(vec![initial], "PLAIN")
         } else {
-            (Vec::new(), "EMPTY")
+            HelloPlan::raw(Vec::new(), "EMPTY")
         };
+        let strat_lbl = plan.label;
 
         {
             let mut seen = self.seen_hosts.lock().unwrap();
@@ -1802,82 +2003,21 @@ impl TokenSniBridge {
             }
         }
 
-        for chunk in chunks_to_send {
-            if up.write_all(&chunk).await.is_err() {
-                return;
-            }
-            self.local_fallback_bytes
-                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            self.local_tx_bytes
-                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        }
+        let Ok(sent) = plan.write_to(&mut up.split().1).await else { return; };
+        self.local_fallback_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+        self.local_tx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
 
         // True full-duplex concurrent pipe with TLS-record-aware StallBreak
         self.pipe_with_stall_break(cli, up, &target_host).await;
     }
 
-    fn select_local_split_payload(&self, host: &str, raw_ch: &[u8]) -> (Vec<Vec<u8>>, &'static str) {
-        let fails = self
-            .domain_fail_counts
-            .lock()
-            .unwrap()
-            .get(host)
-            .copied()
-            .unwrap_or(0);
-        if fails == 0 {
-            if let Some(g) = self.lookup_evo_recipe(host) {
-                if g.split_mode != "plain" {
-                    return (
-                        transform_client_hello_chunks(raw_ch, host, &g),
-                        "EVO_RECIPE",
-                    );
-                }
-            }
-            return (
-                vec![transform_client_hello_split(raw_ch, 0x0300, 0x0304, true)],
-                "SPLIT_0300_0304",
-            );
-        }
-        if fails == 1 {
-            return (
-                vec![transform_client_hello_split(raw_ch, 0x0300, 0x0300, true)],
-                "SPLIT_0300_0300",
-            );
-        }
-        let shred = StrategyGenome {
-            ver1: 0x0300,
-            ver2: 0x0304,
-            split_mode: "tls_shred2".to_string(),
-            cut_mode: "sni_mid".to_string(),
-            delay_ms: 0,
-            extra: "none".to_string(),
-        };
-        (
-            transform_client_hello_chunks(raw_ch, host, &shred),
-            "TLS_SHRED2",
-        )
+    fn select_local_split_payload(&self, host: &str, raw_ch: &[u8]) -> HelloPlan {
+        let fails = self.domain_fail_counts.lock().unwrap().get(host).copied().unwrap_or(0);
+        HelloPlan::select(raw_ch, host, fails, || self.lookup_evo_recipe(host))
     }
 
     fn lookup_evo_recipe(&self, host: &str) -> Option<StrategyGenome> {
-        let recipes = self.evo_recipes.lock().unwrap();
-        let h = host.to_ascii_lowercase();
-        let fam = if h.contains("instagram") || h.contains("fbcdn") || h.contains("facebook") {
-            "meta"
-        } else if h.contains("discord") {
-            "discord"
-        } else if h.contains("rutracker") || h.contains("cloudflare") {
-            "ech"
-        } else {
-            "youtube"
-        };
-        for (k, v) in recipes.iter() {
-            if k == fam || k.ends_with(&format!(":{}", fam)) {
-                if let Ok(g) = parse_evo_code(v) {
-                    return Some(g);
-                }
-            }
-        }
-        None
+        recipe_for_host(&self.evo_recipes.lock().unwrap(), host)
     }
 
     async fn pipe_with_stall_break(&self, cli: TcpStream, up: TcpStream, host: &str) {
@@ -1889,8 +2029,14 @@ impl TokenSniBridge {
         if let Some(stalled_bytes) = pipe_full_duplex_with_stall_break(
             cli,
             up,
-            Some((self.local_fallback_bytes.clone(), self.local_tx_bytes.clone())),
-            Some((self.local_fallback_bytes.clone(), self.local_rx_bytes.clone())),
+            Some((
+                self.local_fallback_bytes.clone(),
+                self.local_tx_bytes.clone(),
+            )),
+            Some((
+                self.local_fallback_bytes.clone(),
+                self.local_rx_bytes.clone(),
+            )),
             Some(on_healthy),
         )
         .await
@@ -1923,6 +2069,71 @@ impl TokenSniBridge {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader as StdBufReader, Read as _, Write as _};
+
+    #[test]
+    fn saturated_relay_does_not_accumulate_waiters() {
+        let (tx_cmd, _rx) = mpsc::channel(32);
+        let relay = TokenRelayClient {
+            name: String::new(),
+            host: String::new(),
+            port: 0,
+            shared: Arc::new(Mutex::new(RelayShared {
+                callbacks: HashMap::new(),
+                dns_waiters: HashMap::new(),
+                dns_seq: 0,
+            })),
+            tx_cmd,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            worker: Mutex::new(None),
+            connected: Arc::new(AtomicBool::new(true)),
+            user_closed: Arc::new(AtomicBool::new(false)),
+            connect_rtt_ms: Arc::new(AtomicU32::new(0)),
+            reconnect_count: Arc::new(AtomicU64::new(0)),
+        };
+        relay.open_flow("a", "192.0.2.1", 443, Arc::new(|_| {}));
+        for _ in 0..10000 {
+            relay.send("a", &[0; 1200]);
+        }
+        assert_eq!(relay.tx_cmd.capacity(), 16);
+        while relay.tx_cmd.try_send(String::new()).is_ok() {}
+        relay.open_flow("b", "192.0.2.2", 443, Arc::new(|_| {}));
+        assert_eq!(relay.resolve_host("test.example", Duration::ZERO), None);
+        assert!(relay.shared.lock().unwrap().dns_waiters.is_empty());
+        assert_eq!(relay.shared.lock().unwrap().callbacks.len(), 1);
+        relay.close();
+        assert!(!relay.is_connected());
+    }
+
+    #[tokio::test]
+    async fn youtube_spare_is_bounded_and_only_for_slow_setup() {
+        use std::sync::atomic::AtomicUsize;
+        assert!(youtube_bridge_target("i.ytimg.com", 443));
+        assert!(youtube_bridge_target("www.youtube.com", 443));
+        assert!(!youtube_bridge_target("notyoutube.com", 443));
+        assert!(!youtube_bridge_target("www.youtube.com", 80));
+        let slots = tokio::sync::Semaphore::new(1);
+        let calls = AtomicUsize::new(0);
+        let delay = Duration::from_millis(5);
+        let quick = || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>("DOMAIN_FORBIDDEN".to_string())
+        };
+        assert!(open_with_spare(quick, delay, &slots).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let slow = || async {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(n)
+        };
+        assert_eq!(open_with_spare(slow, delay, &slots).await.unwrap(), 2);
+        assert_eq!(slots.available_permits(), 1);
+        let _held = slots.try_acquire().unwrap();
+        calls.store(1, Ordering::Relaxed);
+        assert_eq!(open_with_spare(slow, delay, &slots).await.unwrap(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn test_token_relay_client_auto_reconnect_and_dns() {
@@ -1977,7 +2188,8 @@ mod tests {
         }
         assert!(rc.reconnect_count() >= 1);
         assert_eq!(
-            rc.resolve_host("example.com", Duration::from_secs(2)).as_deref(),
+            rc.resolve_host("example.com", Duration::from_secs(2))
+                .as_deref(),
             Some("1.1.1.1")
         );
         rc.close();
@@ -2024,7 +2236,11 @@ mod tests {
             cli.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
             let mut buf = [0u8; 32];
             let n = cli.read(&mut buf).unwrap_or(0);
-            assert_eq!(n, 0, "port {} should close invalid/hostless HTTP promptly", p);
+            assert_eq!(
+                n, 0,
+                "port {} should close invalid/hostless HTTP promptly",
+                p
+            );
         }
 
         // Stop must complete promptly without deadlocking stop_tx, and release all ports
@@ -2045,7 +2261,8 @@ mod tests {
         use crate::net::types::{
             default_public_ai_domains, PUBLIC_EU_ENDPOINT, PUBLIC_EU_SPKI_PINS, PUBLIC_QUIC_TOKEN,
         };
-        let (eu_host, eu_port) = crate::net::types::parse_endpoint(PUBLIC_EU_ENDPOINT, 8443).unwrap();
+        let (eu_host, eu_port) =
+            crate::net::types::parse_endpoint(PUBLIC_EU_ENDPOINT, 8443).unwrap();
         let pins: Vec<String> = PUBLIC_EU_SPKI_PINS.iter().map(|s| s.to_string()).collect();
 
         let rel = TokenRelayClient::connect(
@@ -2079,8 +2296,12 @@ mod tests {
             None,
             Arc::new(Mutex::new(HashMap::new())),
         );
-        sb.start(&["127.32.88.2"], &[443, 80]).expect("sni bridge start");
-        assert!(sb.ensure_listen_ip("127.32.88.3", &[]), "dynamic ensure_listen_ip failed");
+        sb.start(&["127.32.88.2"], &[443, 80])
+            .expect("sni bridge start");
+        assert!(
+            sb.ensure_listen_ip("127.32.88.3", &[]),
+            "dynamic ensure_listen_ip failed"
+        );
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2092,6 +2313,8 @@ mod tests {
                 .with_no_client_auth(),
         );
 
+        // Exercise all routes and verify cleanup even if a single upstream is down.
+        let mut failures = Vec::new();
         for (ip, host) in [
             ("127.32.88.1", "www.youtube.com"),
             ("127.32.88.2", "discord.com"),
@@ -2100,30 +2323,34 @@ mod tests {
             ("127.32.88.2", "claude.ai"),
         ] {
             let t0 = Instant::now();
-            let tcp = std::net::TcpStream::connect((ip, 443)).expect("tcp connect local bridge");
-            tcp.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
-            tcp.set_write_timeout(Some(Duration::from_secs(6))).unwrap();
-            let sn = ServerName::try_from(host.to_string()).unwrap();
-            let conn = rustls::ClientConnection::new(tls_cfg.clone(), sn).unwrap();
-            let mut stream = rustls::StreamOwned::new(conn, tcp);
-            let req = format!(
-                "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                host
-            );
-            stream.write_all(req.as_bytes()).expect("tls write");
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).expect("tls read");
-            let head = String::from_utf8_lossy(&buf[..n.min(120)]);
-            let first_line = head.lines().next().unwrap_or("");
-            println!(
-                "PASS {:18} via {}:443 -> {}B in {}ms | {}",
-                host,
-                ip,
-                n,
-                t0.elapsed().as_millis(),
-                first_line
-            );
-            assert!(n > 0 && first_line.starts_with("HTTP/"), "bad resp for {}: {}", host, first_line);
+            let probe = || -> std::io::Result<String> {
+                let tcp = std::net::TcpStream::connect((ip, 443))?;
+                // Allow the upstream bridge's own 8-second connect timeout to elapse.
+                tcp.set_read_timeout(Some(Duration::from_secs(12)))?;
+                tcp.set_write_timeout(Some(Duration::from_secs(12)))?;
+                let sn = ServerName::try_from(host.to_string()).unwrap();
+                let conn = rustls::ClientConnection::new(tls_cfg.clone(), sn).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let req = format!(
+                    "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", host
+                );
+                stream.write_all(req.as_bytes())?;
+                let mut status = String::new();
+                StdBufReader::new(stream)
+                    .take(4096)
+                    .read_line(&mut status)?;
+                if !status.starts_with("HTTP/") {
+                    return Err(std::io::Error::other("missing HTTP status"));
+                }
+                Ok(status.trim().to_owned())
+            };
+            match probe() {
+                Ok(status) => println!("PASS {host} via {ip}:443 in {:?}: {status}", t0.elapsed()),
+                Err(err) => {
+                    eprintln!("FAIL {host} via {ip}:443 in {:?}: {err}", t0.elapsed());
+                    failures.push((host, err));
+                }
+            }
         }
 
         let t_stop = Instant::now();
@@ -2134,6 +2361,7 @@ mod tests {
         // Prove immediate rebind after stop
         assert!(StdTcpListener::bind("127.32.88.1:443").is_ok());
         assert!(StdTcpListener::bind("127.32.88.3:80").is_ok());
+        assert!(failures.is_empty(), "failed routes: {failures:?}");
     }
 
     #[test]
@@ -2180,13 +2408,11 @@ mod tests {
             let l_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let up_addr = l_up.local_addr().unwrap();
 
-            let (c_res, a_cli_res) =
-                tokio::join!(TcpStream::connect(cli_addr), l_cli.accept());
+            let (c_res, a_cli_res) = tokio::join!(TcpStream::connect(cli_addr), l_cli.accept());
             let mut c_end = c_res.unwrap();
             let p_cli = a_cli_res.unwrap().0;
 
-            let (u_res, a_up_res) =
-                tokio::join!(TcpStream::connect(up_addr), l_up.accept());
+            let (u_res, a_up_res) = tokio::join!(TcpStream::connect(up_addr), l_up.accept());
             let p_up = u_res.unwrap();
             let u_end = a_up_res.unwrap().0;
 
@@ -2242,7 +2468,10 @@ mod tests {
                 .await
                 .expect("pipe did not exit cleanly")
                 .unwrap();
-            assert_eq!(stalled, None, "healthy seek stream must not trigger StallBreak");
+            assert_eq!(
+                stalled, None,
+                "healthy seek stream must not trigger StallBreak"
+            );
         });
     }
 }

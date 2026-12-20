@@ -1,3 +1,4 @@
+use quic_braslet::net::{is_quic_loopback_ip, is_tcp_only_loopback_ip};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -132,32 +133,62 @@ fn detect_conflicting_processes() -> Vec<String> {
     }
 }
 
-fn check_dns_resolution(host: &str) -> DiagCheckItem {
+fn is_braslet_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let s = v4.to_string();
+            is_quic_loopback_ip(&s) || is_tcp_only_loopback_ip(&s)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn classify_dns_ips(ips: &[IpAddr], is_online: bool, ms: u64) -> DiagCheckItem {
+    let pub_cnt = ips.iter().copied().filter(|ip| is_public_ip(*ip)).count();
+    if pub_cnt > 0 {
+        return DiagCheckItem {
+            id: "dns".to_string(),
+            label: "DNS (youtube.com)".to_string(),
+            status: "ok".to_string(),
+            detail: format!("OK ({} мс)", ms),
+            latency_ms: Some(ms),
+            raw_error: format!("resolved {} public addr(s)", pub_cnt),
+        };
+    }
+    if is_online {
+        let braslet_cnt = ips
+            .iter()
+            .copied()
+            .filter(|ip| is_braslet_loopback_ip(*ip))
+            .count();
+        if braslet_cnt > 0 {
+            return DiagCheckItem {
+                id: "dns".to_string(),
+                label: "DNS (youtube.com)".to_string(),
+                status: "ok".to_string(),
+                detail: format!("OK (мост Браслета, {} мс)", ms),
+                latency_ms: Some(ms),
+                raw_error: format!("resolved {} braslet loopback addr(s)", braslet_cnt),
+            };
+        }
+    }
+    DiagCheckItem {
+        id: "dns".to_string(),
+        label: "DNS (youtube.com)".to_string(),
+        status: "fail".to_string(),
+        detail: "Подмена адреса (заглушка)".to_string(),
+        latency_ms: Some(ms),
+        raw_error: format!("non-public stub IP(s), total={}", ips.len()),
+    }
+}
+
+fn check_dns_resolution(host: &str, is_online: bool) -> DiagCheckItem {
     let t0 = Instant::now();
     match (host, 443).to_socket_addrs() {
         Ok(addrs) => {
             let ms = t0.elapsed().as_millis() as u64;
             let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-            let pub_cnt = ips.iter().copied().filter(|ip| is_public_ip(*ip)).count();
-            if pub_cnt > 0 {
-                DiagCheckItem {
-                    id: "dns".to_string(),
-                    label: "DNS (youtube.com)".to_string(),
-                    status: "ok".to_string(),
-                    detail: format!("OK ({} мс)", ms),
-                    latency_ms: Some(ms),
-                    raw_error: format!("resolved {} public addr(s)", pub_cnt),
-                }
-            } else {
-                DiagCheckItem {
-                    id: "dns".to_string(),
-                    label: "DNS (youtube.com)".to_string(),
-                    status: "fail".to_string(),
-                    detail: "Подмена адреса (заглушка)".to_string(),
-                    latency_ms: Some(ms),
-                    raw_error: format!("non-public stub IP(s), total={}", ips.len()),
-                }
-            }
+            classify_dns_ips(&ips, is_online, ms)
         }
         Err(e) => DiagCheckItem {
             id: "dns".to_string(),
@@ -311,7 +342,7 @@ pub fn run_diagnostics(ctx: DiagContext) -> DiagnosticsReport {
         sys_proxy,
         conflicts,
     ) = std::thread::scope(|s| {
-        let h_dns = s.spawn(|| check_dns_resolution("www.youtube.com"));
+        let h_dns = s.spawn(|| check_dns_resolution("www.youtube.com", is_online));
         let h_dot = s.spawn(check_dot_tcp);
         let h_yt = s.spawn(|| {
             check_https_service("youtube", "YouTube", "https://www.youtube.com/generate_204", false, is_online)
@@ -507,5 +538,45 @@ mod tests {
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(142, 250, 74, 206))));
+    }
+
+    #[test]
+    fn test_classify_dns_ips_accepts_braslet_loopback_only_in_online_mode() {
+        let braslet_ips = [
+            IpAddr::V4(Ipv4Addr::new(127, 32, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 4)),
+        ];
+        for ip in braslet_ips {
+            let online = classify_dns_ips(&[ip], true, 3);
+            assert_eq!(online.status, "ok", "online should accept {ip}");
+            assert!(online.detail.contains("мост Браслета"));
+
+            let offline = classify_dns_ips(&[ip], false, 3);
+            assert_eq!(offline.status, "fail", "non-online should reject {ip}");
+            assert_eq!(offline.detail, "Подмена адреса (заглушка)");
+        }
+    }
+
+    #[test]
+    fn test_classify_dns_ips_still_rejects_isp_stubs_in_online_mode() {
+        let stub_ips = [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(10, 10, 10, 10)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        ];
+        for ip in stub_ips {
+            let online = classify_dns_ips(&[ip], true, 5);
+            assert_eq!(online.status, "fail", "online must still reject stub {ip}");
+            assert_eq!(online.detail, "Подмена адреса (заглушка)");
+        }
+
+        let public_ok = classify_dns_ips(&[IpAddr::V4(Ipv4Addr::new(142, 250, 74, 206))], false, 12);
+        assert_eq!(public_ok.status, "ok");
+        assert_eq!(public_ok.detail, "OK (12 мс)");
     }
 }

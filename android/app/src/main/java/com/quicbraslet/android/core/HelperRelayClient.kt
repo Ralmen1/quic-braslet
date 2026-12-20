@@ -78,6 +78,7 @@ class HelperRelayClient(
     private fun connectMux(): MuxConn {
         val t0 = System.nanoTime()
         val s = connectHelperSocket(host, port, useTls, 8000, protectSocket, spkiPins)
+        val socketReady = System.nanoTime()
         try {
             s.keepAlive = true
         } catch (_: Exception) {}
@@ -92,6 +93,8 @@ class HelperRelayClient(
             throw IllegalStateException("Helper $name ($host:$port) rejected auth: $resp")
         }
         val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        val setupMs = (socketReady - t0) / 1_000_000L
+        RuntimeStats.debug("[DEV-MUX] setup=${setupMs}ms reply=${rtt - setupMs}ms total=${rtt}ms")
         s.soTimeout = 45_000
         return MuxConn(s, o, i, rtt)
     }

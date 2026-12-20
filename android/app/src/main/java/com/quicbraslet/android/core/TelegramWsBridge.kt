@@ -78,8 +78,10 @@ object TelegramWsBridge {
 
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val deadCfIps = ConcurrentHashMap<String, Long>()
+    private val cfHandshakeSem = java.util.concurrent.Semaphore(4)
     @Volatile private var preferredDomain: String? = null
     @Volatile private var preferredCfIp: String? = null
+    @Volatile private var cfOobBlockedUntilMs: Long = 0L
     @Volatile private var preferWs80UntilMs: Long = 0L
     @Volatile private var directTgBlockedUntilMs: Long = 0L
     @Volatile private var ipv6DcBlockedUntilMs: Long = 0L
@@ -96,6 +98,7 @@ object TelegramWsBridge {
         directTgBlockedUntilMs = 0L
         ipv6DcBlockedUntilMs = 0L
         cfV6BlockedUntilMs = 0L
+        cfOobBlockedUntilMs = 0L
         preferWs80UntilMs = 0L
         preferredCfIp = null
         cooldownUntilMs.clear()
@@ -876,25 +879,38 @@ object TelegramWsBridge {
 
         for (target in v4Targets.take(4)) {
             val ipStr = target.hostAddress ?: continue
+            if (useTls && isDeadCfIp(ipStr)) continue
             if (useTls) {
-                val (connOob, connectFailed) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = true, protectSocket, cid, dbg)
-                if (connOob != null) {
-                    preferredCfIp = ipStr
-                    deadCfIps.remove(ipStr)
-                    return connOob
-                }
-                if (connectFailed) {
+                cfHandshakeSem.acquire()
+                try {
+                    if (isDeadCfIp(ipStr)) continue
+                    val tryOob = System.currentTimeMillis() >= cfOobBlockedUntilMs
+                    if (tryOob) {
+                        val (connOob, connectFailed) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = true, protectSocket, cid, dbg)
+                        if (connOob != null) {
+                            preferredCfIp = ipStr
+                            deadCfIps.remove(ipStr)
+                            return connOob
+                        }
+                        if (connectFailed) {
+                            markDeadCfIp(ipStr)
+                            continue
+                        }
+                    }
+                    val (connNoOob, _) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = false, protectSocket, cid, dbg)
+                    if (connNoOob != null) {
+                        preferredCfIp = ipStr
+                        deadCfIps.remove(ipStr)
+                        if (tryOob) {
+                            // OOB timed out on this carrier while plain split succeeded -> skip OOB for 5 min
+                            cfOobBlockedUntilMs = System.currentTimeMillis() + 300_000L
+                        }
+                        return connNoOob
+                    }
+                    // Both OOB and non-OOB failed (TCP connect or TLS read timeout) -> cooldown this IP
                     markDeadCfIp(ipStr)
-                    continue
-                }
-                val (connNoOob, connectFailed2) = tryConnectWsAddrDetailed(host, target, port, useTls = true, splitTls = true, useOob = false, protectSocket, cid, dbg)
-                if (connNoOob != null) {
-                    preferredCfIp = ipStr
-                    deadCfIps.remove(ipStr)
-                    return connNoOob
-                }
-                if (connectFailed2) {
-                    markDeadCfIp(ipStr)
+                } finally {
+                    cfHandshakeSem.release()
                 }
             } else {
                 val conn80 = tryConnectWsAddr(host, target, port, useTls = false, splitTls = false, useOob = false, protectSocket, cid, dbg)

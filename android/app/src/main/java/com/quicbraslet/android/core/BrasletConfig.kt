@@ -20,7 +20,7 @@ data class ServerProfile(
     val useTls: Boolean = true,
     val serverSpkiPin: String = "",
     val builtin: Boolean = false,
-    val routeAllApps: Boolean = true,
+    val routeAllApps: Boolean = false,
     val enableChatGpt: Boolean = true,
     val enableClaude: Boolean = true,
     val enableInstagram: Boolean = true,
@@ -76,7 +76,7 @@ data class ServerProfile(
         if (mep != null && mep != ep) {
             parts.add("msk=${enc("${mep.first}:${mep.second}")}")
         }
-        if (!routeAllApps) parts.add("all=0")
+        if (routeAllApps) parts.add("all=1")
         return "${BrasletConfig.PROFILE_URI_SCHEME}://v1?${parts.joinToString("&")}"
     }
 
@@ -478,13 +478,13 @@ data class BrasletConfig(
             val valid = ArrayList<String>()
             val invalid = ArrayList<String>()
             val seen = HashSet<String>()
-            for (chunk in raw.split(',', ';', '\n', '\r')) {
+            for (chunk in raw.split(',', ';', '\n', '\r', ' ', '\t')) {
                 val trimmed = chunk.trim()
                 if (trimmed.isEmpty()) continue
                 var item = trimmed.lowercase(Locale.ROOT)
                 val schemeIdx = item.indexOf("://")
                 if (schemeIdx >= 0) item = item.substring(schemeIdx + 3)
-                item = item.substringBefore('/').trim().trimStart('.').trimEnd('.')
+                item = item.substringBefore('/').substringBefore(':').trim().trimStart('.').trimEnd('.')
                 if (item.startsWith("*.")) item = item.substring(2)
                 if (item.isEmpty() || item.length > 253 || !DOMAIN_REGEX.matches(item)) {
                     invalid.add(trimmed)
@@ -547,7 +547,7 @@ data class BrasletConfig(
             val tlsRaw = (params["tls"] ?: "1").trim().lowercase()
             val pin = (params["pin"] ?: "").trim().lowercase().replace(":", "")
             val msk = (params["msk"] ?: "").trim()
-            val allRaw = (params["all"] ?: "1").trim().lowercase()
+            val allRaw = (params["all"] ?: "0").trim().lowercase()
 
             val ep = DomainRouter.parseEndpoint(eu)
                 ?: return null to "В ссылке некорректный адрес сервера (eu)."
@@ -570,7 +570,7 @@ data class BrasletConfig(
                 return null to "Это встроенный публичный EU-сервер, он уже есть в списке."
             }
             val useTls = if (pin.isNotEmpty()) true else tlsRaw !in setOf("0", "false", "no", "off")
-            val routeAll = allRaw !in setOf("0", "false", "no", "off")
+            val routeAll = allRaw in setOf("1", "true", "yes", "on")
             val id = "srv_${java.util.UUID.randomUUID().toString().replace("-", "").take(8)}"
             val prof = ServerProfile(
                 id = id,
@@ -672,7 +672,7 @@ data class BrasletConfig(
                 val tok = decryptToken(extractJsonStr(obj, "tok") ?: "")
                 val tls = extractJsonBool(obj, "tls") ?: true
                 val pin = (extractJsonStr(obj, "pin") ?: "").trim().lowercase().replace(":", "")
-                val allApps = extractJsonBool(obj, "all") ?: true
+                val allApps = extractJsonBool(obj, "all") ?: false
                 val gpt = extractJsonBool(obj, "gpt") ?: true
                 val cld = extractJsonBool(obj, "cld") ?: true
                 val ig = extractJsonBool(obj, "ig") ?: true
@@ -877,7 +877,7 @@ data class BrasletConfig(
             "telegram.org", "t.me", "tdesktop.com", "telegra.ph", "telesco.pe", "telegram.me"
         )
         val SERVICE_DISCORD_TCP = listOf(
-            "discord.com", "discord.gg", "discordapp.com", "discordapp.net"
+            "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"
         )
         val SERVICE_BOOKS_FORUMS = listOf(
             "flibusta.is", "ntc.party", "rutor.info", "rutor.is",
@@ -1068,7 +1068,11 @@ object DomainRouter {
         ".local", ".lan", ".home", ".internal", ".arpa", ".localhost",
         "msftconnecttest.com", "msftncsi.com", "captive.apple.com",
         "connectivitycheck.gstatic.com", "connectivitycheck.android.com",
-        "pool.ntp.org", "time.windows.com", "update.microsoft.com", "windowsupdate.com"
+        "pool.ntp.org", "time.windows.com", "update.microsoft.com", "windowsupdate.com",
+        "nova-app.eu", "dns-ai.ru",
+        "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com", "aisandbox-pa.googleapis.com",
+        "jetski-webchannel-pa.googleapis.com"
     )
 
     // Meta Proxygen/Fizz drops Android Linux MSG_OOB urgent bytes -> use clean 2-record TLS split without OOB

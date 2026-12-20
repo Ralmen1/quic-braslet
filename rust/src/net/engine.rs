@@ -4,39 +4,44 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::evo_engine::parse_evo_code;
+use super::evo_engine::recipe_for_host;
 use super::local_tls_proxy::{LocalTlsProxy, TrackedTlsProxyIps};
 use super::quic_core::{
-    extract_crypto_from_quic_initial, extract_sni_from_reasm, has_ech_extension, StreamReassembler,
+    extract_crypto_from_quic_initial, extract_sni_from_reasm, has_ech_extension,
+    is_quic_initial_packet, StreamReassembler,
 };
 use super::quic_proxy::{extract_ggc_cluster_key, QuicBoosterProxy};
 use super::relay_client::{TlsRecordStreamTracker, TokenRelayClient, TokenSniBridge};
-use super::secure_dns::SecureDnsResolver;
+use super::secure_dns::{DnsAnswer, NegativeAnswer, SecureDnsResolver};
+mod dns;
 use super::stun_voice::{
-    build_discord_voice_decoy, is_stun_voice_port, StunVoiceTracker, STUN_VOICE_DEC_REPEATS,
+    build_discord_voice_decoy, is_discord_ip_discovery, is_discord_udp_ping, is_discord_voice_port,
+    is_stun_voice_port, EchoAction, StunVoiceTracker, VoiceSocketGuard, STUN_VOICE_DEC_REPEATS,
 };
-use super::tg_ws_bridge::{
-    is_telegram_dc_ipv4, PersonalBridgeConfig, TelegramWsServer,
-};
+use super::tg_ws_bridge::{is_telegram_dc_ipv4, PersonalBridgeConfig, TelegramWsServer};
 use super::types::{
-    domain_matches, is_braslet_domain, is_cf_geo_sticky_host, is_local_infra_or_direct,
-    is_local_tcp_bypass, is_managed_domain, is_stun_excluded_host, parse_endpoint, safe_log,
-    EngineConfig, EngineStats, LoopbackIpAllocator, PortExclusions, DIRECT_LOCAL_TCP_ONLY_SUFFIXES,
-    DNS_IGNITION_ZONE, GEO_FORCE_RELAY_ONLY_SUFFIXES, GOOGLE_ANYCAST_SUFFIXES, LOCAL_LOOPBACK_IP,
-    LOCAL_TCP_ONLY_IP, LOCAL_TLS_PROXY_PORT, ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES,
-    SERVICE_DOMAIN_GROUPS, SUPERCELL_GAME_PORT, TG_PROXY_PORT, UNICAST_BRASLET_QUIC_SUFFIXES,
+    domain_matches, is_braslet_domain, is_bypass_excluded_exe,
+    is_cf_geo_sticky_host, is_local_infra_or_direct, is_local_tcp_bypass, is_managed_domain,
+    is_public_unicast_ipv4, is_stun_excluded_host, parse_endpoint, safe_log, EngineConfig,
+    EngineStats, LoopbackIpAllocator, PortExclusions, APP_BRIDGE_PROXY_PORT,
+    DIRECT_LOCAL_TCP_ONLY_SUFFIXES, DNS_IGNITION_ZONE, GEO_FORCE_RELAY_ONLY_SUFFIXES,
+    GOOGLE_ANYCAST_SUFFIXES, LOCAL_LOOPBACK_IP, LOCAL_TCP_ONLY_IP, LOCAL_TLS_PROXY_PORT,
+    ROUTE_ALL_GAME_CDN_SKIP_SUFFIXES, SERVICE_DOMAIN_GROUPS, SUPERCELL_GAME_PORT, TG_PROXY_PORT,
+    UNICAST_BRASLET_QUIC_SUFFIXES,
 };
 use super::windivert::{
-    build_dns_a_multi_response, build_dns_a_response, build_dns_empty_noerror,
-    build_dns_https_h3_response, build_ipv4_icmp_port_unreachable, build_ipv4_udp_packet,
-    build_ipv6_tcp_rst_ack_packet, build_ipv6_udp_packet, build_local_tcp_strategy_packets,
-    build_stall_watch_filter, build_tcp_rst_ack_exact, build_tcp_rst_ack_packet,
-    build_tls_proxy_filter, ensure_tg_firewall_rule, get_fake_tls_record, is_clean_dns_a_response,
-    main_divert_filter, make_inbound_addr, parse_dns_a_answers, parse_dns_question,
-    parse_dns_response_info, parse_ipv4_tcp_tls, parse_ipv4_tcp_truncated_tls_header,
-    parse_ipv4_udp, parse_ipv6_tcp_tls, parse_ipv6_udp, LocalTcpStrategyManager, WinDivertAddress,
-    WinDivertDll, FLAG_OUTBOUND, FLAG_TCP_CHECKSUM, WINDIVERT_FLAG_NONE, WINDIVERT_LAYER_NETWORK,
+    build_app_bridge_filter, build_dns_a_multi_response, build_dns_a_response,
+    build_dns_empty_noerror, build_dns_https_h3_response, build_ipv4_icmp_port_unreachable,
+    build_ipv4_udp_packet, build_ipv6_tcp_rst_ack_packet, build_ipv6_udp_packet,
+    build_local_tcp_strategy_packets, build_stall_watch_filter, build_tcp_rst_ack_exact,
+    build_tcp_rst_ack_packet, build_tls_proxy_filter, ensure_tg_firewall_rule, get_fake_tls_record,
+    is_clean_dns_a_response, main_divert_filter_ex, make_inbound_addr, parse_dns_a_answers,
+    parse_dns_question, parse_dns_response_info, parse_ipv4_tcp_tls,
+    parse_ipv4_tcp_truncated_tls_header, parse_ipv4_udp, parse_ipv6_tcp_tls, parse_ipv6_udp,
+    LocalTcpStrategyManager, WinDivertAddress, WinDivertDll, FLAG_OUTBOUND, FLAG_TCP_CHECKSUM,
+    FLAG_UDP_CHECKSUM, WINDIVERT_FLAG_NONE, WINDIVERT_LAYER_NETWORK,
 };
+use dns::DnsCoordinator;
 
 const PREWARM_LOCAL_TLS_PROXY_SUFFIXES: &[&str] = &[
     "googlevideo.com",
@@ -168,24 +173,68 @@ struct PendingDnsEntry {
     has_edns: bool,
     is_v6: bool,
     out_addr: WinDivertAddress,
-    created_at: Instant,
+    id: u64,
+}
+
+/// Evict one stale entry only when admitting a new key at capacity.
+fn make_room<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    key: &K,
+    limit: usize,
+    timestamp: impl Fn(&V) -> Instant,
+) -> Option<K> {
+    if map.len() < limit || map.contains_key(key) {
+        return None;
+    }
+    let oldest = map
+        .iter()
+        .min_by_key(|(_, v)| timestamp(v))
+        .map(|(k, _)| k.clone())?;
+    map.remove(&oldest);
+    Some(oldest)
+}
+
+type FlowKey = (String, u16);
+
+fn record_reflection(
+    activity: &Mutex<HashMap<FlowKey, Instant>>,
+    ports: &Mutex<HashMap<FlowKey, u16>>,
+    key: FlowKey,
+    port: u16,
+    now: Instant,
+) {
+    let mut flows = activity.lock().unwrap();
+    let mut orig = ports.lock().unwrap();
+    if let Some(old) = make_room(&mut flows, &key, 4096, |ts| *ts) {
+        orig.remove(&old);
+    }
+    flows.insert(key.clone(), now);
+    orig.insert(key, port);
+}
+
+fn expire_reflections(
+    activity: &Mutex<HashMap<FlowKey, Instant>>,
+    ports: &Mutex<HashMap<FlowKey, u16>>,
+    now: Instant,
+    ttl: Duration,
+) {
+    let mut flows = activity.lock().unwrap();
+    let mut orig = ports.lock().unwrap();
+    flows.retain(|key, ts| {
+        if now.duration_since(*ts) <= ttl {
+            return true;
+        }
+        orig.remove(key);
+        false
+    });
 }
 
 struct EngineRuntime {
     dll: Arc<WinDivertDll>,
     main_handle: Mutex<Option<isize>>,
-    // Dedicated outbound LocalTlsProxy handle (alternates priority 103 <-> 104 for zero-drop hot-swap)
-    proxy_handle: Mutex<Option<isize>>,
-    proxy_prio: Mutex<i16>,
-    proxy_rebuild_lock: Mutex<()>,
-    last_proxy_gen: Mutex<u64>,
-    proxy_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    // Dedicated inbound StallWatch handle (alternates priority 101 <-> 102, completely isolated from LocalTlsProxy)
-    stall_handle: Mutex<Option<isize>>,
-    stall_prio: Mutex<i16>,
-    stall_rebuild_lock: Mutex<()>,
-    last_stall_gen: Mutex<u64>,
-    stall_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    proxy: HandleManager,
+    app_bridge: HandleManager,
+    stall: HandleManager,
     maint_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     maint_wakeup: (Mutex<bool>, Condvar),
     send_lock: Mutex<()>,
@@ -198,27 +247,49 @@ struct EngineRuntime {
     local_tls_proxy: Mutex<Option<Arc<LocalTlsProxy>>>,
 }
 
+mod handles;
+mod lifecycle;
+use handles::HandleManager;
+use lifecycle::EngineLifecycle;
+
+#[derive(Debug, PartialEq, Eq)]
+enum DnsBoostOutcome {
+    NotBoosted,
+    ExcludedPass,
+    Reply(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CachedQuicDrop {
+    Miss,
+    Drop,
+    ExcludedEvicted,
+}
+
 pub struct BrasletEngine {
     config: EngineConfig,
     mode: String,
     public_hybrid: bool,
     route_all_apps: bool,
     helper_hosts: HashSet<String>,
+    extra_apps: HashSet<String>,
     log_cb: Arc<dyn Fn(String) + Send + Sync>,
 
     exclusions: PortExclusions,
     secure_dns: Arc<SecureDnsResolver>,
-    pending_dns: Arc<Mutex<HashMap<PendingDnsKey, PendingDnsEntry>>>,
+    dns: DnsCoordinator,
     evo_recipes: Arc<Mutex<HashMap<String, String>>>,
     tracked_tls_ips: TrackedTlsProxyIps,
     local_tls_proxy_active: AtomicBool,
     tls_orig_ports: Arc<Mutex<HashMap<(String, u16), u16>>>,
     tls_reflected_flows: Mutex<HashMap<(String, u16), Instant>>,
+    tracked_app_bridge_ips: TrackedTlsProxyIps,
+    app_bridge_active: AtomicBool,
+    app_bridge_orig_ports: Arc<Mutex<HashMap<(String, u16), u16>>>,
+    app_bridge_reflected_flows: Mutex<HashMap<(String, u16), Instant>>,
     stall_watches: Arc<Mutex<StallWatchTable>>,
 
-    running: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
-    cancel_flag: Arc<AtomicBool>,
+    lifecycle: EngineLifecycle,
     started_at: Mutex<Option<Instant>>,
     ip_id: AtomicU16,
 
@@ -229,7 +300,9 @@ pub struct BrasletEngine {
     tcp_ip_pool: Mutex<LoopbackIpAllocator>,
     tcp_strategy_mgr: Mutex<LocalTcpStrategyManager>,
     stun_tracker: Mutex<StunVoiceTracker>,
+    voice_guard: Mutex<VoiceSocketGuard>,
     ip_sni_cache: Mutex<HashMap<String, (String, Instant)>>,
+    dns_ip_host_cache: Mutex<HashMap<String, (String, Instant)>>,
     stale_rst_attempts: Mutex<HashMap<(String, String), (usize, Instant)>>,
     doh_warned: Mutex<HashSet<String>>,
     local_tcp_seen: Mutex<HashSet<String>>,
@@ -238,7 +311,10 @@ pub struct BrasletEngine {
     dynamic_quic_domains: Mutex<HashMap<String, Instant>>,
     quic_incompatible_domains: Mutex<HashMap<String, Instant>>,
     bridge_bypass_hosts: Mutex<HashMap<String, Instant>>,
-    tg_orig_port: Mutex<HashMap<(String, u16), u16>>,
+    extra_app_domains: Mutex<HashSet<String>>,
+    pid_exe_cache: Mutex<HashMap<u32, (String, Instant)>>,
+    port_pid_cache: Mutex<HashMap<(u8, bool, u16), (u32, Instant)>>,
+    tg_orig_port: Mutex<HashMap<FlowKey, (u16, Instant)>>,
 
     pub total_dns_h3: AtomicU64,
     pub total_dns_aaaa_drop: AtomicU64,
@@ -273,6 +349,13 @@ impl BrasletEngine {
             }
         }
 
+        let extra_apps: HashSet<String> = cfg
+            .extra_apps
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         let evo_map = Arc::new(Mutex::new(cfg.evo_recipes.clone()));
         let exclusions = PortExclusions::new();
         let secure_dns = Arc::new(SecureDnsResolver::new(exclusions.clone()));
@@ -282,19 +365,22 @@ impl BrasletEngine {
             public_hybrid,
             route_all_apps,
             helper_hosts,
+            extra_apps,
             log_cb,
             exclusions,
             secure_dns,
-            pending_dns: Arc::new(Mutex::new(HashMap::new())),
+            dns: DnsCoordinator::default(),
             evo_recipes: evo_map,
             tracked_tls_ips: TrackedTlsProxyIps::new(),
             local_tls_proxy_active: AtomicBool::new(false),
             tls_orig_ports: Arc::new(Mutex::new(HashMap::new())),
             tls_reflected_flows: Mutex::new(HashMap::new()),
+            tracked_app_bridge_ips: TrackedTlsProxyIps::new(),
+            app_bridge_active: AtomicBool::new(false),
+            app_bridge_orig_ports: Arc::new(Mutex::new(HashMap::new())),
+            app_bridge_reflected_flows: Mutex::new(HashMap::new()),
             stall_watches: Arc::new(Mutex::new(StallWatchTable::new())),
-            running: Arc::new(AtomicBool::new(false)),
-            ready: Arc::new(AtomicBool::new(false)),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            lifecycle: EngineLifecycle::default(),
             started_at: Mutex::new(None),
             ip_id: AtomicU16::new(100),
             runtime: Mutex::new(None),
@@ -302,7 +388,9 @@ impl BrasletEngine {
             tcp_ip_pool: Mutex::new(LoopbackIpAllocator::new(64, LOCAL_TCP_ONLY_IP, 256)),
             tcp_strategy_mgr: Mutex::new(LocalTcpStrategyManager::new()),
             stun_tracker: Mutex::new(StunVoiceTracker::new()),
+            voice_guard: Mutex::new(VoiceSocketGuard::new()),
             ip_sni_cache: Mutex::new(HashMap::new()),
+            dns_ip_host_cache: Mutex::new(HashMap::new()),
             stale_rst_attempts: Mutex::new(HashMap::new()),
             doh_warned: Mutex::new(HashSet::new()),
             local_tcp_seen: Mutex::new(HashSet::new()),
@@ -311,6 +399,9 @@ impl BrasletEngine {
             dynamic_quic_domains: Mutex::new(HashMap::new()),
             quic_incompatible_domains: Mutex::new(HashMap::new()),
             bridge_bypass_hosts: Mutex::new(HashMap::new()),
+            extra_app_domains: Mutex::new(HashSet::new()),
+            pid_exe_cache: Mutex::new(HashMap::new()),
+            port_pid_cache: Mutex::new(HashMap::new()),
             tg_orig_port: Mutex::new(HashMap::new()),
             total_dns_h3: AtomicU64::new(0),
             total_dns_aaaa_drop: AtomicU64::new(0),
@@ -331,6 +422,8 @@ impl BrasletEngine {
         let mut map = self.evo_recipes.lock().unwrap();
         if code.trim().is_empty() {
             map.remove(family);
+            let suffix = format!(":{family}");
+            map.retain(|key, _| !key.ends_with(&suffix));
         } else {
             map.insert(family.to_string(), code.trim().to_string());
         }
@@ -388,7 +481,10 @@ impl BrasletEngine {
         } else {
             Some(self.config.active_tcp_domains.as_slice())
         };
-        is_managed_domain(h, &[], active)
+        if is_managed_domain(h, &[], active) {
+            return true;
+        }
+        !self.extra_apps.is_empty() && self.extra_app_domains.lock().unwrap().contains(h)
     }
 
     fn is_quic_incompatible(&self, host: &str) -> bool {
@@ -430,9 +526,7 @@ impl BrasletEngine {
         let now = Instant::now();
         {
             let mut map = self.quic_incompatible_domains.lock().unwrap();
-            if map.len() >= 512 {
-                map.clear();
-            }
+            make_room(&mut map, &h, 512, |ts| *ts);
             map.insert(h.clone(), now);
         }
         self.dynamic_quic_domains.lock().unwrap().remove(&h);
@@ -444,14 +538,14 @@ impl BrasletEngine {
         let now = Instant::now();
         let mut map = self.bridge_bypass_hosts.lock().unwrap();
         if let Some(&ts) = map.get(h) {
-            if now.duration_since(ts).as_secs_f64() < 180.0 {
+            if now.duration_since(ts).as_secs_f64() < 900.0 {
                 return true;
             }
             map.remove(h);
         }
         if let Some(ck) = extract_ggc_cluster_key(h) {
             if let Some(&ts) = map.get(&ck) {
-                if now.duration_since(ts).as_secs_f64() < 180.0 {
+                if now.duration_since(ts).as_secs_f64() < 900.0 {
                     return true;
                 }
                 map.remove(&ck);
@@ -470,9 +564,7 @@ impl BrasletEngine {
         let ck = extract_ggc_cluster_key(&h);
         {
             let mut bb = self.bridge_bypass_hosts.lock().unwrap();
-            if bb.len() >= 256 {
-                bb.clear();
-            }
+            make_room(&mut bb, &h, 256, |ts| *ts);
             bb.insert(h.clone(), now);
             if let Some(ref c) = ck {
                 bb.insert(c.clone(), now);
@@ -642,7 +734,129 @@ impl BrasletEngine {
         } else {
             Some(self.config.active_tcp_domains.as_slice())
         };
-        is_managed_domain(h, &[], active)
+        if is_managed_domain(h, &[], active) {
+            return true;
+        }
+        !self.extra_apps.is_empty() && self.extra_app_domains.lock().unwrap().contains(h)
+    }
+
+    fn resolve_exe_for_pid_cached(&self, pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        let now = Instant::now();
+        {
+            let cache = self.pid_exe_cache.lock().unwrap();
+            if let Some((exe, ts)) = cache.get(&pid) {
+                if now.duration_since(*ts).as_secs_f64() < 30.0 {
+                    return exe.clone();
+                }
+            }
+        }
+        let exe = super::process_picker::query_process_exe_lower(pid).unwrap_or_default();
+        let mut cache = self.pid_exe_cache.lock().unwrap();
+        if cache.len() >= 512 {
+            cache.retain(|_, (_, ts)| now.duration_since(*ts).as_secs_f64() < 30.0);
+            make_room(&mut cache, &pid, 512, |v| v.1);
+        }
+        cache.insert(pid, (exe.clone(), now));
+        exe
+    }
+
+    const PORT_PID_CACHE_TTL_S: f64 = 1.0;
+
+    fn resolve_port_owner_pid_cached(
+        &self,
+        proto: u8,
+        is_v6: bool,
+        src_port: u16,
+        force_refresh: bool,
+    ) -> Option<u32> {
+        if src_port == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let key = (proto, is_v6, src_port);
+        if !force_refresh {
+            let cache = self.port_pid_cache.lock().unwrap();
+            if let Some(&(pid, ts)) = cache.get(&key) {
+                if now.duration_since(ts).as_secs_f64() < Self::PORT_PID_CACHE_TTL_S {
+                    return Some(pid);
+                }
+            }
+        }
+        let pid = match (proto, is_v6) {
+            (6, false) => super::process_picker::resolve_tcp_port_owner_pid(src_port),
+            (6, true) => super::process_picker::resolve_tcp6_port_owner_pid(src_port),
+            (17, false) => super::process_picker::resolve_udp_port_owner_pid(src_port),
+            (17, true) => super::process_picker::resolve_udp6_port_owner_pid(src_port),
+            _ => None,
+        };
+        let mut cache = self.port_pid_cache.lock().unwrap();
+        if let Some(p) = pid {
+            if cache.len() >= 1024 && !cache.contains_key(&key) {
+                cache.retain(|_, (_, ts)| {
+                    now.duration_since(*ts).as_secs_f64() < Self::PORT_PID_CACHE_TTL_S
+                });
+                make_room(&mut cache, &key, 1024, |v| v.1);
+            }
+            cache.insert(key, (p, now));
+        } else {
+            cache.remove(&key);
+        }
+        pid
+    }
+
+    fn is_bypass_excluded_pid(&self, pid: u32) -> bool {
+        let exe = self.resolve_exe_for_pid_cached(pid);
+        !exe.is_empty() && !self.extra_apps.contains(&exe) && is_bypass_excluded_exe(&exe)
+    }
+
+    fn is_bypass_excluded_tcp_port(&self, src_port: u16, is_v6: bool) -> bool {
+        self.is_bypass_excluded_tcp_port_ex(src_port, is_v6, false)
+    }
+
+    fn is_bypass_excluded_tcp_port_ex(
+        &self,
+        src_port: u16,
+        is_v6: bool,
+        force_refresh: bool,
+    ) -> bool {
+        self.resolve_port_owner_pid_cached(6, is_v6, src_port, force_refresh)
+            .map(|p| self.is_bypass_excluded_pid(p))
+            .unwrap_or(false)
+    }
+
+    fn is_bypass_excluded_udp_port(&self, src_port: u16, is_v6: bool) -> bool {
+        self.is_bypass_excluded_udp_port_ex(src_port, is_v6, false)
+    }
+
+    fn is_bypass_excluded_udp_port_ex(
+        &self,
+        src_port: u16,
+        is_v6: bool,
+        force_refresh: bool,
+    ) -> bool {
+        self.resolve_port_owner_pid_cached(17, is_v6, src_port, force_refresh)
+            .map(|p| self.is_bypass_excluded_pid(p))
+            .unwrap_or(false)
+    }
+
+    fn match_extra_app_for_src_port(&self, src_port: u16) -> Option<String> {
+        self.match_extra_app_for_src_port_ex(src_port, false)
+    }
+
+    fn match_extra_app_for_src_port_ex(&self, src_port: u16, force_refresh: bool) -> Option<String> {
+        if self.extra_apps.is_empty() || src_port == 0 {
+            return None;
+        }
+        let pid = self.resolve_port_owner_pid_cached(6, false, src_port, force_refresh)?;
+        let exe = self.resolve_exe_for_pid_cached(pid);
+        if !exe.is_empty() && self.extra_apps.contains(&exe) {
+            Some(exe)
+        } else {
+            None
+        }
     }
 
     fn is_online_loopback_domain(&self, host: &str) -> bool {
@@ -689,8 +903,11 @@ impl BrasletEngine {
                 .find(|(k, _)| *k == "supercell")
                 .map(|(_, list)| domain_matches(host, list))
                 .unwrap_or(false);
+        let is_discord_media = domain_matches(host, &["discord.media"]);
         let extra_ports: &[u16] = if needs_supercell {
             &[SUPERCELL_GAME_PORT]
+        } else if is_discord_media {
+            &[2053, 2083, 2087, 2096, 8443]
         } else {
             &[]
         };
@@ -698,7 +915,10 @@ impl BrasletEngine {
         if let Some(rt) = rt_opt {
             let sb_opt = rt.sni_bridge.lock().unwrap().clone();
             if let Some(sb) = sb_opt {
-                let ip = pool.allocate(host, Some(|cand: &str| sb.ensure_listen_ip(cand, extra_ports)));
+                let ip = pool.allocate(
+                    host,
+                    Some(|cand: &str| sb.ensure_listen_ip(cand, extra_ports)),
+                );
                 if !extra_ports.is_empty() {
                     sb.ensure_listen_ip(&ip, extra_ports);
                 }
@@ -716,69 +936,115 @@ impl BrasletEngine {
     }
 
     pub fn build_dns_reply_if_boosted(&self, payload: &[u8]) -> Option<Vec<u8>> {
-        let (_txid, qname, qtype, qclass, q_end, arcount) = parse_dns_question(payload)?;
+        match self.build_dns_reply_if_boosted_checked(payload, || false) {
+            DnsBoostOutcome::Reply(resp) => Some(resp),
+            DnsBoostOutcome::NotBoosted | DnsBoostOutcome::ExcludedPass => None,
+        }
+    }
+
+    fn try_build_dns_reply_for_port(
+        &self,
+        payload: &[u8],
+        src_port: u16,
+        is_v6: bool,
+    ) -> DnsBoostOutcome {
+        self.build_dns_reply_if_boosted_checked(payload, || {
+            self.is_bypass_excluded_udp_port(src_port, is_v6)
+        })
+    }
+
+    fn build_dns_reply_if_boosted_checked(
+        &self,
+        payload: &[u8],
+        is_excluded: impl FnOnce() -> bool,
+    ) -> DnsBoostOutcome {
+        let Some((_txid, qname, qtype, qclass, q_end, arcount)) = parse_dns_question(payload)
+        else {
+            return DnsBoostOutcome::NotBoosted;
+        };
         if qclass != 1 {
-            return None;
+            return DnsBoostOutcome::NotBoosted;
         }
         if self.is_dns_ignition_passthrough(&qname, qtype) {
-            return None;
+            return DnsBoostOutcome::NotBoosted;
         }
-        if self.is_helper_host(&qname) || is_local_infra_or_direct(&qname) || is_stun_excluded_host(&qname)
+        if self.is_helper_host(&qname)
+            || is_local_infra_or_direct(&qname)
+            || is_stun_excluded_host(&qname)
         {
-            return None;
+            return DnsBoostOutcome::NotBoosted;
         }
         let has_edns = arcount > 0;
 
-        if self.mode == "local" {
+        enum BoostKind {
+            EmptyNoError,
+            QuicA,
+            QuicH3,
+            TcpA,
+        }
+
+        let kind = if self.mode == "local" {
             if (is_local_tcp_bypass(&qname)
                 || (self.secure_dns.is_poisoned() && self.should_protect_dns(&qname)))
                 && (qtype == 28 || qtype == 65)
             {
-                self.total_dns_aaaa_drop.fetch_add(1, Ordering::Relaxed);
-                return Some(build_dns_empty_noerror(payload, q_end, has_edns));
+                BoostKind::EmptyNoError
+            } else {
+                return DnsBoostOutcome::NotBoosted;
             }
-            return None;
-        }
-
-        if self.should_use_quic_braslet_dns(&qname) {
-            if qtype == 1 {
-                self.total_dns_a.fetch_add(1, Ordering::Relaxed);
-                let ip = self.allocate_quic_loopback_ip(&qname);
-                return build_dns_a_response(payload, q_end, &ip, 15, has_edns);
+        } else if self.should_use_quic_braslet_dns(&qname) {
+            match qtype {
+                1 => BoostKind::QuicA,
+                65 => BoostKind::QuicH3,
+                28 => BoostKind::EmptyNoError,
+                _ => return DnsBoostOutcome::NotBoosted,
             }
-            if qtype == 65 {
-                self.total_dns_h3.fetch_add(1, Ordering::Relaxed);
-                return Some(build_dns_https_h3_response(payload, q_end, has_edns));
+        } else if self.should_use_tcp_only_dns(&qname) {
+            match qtype {
+                1 => BoostKind::TcpA,
+                28 | 65 => BoostKind::EmptyNoError,
+                _ => return DnsBoostOutcome::NotBoosted,
             }
-            if qtype == 28 {
-                self.total_dns_aaaa_drop.fetch_add(1, Ordering::Relaxed);
-                return Some(build_dns_empty_noerror(payload, q_end, has_edns));
-            }
-            return None;
-        }
-
-        if self.should_use_tcp_only_dns(&qname) {
-            if qtype == 1 {
-                self.total_dns_a.fetch_add(1, Ordering::Relaxed);
-                let ip = self.allocate_tcp_loopback_ip(&qname);
-                return build_dns_a_response(payload, q_end, &ip, 15, has_edns);
-            }
-            if qtype == 28 || qtype == 65 {
-                self.total_dns_aaaa_drop.fetch_add(1, Ordering::Relaxed);
-                return Some(build_dns_empty_noerror(payload, q_end, has_edns));
-            }
-            return None;
-        }
-
-        if (is_local_tcp_bypass(&qname)
+        } else if (is_local_tcp_bypass(&qname)
             || (self.secure_dns.is_poisoned() && self.should_protect_dns(&qname)))
             && (qtype == 28 || qtype == 65)
         {
-            self.total_dns_aaaa_drop.fetch_add(1, Ordering::Relaxed);
-            return Some(build_dns_empty_noerror(payload, q_end, has_edns));
+            BoostKind::EmptyNoError
+        } else {
+            return DnsBoostOutcome::NotBoosted;
+        };
+
+        // Check excluded process BEFORE allocating FakeIP, binding loopback sockets, or bumping metrics.
+        if is_excluded() {
+            return DnsBoostOutcome::ExcludedPass;
         }
 
-        None
+        match kind {
+            BoostKind::EmptyNoError => {
+                self.total_dns_aaaa_drop.fetch_add(1, Ordering::Relaxed);
+                DnsBoostOutcome::Reply(build_dns_empty_noerror(payload, q_end, has_edns))
+            }
+            BoostKind::QuicA => {
+                self.total_dns_a.fetch_add(1, Ordering::Relaxed);
+                let ip = self.allocate_quic_loopback_ip(&qname);
+                match build_dns_a_response(payload, q_end, &ip, 15, has_edns) {
+                    Some(resp) => DnsBoostOutcome::Reply(resp),
+                    None => DnsBoostOutcome::NotBoosted,
+                }
+            }
+            BoostKind::QuicH3 => {
+                self.total_dns_h3.fetch_add(1, Ordering::Relaxed);
+                DnsBoostOutcome::Reply(build_dns_https_h3_response(payload, q_end, has_edns))
+            }
+            BoostKind::TcpA => {
+                self.total_dns_a.fetch_add(1, Ordering::Relaxed);
+                let ip = self.allocate_tcp_loopback_ip(&qname);
+                match build_dns_a_response(payload, q_end, &ip, 15, has_edns) {
+                    Some(resp) => DnsBoostOutcome::Reply(resp),
+                    None => DnsBoostOutcome::NotBoosted,
+                }
+            }
+        }
     }
 
     pub fn get_stats(&self) -> EngineStats {
@@ -866,7 +1132,7 @@ impl BrasletEngine {
             .map(|t| t.rx_bytes.load(Ordering::Relaxed) + t.tx_bytes.load(Ordering::Relaxed) > 0)
             .unwrap_or(false);
         let has_counters = self.mode == "online" || tg_has;
-        let running = self.running.load(Ordering::Relaxed);
+        let running = self.lifecycle.running();
         let uptime_s = if running {
             self.started_at
                 .lock()
@@ -887,7 +1153,7 @@ impl BrasletEngine {
         EngineStats {
             mode: self.mode.clone(),
             running,
-            ready: self.ready.load(Ordering::Relaxed),
+            ready: running,
             uptime_s,
             direct_kb: d_kb,
             relay_kb: r_kb,
@@ -945,41 +1211,51 @@ impl BrasletEngine {
         F2: FnOnce(String) + Send + 'static,
     {
         let me = self.clone();
-        std::thread::Builder::new()
-            .name(format!("braslet-{}", self.mode))
-            .spawn(move || {
-                if let Err(e) = me.start_blocking(on_ready) {
-                    let was_cancelled = me.cancel_flag.load(Ordering::Relaxed);
-                    me.stop();
-                    if !was_cancelled {
-                        on_error(e);
+        let error = Arc::new(Mutex::new(Some(on_error)));
+        let worker_error = error.clone();
+        let result = self
+            .lifecycle
+            .launch(format!("braslet-{}", self.mode), move || {
+                // Always release waiters, even on an unwinding worker panic.
+                struct Completion<'a>(&'a EngineLifecycle);
+                impl Drop for Completion<'_> {
+                    fn drop(&mut self) {
+                        self.0.finish();
                     }
                 }
-            })
-            .ok();
+                let completion = Completion(&me.lifecycle);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    me.start_blocking(on_ready)
+                }))
+                .unwrap_or_else(|_| Err("Engine worker panicked".into()));
+                let report = me.lifecycle.cancel();
+                me.cleanup();
+                drop(completion);
+                if let Err(e) = result {
+                    if report {
+                        worker_error.lock().unwrap().take().unwrap()(e);
+                    }
+                }
+            });
+        if let Err(e) = result {
+            error.lock().unwrap().take().unwrap()(e);
+        }
     }
 
     fn start_blocking<F1>(self: &Arc<Self>, on_ready: F1) -> Result<(), String>
     where
         F1: FnOnce(),
     {
-        if self.cancel_flag.load(Ordering::Relaxed) {
+        if self.lifecycle.cancelled() {
             return Ok(());
         }
         let dll = Arc::new(WinDivertDll::load(None)?);
         let rt = Arc::new(EngineRuntime {
             dll: dll.clone(),
             main_handle: Mutex::new(None),
-            proxy_handle: Mutex::new(None),
-            proxy_prio: Mutex::new(103),
-            proxy_rebuild_lock: Mutex::new(()),
-            last_proxy_gen: Mutex::new(0),
-            proxy_thread: Mutex::new(None),
-            stall_handle: Mutex::new(None),
-            stall_prio: Mutex::new(101),
-            stall_rebuild_lock: Mutex::new(()),
-            last_stall_gen: Mutex::new(0),
-            stall_thread: Mutex::new(None),
+            proxy: HandleManager::new(103, "windivert-tls-proxy"),
+            app_bridge: HandleManager::new(105, "windivert-app-bridge"),
+            stall: HandleManager::new(101, "windivert-stall"),
             maint_thread: Mutex::new(None),
             maint_wakeup: (Mutex::new(false), Condvar::new()),
             send_lock: Mutex::new(()),
@@ -989,7 +1265,8 @@ impl BrasletEngine {
                     .enable_all()
                     .thread_name("dns-secure")
                     .build()
-                    .ok(),
+                    .map_err(|e| format!("DNS runtime: {e}"))
+                    .map(Some)?,
             ),
             relay_eu: Mutex::new(None),
             relay_msk: Mutex::new(None),
@@ -999,6 +1276,9 @@ impl BrasletEngine {
             local_tls_proxy: Mutex::new(None),
         });
         *self.runtime.lock().unwrap() = Some(rt.clone());
+        if self.lifecycle.cancelled() {
+            return Ok(());
+        }
 
         // Start LocalTlsProxy (0.0.0.0:34434) for SPLIT_0300_0304 + ECH 0xfe0d + Evo tls_* + StallBreak
         let me_sb = self.clone();
@@ -1018,6 +1298,7 @@ impl BrasletEngine {
             Some(self.log_cb.clone()),
         );
         if let Err(e) = ltp.start() {
+            ltp.stop();
             self.local_tls_proxy_active.store(false, Ordering::Relaxed);
             self.log(&format!("[TLS-ПРОКСИ] Предупреждение: {}", e));
         } else {
@@ -1026,6 +1307,9 @@ impl BrasletEngine {
         }
 
         // Start Telegram bridge (0.0.0.0:34433)
+        if self.lifecycle.cancelled() {
+            return Ok(());
+        }
         if self.config.enable_telegram {
             ensure_tg_firewall_rule(TG_PROXY_PORT);
             let pb = if self.mode == "online" && !self.public_hybrid {
@@ -1059,13 +1343,14 @@ impl BrasletEngine {
                 Some(self.log_cb.clone()),
             );
             if let Err(e) = tg.start() {
+                tg.stop();
                 self.log(&format!("[TELEGRAM] Предупреждение: {}", e));
             } else {
                 *rt.tg_bridge.lock().unwrap() = Some(tg);
             }
         }
 
-        if self.cancel_flag.load(Ordering::Relaxed) {
+        if self.lifecycle.cancelled() {
             return Ok(());
         }
 
@@ -1131,6 +1416,9 @@ impl BrasletEngine {
             };
             *rt.relay_eu.lock().unwrap() = rel_eu.clone();
 
+            if self.lifecycle.cancelled() {
+                return Ok(());
+            }
             let rel_msk = if let Some((mh, mp)) = parse_endpoint(&self.config.msk_endpoint, 8443) {
                 self.log(&format!(
                     "[2/4] Подключаю доп. помощник для Google Anycast ({}:{})...",
@@ -1165,6 +1453,9 @@ impl BrasletEngine {
                 None
             };
             *rt.relay_msk.lock().unwrap() = rel_msk.clone();
+            if self.lifecycle.cancelled() {
+                return Ok(());
+            }
 
             let me_incomp = self.clone();
             let qp = QuicBoosterProxy::new(
@@ -1211,8 +1502,29 @@ impl BrasletEngine {
                 Some(self.exclusions.clone()),
                 self.evo_recipes.clone(),
             );
+            *rt.sni_bridge.lock().unwrap() = Some(sb.clone());
             sb.start(&[LOCAL_TCP_ONLY_IP], &[443, 80])?;
-            *rt.sni_bridge.lock().unwrap() = Some(sb);
+            if !self.extra_apps.is_empty() && !self.public_hybrid {
+                ensure_tg_firewall_rule(APP_BRIDGE_PROXY_PORT);
+                let orig_ports = self.app_bridge_orig_ports.clone();
+                let me_sni = self.clone();
+                if sb.start_app_reflector(
+                    APP_BRIDGE_PROXY_PORT,
+                    Arc::new(move |ip, sp| {
+                        orig_ports
+                            .lock()
+                            .unwrap()
+                            .get(&(ip.to_string(), sp))
+                            .copied()
+                            .unwrap_or(443)
+                    }),
+                    Arc::new(move |sni| {
+                        me_sni.register_extra_app_domain(sni, None);
+                    }),
+                ) {
+                    self.app_bridge_active.store(true, Ordering::Relaxed);
+                }
+            }
             self.log(&format!(
                 "      Движок готов (прямой интерфейс: {}, без MITM).",
                 iface
@@ -1223,11 +1535,15 @@ impl BrasletEngine {
             self.log("[2/2] Включаю локальный перехват WinDivert (PAWS + SNI + STUN)...");
         }
 
-        let flt = main_divert_filter();
+        if self.lifecycle.cancelled() {
+            return Ok(());
+        }
+        let flt = main_divert_filter_ex(!self.extra_apps.is_empty());
         let h = dll.open(&flt, WINDIVERT_LAYER_NETWORK, 100, WINDIVERT_FLAG_NONE)?;
         *rt.main_handle.lock().unwrap() = Some(h);
-        self.running.store(true, Ordering::Relaxed);
-        self.ready.store(true, Ordering::Relaxed);
+        if !self.lifecycle.activate() {
+            return Ok(());
+        }
         *self.started_at.lock().unwrap() = Some(Instant::now());
 
         #[cfg(windows)]
@@ -1241,11 +1557,13 @@ impl BrasletEngine {
 
         let me_maint = self.clone();
         let rt_maint = rt.clone();
-        if let Ok(jh) = std::thread::Builder::new()
+        let jh = std::thread::Builder::new()
             .name("engine-maint".to_string())
             .spawn(move || me_maint.maintenance_loop(rt_maint))
-        {
-            *rt.maint_thread.lock().unwrap() = Some(jh);
+            .map_err(|e| format!("engine-maint: {e}"))?;
+        *rt.maint_thread.lock().unwrap() = Some(jh);
+        if self.lifecycle.cancelled() {
+            return Ok(());
         }
 
         if self.mode == "online" {
@@ -1254,7 +1572,7 @@ impl BrasletEngine {
             self.log("[ГОТОВО] Локальный режим активен (без серверов).");
         }
 
-        if !self.cancel_flag.load(Ordering::Relaxed) {
+        if !self.lifecycle.cancelled() {
             on_ready();
         }
 
@@ -1263,9 +1581,28 @@ impl BrasletEngine {
     }
 
     pub fn stop(&self) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
-        self.running.store(false, Ordering::Relaxed);
-        self.ready.store(false, Ordering::Relaxed);
+        if !self.lifecycle.cancel() {
+            self.lifecycle.wait();
+            return;
+        }
+        // Only wake the blocking receive here. The owner releases all resources
+        // after startup or packet dispatch has unwound, including partial starts.
+        let runtime = self.runtime.lock().unwrap().clone();
+        if let Some(rt) = runtime {
+            let _send = rt.send_lock.lock().unwrap();
+            let mut slot = rt.main_handle.lock().unwrap();
+            if let Some(h) = *slot {
+                if !rt.dll.shutdown_recv(h) {
+                    slot.take();
+                    rt.dll.close(h);
+                }
+            }
+        }
+        self.lifecycle.wait();
+    }
+
+    fn cleanup(&self) {
+        self.app_bridge_active.store(false, Ordering::Relaxed);
         self.local_tls_proxy_active.store(false, Ordering::Relaxed);
 
         let rt_opt = self.runtime.lock().unwrap().take();
@@ -1283,48 +1620,17 @@ impl BrasletEngine {
             if let Some(h) = main_h {
                 rt.dll.close(h);
             }
-            if let Some(drt) = rt.dns_rt.lock().unwrap().take() {
-                drt.shutdown_background();
+            let dns_rt = rt.dns_rt.lock().unwrap().take();
+            if let Some(drt) = dns_rt {
+                drt.shutdown_timeout(Duration::from_secs(3));
             }
-            self.pending_dns.lock().unwrap().clear();
-            let proxy_h = rt.proxy_handle.lock().unwrap().take();
-            if let Some(ph) = proxy_h {
-                rt.dll.close(ph);
+            self.dns.clear();
+            if let Some(mt) = rt.maint_thread.lock().unwrap().take() {
+                let _ = mt.join();
             }
-            let stall_h = rt.stall_handle.lock().unwrap().take();
-            if let Some(sh) = stall_h {
-                rt.dll.close(sh);
-            }
-
-            // Join maint_thread, proxy_thread & stall_thread now that WinDivertShutdown unblocked recv
-            let cur_id = std::thread::current().id();
-            let maint_th = rt.maint_thread.lock().unwrap().take();
-            if let Some(mt) = maint_th {
-                if mt.thread().id() != cur_id {
-                    let _ = mt.join();
-                }
-            }
-            // Close any handles reopened concurrently right before maint_thread exited
-            let proxy_h2 = rt.proxy_handle.lock().unwrap().take();
-            if let Some(ph) = proxy_h2 {
-                rt.dll.close(ph);
-            }
-            let stall_h2 = rt.stall_handle.lock().unwrap().take();
-            if let Some(sh) = stall_h2 {
-                rt.dll.close(sh);
-            }
-            let proxy_th = rt.proxy_thread.lock().unwrap().take();
-            if let Some(pt) = proxy_th {
-                if pt.thread().id() != cur_id {
-                    let _ = pt.join();
-                }
-            }
-            let stall_th = rt.stall_thread.lock().unwrap().take();
-            if let Some(st) = stall_th {
-                if st.thread().id() != cur_id {
-                    let _ = st.join();
-                }
-            }
+            rt.proxy.stop(&rt.dll);
+            rt.app_bridge.stop(&rt.dll);
+            rt.stall.stop(&rt.dll);
 
             // Stop all local proxy/bridge servers and wait for their sockets to unbind cleanly
             let sb_opt = rt.sni_bridge.lock().unwrap().take();
@@ -1372,7 +1678,7 @@ impl BrasletEngine {
         calc_cksum: bool,
         bad_tcp_cksum: bool,
     ) {
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.lifecycle.running() {
             return;
         }
         let mut send_addr = *addr;
@@ -1385,9 +1691,18 @@ impl BrasletEngine {
                 pkt[ihl + 16] ^= 0xFF;
                 send_addr.flags &= !FLAG_TCP_CHECKSUM;
             }
+        } else if bad_tcp_cksum && pkt.len() >= 28 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
+            let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+            if ihl >= 20 && pkt.len() >= ihl + 8 {
+                pkt[ihl + 6] ^= 0xFF;
+                if pkt[ihl + 6] == 0 && pkt[ihl + 7] == 0 {
+                    pkt[ihl + 6] = 0xAA;
+                }
+                send_addr.flags &= !FLAG_UDP_CHECKSUM;
+            }
         }
         let _g = rt.send_lock.lock().unwrap();
-        if self.running.load(Ordering::Relaxed) {
+        if self.lifecycle.running() {
             rt.dll.send(handle, pkt, &send_addr);
         }
     }
@@ -1399,7 +1714,7 @@ impl BrasletEngine {
         addr: &WinDivertAddress,
         calc_cksum: bool,
     ) {
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.lifecycle.running() {
             return;
         }
         let mut send_addr = *addr;
@@ -1407,7 +1722,7 @@ impl BrasletEngine {
             rt.dll.calc_checksums(pkt, &mut send_addr);
         }
         let _g = rt.send_lock.lock().unwrap();
-        if self.running.load(Ordering::Relaxed) {
+        if self.lifecycle.running() {
             if let Some(h) = *rt.main_handle.lock().unwrap() {
                 rt.dll.send(h, pkt, &send_addr);
             }
@@ -1416,7 +1731,7 @@ impl BrasletEngine {
 
     fn pass_packet(&self, rt: &EngineRuntime, handle: isize, pkt: &[u8], addr: &WinDivertAddress) {
         let _g = rt.send_lock.lock().unwrap();
-        if self.running.load(Ordering::Relaxed) {
+        if self.lifecycle.running() {
             rt.dll.send(handle, pkt, addr);
         }
     }
@@ -1443,9 +1758,9 @@ impl BrasletEngine {
         let mut addr = WinDivertAddress::default();
         let mut consecutive_errs = 0u32;
 
-        while self.running.load(Ordering::Relaxed) {
+        while self.lifecycle.running() {
             let Some(n) = rt.dll.recv(h, &mut buf, &mut addr) else {
-                if !self.running.load(Ordering::Relaxed) {
+                if !self.lifecycle.running() {
                     break;
                 }
                 consecutive_errs += 1;
@@ -1471,8 +1786,11 @@ impl BrasletEngine {
                 if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
                     if pkt[9] == 6 {
                         self.observe_inbound_tcp(pkt, &addr);
-                    } else if pkt[9] == 17 && self.observe_inbound_dns_v4(&rt, pkt, &addr) {
-                        continue;
+                    } else if pkt[9] == 17 {
+                        if self.observe_inbound_dns_v4(&rt, pkt, &addr) {
+                            continue;
+                        }
+                        self.observe_inbound_voice_pong(pkt);
                     }
                 }
                 self.pass_packet(&rt, h, pkt, &addr);
@@ -1483,13 +1801,20 @@ impl BrasletEngine {
             if ip_ver == 6 {
                 if let Some((src16, sport, dst16, dport, payload)) = parse_ipv6_udp(pkt) {
                     if dport == 53 {
-                        if let Some(resp_dns) = self.build_dns_reply_if_boosted(payload) {
-                            let mut resp = build_ipv6_udp_packet(
-                                &dst16, dport, &src16, sport, &resp_dns, 64,
-                            );
-                            let in_addr = make_inbound_addr(&addr, true);
-                            self.inject_packet(&rt, h, &mut resp, &in_addr, true, false);
-                            continue;
+                        match self.try_build_dns_reply_for_port(payload, sport, true) {
+                            DnsBoostOutcome::Reply(resp_dns) => {
+                                let mut resp = build_ipv6_udp_packet(
+                                    &dst16, dport, &src16, sport, &resp_dns, 64,
+                                );
+                                let in_addr = make_inbound_addr(&addr, true);
+                                self.inject_packet(&rt, h, &mut resp, &in_addr, true, false);
+                                continue;
+                            }
+                            DnsBoostOutcome::ExcludedPass => {
+                                self.pass_packet(&rt, h, pkt, &addr);
+                                continue;
+                            }
+                            DnsBoostOutcome::NotBoosted => {}
                         }
                         if self.handle_protected_outbound_dns_v6(
                             &rt, h, &src16, sport, &dst16, payload, &addr,
@@ -1499,11 +1824,16 @@ impl BrasletEngine {
                     } else if dport == 443 {
                         let s_ip = std::net::Ipv6Addr::from(src16).to_string();
                         let d_ip = std::net::Ipv6Addr::from(dst16).to_string();
-                        if self.handle_local_quic_udp(&rt, h, &s_ip, sport, &d_ip, 443, payload, None, None) {
+                        if self.handle_local_quic_udp(
+                            &rt, h, &s_ip, sport, &d_ip, 443, payload, None, None,
+                        ) {
                             continue;
                         }
                     }
-                } else if pkt.len() >= 105 && pkt[6] == 6 && self.handle_ipv6_tcp_fallback(&rt, h, pkt, &addr) {
+                } else if pkt.len() >= 105
+                    && pkt[6] == 6
+                    && self.handle_ipv6_tcp_fallback(&rt, h, pkt, &addr)
+                {
                     continue;
                 }
                 self.pass_packet(&rt, h, pkt, &addr);
@@ -1519,14 +1849,27 @@ impl BrasletEngine {
             if proto == 17 {
                 if let Some((src_ip, src_port, dst_ip, dst_port, payload)) = parse_ipv4_udp(pkt) {
                     if dst_port == 53 {
-                        if let Some(resp_dns) = self.build_dns_reply_if_boosted(payload) {
-                            if let Some(mut resp_pkt) = build_ipv4_udp_packet(
-                                &dst_ip, dst_port, &src_ip, src_port, &resp_dns, self.next_ip_id(), 64,
-                            ) {
-                                let in_addr = make_inbound_addr(&addr, false);
-                                self.inject_packet(&rt, h, &mut resp_pkt, &in_addr, true, false);
+                        match self.try_build_dns_reply_for_port(payload, src_port, false) {
+                            DnsBoostOutcome::Reply(resp_dns) => {
+                                if let Some(mut resp_pkt) = build_ipv4_udp_packet(
+                                    &dst_ip,
+                                    dst_port,
+                                    &src_ip,
+                                    src_port,
+                                    &resp_dns,
+                                    self.next_ip_id(),
+                                    64,
+                                ) {
+                                    let in_addr = make_inbound_addr(&addr, false);
+                                    self.inject_packet(&rt, h, &mut resp_pkt, &in_addr, true, false);
+                                    continue;
+                                }
+                            }
+                            DnsBoostOutcome::ExcludedPass => {
+                                self.pass_packet(&rt, h, pkt, &addr);
                                 continue;
                             }
+                            DnsBoostOutcome::NotBoosted => {}
                         }
                         if self.handle_protected_outbound_dns_v4(
                             &rt, h, &src_ip, src_port, &dst_ip, payload, &addr,
@@ -1537,9 +1880,11 @@ impl BrasletEngine {
                         continue;
                     }
                     if is_stun_voice_port(dst_port) {
-                        self.handle_stun_voice_udp(
+                        if self.handle_stun_voice_udp(
                             &rt, h, &src_ip, src_port, &dst_ip, dst_port, payload, &addr,
-                        );
+                        ) {
+                            continue;
+                        }
                         self.pass_packet(&rt, h, pkt, &addr);
                         continue;
                     }
@@ -1565,6 +1910,11 @@ impl BrasletEngine {
                 {
                     continue;
                 }
+                if !self.extra_apps.is_empty()
+                    && self.handle_extra_app_tcp_syn(&rt, h, pkt, &addr, false)
+                {
+                    continue;
+                }
                 if self.mode == "online" && self.handle_stale_tcp_reset(&rt, h, pkt, &addr) {
                     continue;
                 }
@@ -1587,7 +1937,7 @@ impl BrasletEngine {
             let Some(n) = rt.dll.recv(ph, &mut buf, &mut addr) else {
                 break;
             };
-            if n == 0 || !self.running.load(Ordering::Relaxed) {
+            if n == 0 || !self.lifecycle.running() {
                 continue;
             }
             let pkt = &buf[..n];
@@ -1595,12 +1945,297 @@ impl BrasletEngine {
                 self.pass_packet(&rt, ph, pkt, &addr);
                 continue;
             }
-            if (addr.flags & FLAG_OUTBOUND) != 0 && self.handle_tls_proxy_reflect(&rt, ph, pkt, &addr)
-            {
-                continue;
+            if (addr.flags & FLAG_OUTBOUND) != 0 {
+                if !self.extra_apps.is_empty()
+                    && self.handle_extra_app_tcp_syn(&rt, ph, pkt, &addr, true)
+                {
+                    continue;
+                }
+                if self.handle_tls_proxy_reflect(&rt, ph, pkt, &addr) {
+                    continue;
+                }
             }
             self.pass_packet(&rt, ph, pkt, &addr);
         }
+    }
+
+    /// Dedicated outbound reflection loop for `extra_apps` TCP SYN/flows (priority 105 <-> 106).
+    fn app_bridge_recv_loop(self: Arc<Self>, rt: Arc<EngineRuntime>, ah: isize) {
+        let mut buf = vec![0u8; 65535];
+        let mut addr = WinDivertAddress::default();
+        loop {
+            let Some(n) = rt.dll.recv(ah, &mut buf, &mut addr) else {
+                break;
+            };
+            if n == 0 || !self.lifecycle.running() {
+                continue;
+            }
+            let pkt = &buf[..n];
+            if self.is_packet_excluded(pkt) {
+                self.pass_packet(&rt, ah, pkt, &addr);
+                continue;
+            }
+            if (addr.flags & FLAG_OUTBOUND) != 0
+                && self.handle_app_bridge_reflect(&rt, ah, pkt, &addr)
+            {
+                continue;
+            }
+            self.pass_packet(&rt, ah, pkt, &addr);
+        }
+    }
+
+    fn register_extra_app_domain(&self, host: &str, exe: Option<&str>) -> bool {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty()
+            || !h.contains('.')
+            || h.parse::<Ipv4Addr>().is_ok()
+            || self.is_helper_host(&h)
+            || is_local_infra_or_direct(&h)
+            || is_stun_excluded_host(&h)
+        {
+            return false;
+        }
+        let inserted = {
+            let mut set = self.extra_app_domains.lock().unwrap();
+            if set.len() < 512 {
+                set.insert(h.clone())
+            } else {
+                false
+            }
+        };
+        if inserted {
+            if let Some(app) = exe {
+                self.log(&format!("[ПРИЛОЖЕНИЕ] {} -> {} (обход активен)", app, h));
+            } else {
+                self.log(&format!("[ПРИЛОЖЕНИЕ] {} -> обход активен", h));
+            }
+        }
+        inserted
+    }
+
+    fn record_dns_ip_host(&self, ip: &str, host: &str) {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let Ok(parsed_ip) = ip.parse::<Ipv4Addr>() else {
+            return;
+        };
+        if h.is_empty() || !is_public_unicast_ipv4(parsed_ip) {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.dns_ip_host_cache.lock().unwrap();
+        if cache.len() >= 2048 && !cache.contains_key(ip) {
+            cache.retain(|_, (_, ts)| now.duration_since(*ts).as_secs_f64() < 600.0);
+            if cache.len() >= 2048 {
+                if let Some(k) = cache.keys().next().cloned() {
+                    cache.remove(&k);
+                }
+            }
+        }
+        cache.insert(ip.to_string(), (h, now));
+    }
+
+    fn lookup_dns_host_for_ip(&self, ip: &str) -> Option<String> {
+        let mut cache = self.dns_ip_host_cache.lock().unwrap();
+        let (h, ts) = cache.get(ip)?.clone();
+        if ts.elapsed().as_secs_f64() > 600.0 {
+            cache.remove(ip);
+            return None;
+        }
+        Some(h)
+    }
+
+    /// Catches outbound TCP SYN from any process listed in `extra_apps` BEFORE TLS ClientHello,
+    /// so domains whose IP drops TCP SYN (e.g. marketplace.visualstudio.com from code.exe)
+    /// are routed through Personal EU (or LocalTlsProxy in local mode) on the very first attempt.
+    fn handle_extra_app_tcp_syn(
+        self: &Arc<Self>,
+        rt: &Arc<EngineRuntime>,
+        dh: isize,
+        pkt: &[u8],
+        out_addr: &WinDivertAddress,
+        from_proxy_handle: bool,
+    ) -> bool {
+        if self.extra_apps.is_empty() || pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+            return false;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl + 20 {
+            return false;
+        }
+        let tcp_flags = pkt[ihl + 13];
+        if (tcp_flags & 0x12) != 0x02 {
+            return false;
+        }
+        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+        let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        if src_port == APP_BRIDGE_PROXY_PORT
+            || src_port == LOCAL_TLS_PROXY_PORT
+            || src_port == TG_PROXY_PORT
+            || !matches!(dst_port, 443 | 80 | 2053 | 2083 | 2087 | 2096 | 8443)
+        {
+            return false;
+        }
+        let dst_ip_addr = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        if !is_public_unicast_ipv4(dst_ip_addr) {
+            return false;
+        }
+        let dst_ip = dst_ip_addr.to_string();
+        if self.is_helper_host(&dst_ip) || is_telegram_dc_ipv4(&dst_ip) {
+            return false;
+        }
+        let Some(exe) = self.match_extra_app_for_src_port_ex(src_port, true) else {
+            return false;
+        };
+        if let Some(host) = self.lookup_dns_host_for_ip(&dst_ip) {
+            if self.is_helper_host(&host)
+                || is_local_infra_or_direct(&host)
+                || is_stun_excluded_host(&host)
+            {
+                return false;
+            }
+            self.register_extra_app_domain(&host, Some(&exe));
+        }
+
+        if self.mode == "online"
+            && !self.public_hybrid
+            && self.app_bridge_active.load(Ordering::Relaxed)
+        {
+            let now = Instant::now();
+            let flow_key = (dst_ip.clone(), src_port);
+            record_reflection(
+                &self.app_bridge_reflected_flows,
+                &self.app_bridge_orig_ports,
+                flow_key,
+                dst_port,
+                now,
+            );
+            let newly_tracked = self.tracked_app_bridge_ips.insert(&dst_ip, "app_syn");
+            let has_ah = rt.app_bridge.active();
+            if newly_tracked || !has_ah {
+                self.sync_app_bridge_handle(rt);
+            }
+            let mut ref_pkt = pkt.to_vec();
+            let (s0, s1, s2, s3) = (pkt[12], pkt[13], pkt[14], pkt[15]);
+            let (d0, d1, d2, d3) = (pkt[16], pkt[17], pkt[18], pkt[19]);
+            ref_pkt[12..16].copy_from_slice(&[d0, d1, d2, d3]);
+            ref_pkt[16..20].copy_from_slice(&[s0, s1, s2, s3]);
+            ref_pkt[ihl + 2..ihl + 4].copy_from_slice(&APP_BRIDGE_PROXY_PORT.to_be_bytes());
+            let in_addr = make_inbound_addr(out_addr, false);
+            self.inject_packet(rt, dh, &mut ref_pkt, &in_addr, true, false);
+            return true;
+        }
+
+        // Local mode (or public hybrid): pre-enroll IP into LocalTlsProxy on TLS ports
+        if !from_proxy_handle
+            && self.local_tls_proxy_active.load(Ordering::Relaxed)
+            && matches!(dst_port, 443 | 2053 | 2083 | 2087 | 2096 | 8443)
+            && self.tracked_tls_ips.insert(&dst_ip, "app_syn")
+        {
+            self.stall_watches.lock().unwrap().remove_by_ip(&dst_ip);
+            self.sync_proxy_handle(rt);
+            self.notify_dyn_change();
+        }
+        false
+    }
+
+    fn handle_app_bridge_reflect(
+        &self,
+        rt: &EngineRuntime,
+        dh: isize,
+        pkt: &[u8],
+        out_addr: &WinDivertAddress,
+    ) -> bool {
+        if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+            return false;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl + 20 {
+            return false;
+        }
+        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+        let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        let tcp_flags = pkt[ihl + 13];
+        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]).to_string();
+
+        if src_port != APP_BRIDGE_PROXY_PORT
+            && matches!(dst_port, 443 | 80 | 2053 | 2083 | 2087 | 2096 | 8443)
+        {
+            let is_pure_syn = (tcp_flags & 0x12) == 0x02;
+            let flow_key = (dst_ip.clone(), src_port);
+            let now = Instant::now();
+            let should_reflect = if is_pure_syn {
+                if let Some(exe) = self.match_extra_app_for_src_port_ex(src_port, true) {
+                    if let Some(host) = self.lookup_dns_host_for_ip(&dst_ip) {
+                        if self.is_helper_host(&host)
+                            || is_local_infra_or_direct(&host)
+                            || is_stun_excluded_host(&host)
+                        {
+                            return false;
+                        }
+                        self.register_extra_app_domain(&host, Some(&exe));
+                    }
+                    self.tracked_app_bridge_ips.touch(&dst_ip);
+                    record_reflection(
+                        &self.app_bridge_reflected_flows,
+                        &self.app_bridge_orig_ports,
+                        flow_key,
+                        dst_port,
+                        now,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let mut flows = self.app_bridge_reflected_flows.lock().unwrap();
+                if let Some(ts) = flows.get_mut(&flow_key) {
+                    *ts = now;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_reflect {
+                return false;
+            }
+            let mut ref_pkt = pkt.to_vec();
+            let (s0, s1, s2, s3) = (pkt[12], pkt[13], pkt[14], pkt[15]);
+            let (d0, d1, d2, d3) = (pkt[16], pkt[17], pkt[18], pkt[19]);
+            ref_pkt[12..16].copy_from_slice(&[d0, d1, d2, d3]);
+            ref_pkt[16..20].copy_from_slice(&[s0, s1, s2, s3]);
+            ref_pkt[ihl + 2..ihl + 4].copy_from_slice(&APP_BRIDGE_PROXY_PORT.to_be_bytes());
+            let in_addr = make_inbound_addr(out_addr, false);
+            self.inject_packet(rt, dh, &mut ref_pkt, &in_addr, true, false);
+            return true;
+        }
+
+        if src_port == APP_BRIDGE_PROXY_PORT {
+            let flow_key = (dst_ip, dst_port);
+            {
+                let mut flows = self.app_bridge_reflected_flows.lock().unwrap();
+                if let Some(ts) = flows.get_mut(&flow_key) {
+                    *ts = Instant::now();
+                }
+            }
+            let orig_dp = self
+                .app_bridge_orig_ports
+                .lock()
+                .unwrap()
+                .get(&flow_key)
+                .copied()
+                .unwrap_or(443);
+            let mut ref_pkt = pkt.to_vec();
+            let (s0, s1, s2, s3) = (pkt[12], pkt[13], pkt[14], pkt[15]);
+            let (d0, d1, d2, d3) = (pkt[16], pkt[17], pkt[18], pkt[19]);
+            ref_pkt[12..16].copy_from_slice(&[d0, d1, d2, d3]);
+            ref_pkt[16..20].copy_from_slice(&[s0, s1, s2, s3]);
+            ref_pkt[ihl..ihl + 2].copy_from_slice(&orig_dp.to_be_bytes());
+            let in_addr = make_inbound_addr(out_addr, false);
+            self.inject_packet(rt, dh, &mut ref_pkt, &in_addr, true, false);
+            return true;
+        }
+
+        false
     }
 
     /// Dedicated inbound StallWatch observation loop (isolated from LocalTlsProxy).
@@ -1611,7 +2246,7 @@ impl BrasletEngine {
             let Some(n) = rt.dll.recv(sh, &mut buf, &mut addr) else {
                 break;
             };
-            if n == 0 || !self.running.load(Ordering::Relaxed) {
+            if n == 0 || !self.lifecycle.running() {
                 continue;
             }
             let pkt = &buf[..n];
@@ -1655,22 +2290,20 @@ impl BrasletEngine {
             let flow_key = (dst_ip.clone(), src_port);
             let now = Instant::now();
             let should_reflect = if is_pure_syn && self.tracked_tls_ips.contains(&dst_ip) {
-                self.tracked_tls_ips.touch(&dst_ip);
+                if self.is_bypass_excluded_tcp_port_ex(src_port, false, self.extra_apps.is_empty())
                 {
-                    let mut flows = self.tls_reflected_flows.lock().unwrap();
-                    if flows.len() > 4096 {
-                        flows.retain(|_, ts| now.duration_since(*ts).as_secs_f64() < 180.0);
-                    }
-                    flows.insert(flow_key.clone(), now);
+                    false
+                } else {
+                    self.tracked_tls_ips.touch(&dst_ip);
+                    record_reflection(
+                        &self.tls_reflected_flows,
+                        &self.tls_orig_ports,
+                        flow_key,
+                        dst_port,
+                        now,
+                    );
+                    true
                 }
-                {
-                    let mut map = self.tls_orig_ports.lock().unwrap();
-                    if map.len() > 4096 {
-                        map.clear();
-                    }
-                    map.insert(flow_key, dst_port);
-                }
-                true
             } else {
                 let mut flows = self.tls_reflected_flows.lock().unwrap();
                 if let Some(ts) = flows.get_mut(&flow_key) {
@@ -1756,7 +2389,9 @@ impl BrasletEngine {
                 entry.tracker.feed(payload);
                 entry.bytes_after_sh = entry.bytes_after_sh.saturating_add(payload_len);
                 entry.last_srv_seq_end = seq_end;
-            } else if seq_end != entry.sh_seq_end && seq != entry.sh_seq_end.wrapping_sub(payload_len as u32) {
+            } else if seq_end != entry.sh_seq_end
+                && seq != entry.sh_seq_end.wrapping_sub(payload_len as u32)
+            {
                 // Out-of-order or retransmit segment: avoid false mid-record stall on desynced sequence
                 let adv = seq_end.wrapping_sub(entry.last_srv_seq_end) as i32;
                 if adv > 0 && adv < 65_536 {
@@ -1776,31 +2411,17 @@ impl BrasletEngine {
         }
     }
 
+    fn evo_plain(&self, host: &str) -> bool {
+        recipe_for_host(&self.evo_recipes.lock().unwrap(), host)
+            .is_some_and(|g| g.split_mode == "plain")
+    }
+
     fn should_route_via_local_tls_proxy(&self, sni: &str, ch_bytes: &[u8]) -> Option<&'static str> {
         if has_ech_extension(ch_bytes) {
             return Some("ech_0xfe0d");
         }
-        let h = sni.trim().to_ascii_lowercase();
-        let fam = if h.contains("instagram") || h.contains("fbcdn") || h.contains("facebook") {
-            "meta"
-        } else if h.contains("discord") {
-            "discord"
-        } else if h.contains("rutracker") || h.contains("cloudflare") {
-            "ech"
-        } else {
-            "youtube"
-        };
-        let recipes = self.evo_recipes.lock().unwrap();
-        for (k, code) in recipes.iter() {
-            if k == fam || k.ends_with(&format!(":{}", fam)) {
-                if let Ok(g) = parse_evo_code(code) {
-                    if g.split_mode.starts_with("tls_") {
-                        return Some("evo_tls_recipe");
-                    }
-                }
-            }
-        }
-        None
+        let g = recipe_for_host(&self.evo_recipes.lock().unwrap(), sni)?;
+        (g.split_mode != "plain").then_some("evo_tls_recipe")
     }
 
     fn handle_telegram_tcp_reflect(
@@ -1819,7 +2440,8 @@ impl BrasletEngine {
         }
         let src_port = u16::from_be_bytes([pkt_bytes[ihl], pkt_bytes[ihl + 1]]);
         let dst_port = u16::from_be_bytes([pkt_bytes[ihl + 2], pkt_bytes[ihl + 3]]);
-        let dst_ip = Ipv4Addr::new(pkt_bytes[16], pkt_bytes[17], pkt_bytes[18], pkt_bytes[19]).to_string();
+        let dst_ip =
+            Ipv4Addr::new(pkt_bytes[16], pkt_bytes[17], pkt_bytes[18], pkt_bytes[19]).to_string();
 
         if src_port != TG_PROXY_PORT
             && matches!(dst_port, 443 | 80 | 5222)
@@ -1827,10 +2449,9 @@ impl BrasletEngine {
         {
             {
                 let mut map = self.tg_orig_port.lock().unwrap();
-                if map.len() > 4096 {
-                    map.clear();
-                }
-                map.insert((dst_ip, src_port), dst_port);
+                let key = (dst_ip, src_port);
+                make_room(&mut map, &key, 4096, |v| v.1);
+                map.insert(key, (dst_port, Instant::now()));
             }
             let mut ref_pkt = pkt_bytes.to_vec();
             let (s0, s1, s2, s3) = (pkt_bytes[12], pkt_bytes[13], pkt_bytes[14], pkt_bytes[15]);
@@ -1848,8 +2469,11 @@ impl BrasletEngine {
                 .tg_orig_port
                 .lock()
                 .unwrap()
-                .get(&(dst_ip, dst_port))
-                .copied()
+                .get_mut(&(dst_ip, dst_port))
+                .map(|v| {
+                    v.1 = Instant::now();
+                    v.0
+                })
                 .unwrap_or(443);
             let mut ref_pkt = pkt_bytes.to_vec();
             let (s0, s1, s2, s3) = (pkt_bytes[12], pkt_bytes[13], pkt_bytes[14], pkt_bytes[15]);
@@ -1867,7 +2491,11 @@ impl BrasletEngine {
 
     fn observe_inbound_tcp(&self, pkt_bytes: &[u8], in_addr: &WinDivertAddress) {
         let now = Instant::now();
-        let res = self.tcp_strategy_mgr.lock().unwrap().on_inbound_tcp(pkt_bytes, now);
+        let res = self
+            .tcp_strategy_mgr
+            .lock()
+            .unwrap()
+            .on_inbound_tcp(pkt_bytes, now);
         if let Some((kind, sni, detail)) = res {
             match kind {
                 "rst_switch" => {
@@ -1883,7 +2511,10 @@ impl BrasletEngine {
                     ));
                 }
                 "confirmed" => {
-                    self.log(&format!("[АВТО-СТРАТЕГИЯ] {}: подтверждена {}", sni, detail));
+                    self.log(&format!(
+                        "[АВТО-СТРАТЕГИЯ] {}: подтверждена {}",
+                        sni, detail
+                    ));
                 }
                 _ => {}
             }
@@ -1924,7 +2555,9 @@ impl BrasletEngine {
                         let sni = self
                             .lookup_bypass_sni_for_ip(&srv_ip.to_string())
                             .unwrap_or_else(|| srv_ip.to_string());
-                        if is_local_tcp_bypass(&sni) {
+                        if is_local_tcp_bypass(&sni)
+                            && !self.is_bypass_excluded_tcp_port(cli_port, false)
+                        {
                             let mut out_a = *in_addr;
                             out_a.flags |= FLAG_OUTBOUND;
                             let mut tracker = TlsRecordStreamTracker::new();
@@ -1969,6 +2602,7 @@ impl BrasletEngine {
             && domain_matches(qname, PREWARM_LOCAL_TLS_PROXY_SUFFIXES);
         let mut prewarmed_any = false;
         for ip in ips.iter().take(8) {
+            self.record_dns_ip_host(ip, qname);
             self.record_ip_sni(ip, qname, bypass_ok);
             // Pre-warm LocalTlsProxy (SPLIT_0300_0304, full-duplex, MLKEM768+ECH native) for DPI-blocked
             // video/media/social domains right when DNS A arrives so Chrome's very first TCP SYN succeeds
@@ -1990,9 +2624,24 @@ impl BrasletEngine {
         if entry.is_v6 {
             let src: std::net::Ipv6Addr = entry.dns_ip.parse().ok()?;
             let dst: std::net::Ipv6Addr = entry.cli_ip.parse().ok()?;
-            Some(build_ipv6_udp_packet(&src.octets(), 53, &dst.octets(), entry.cli_port, resp_dns, 64))
+            Some(build_ipv6_udp_packet(
+                &src.octets(),
+                53,
+                &dst.octets(),
+                entry.cli_port,
+                resp_dns,
+                64,
+            ))
         } else {
-            build_ipv4_udp_packet(&entry.dns_ip, 53, &entry.cli_ip, entry.cli_port, resp_dns, self.next_ip_id(), 64)
+            build_ipv4_udp_packet(
+                &entry.dns_ip,
+                53,
+                &entry.cli_ip,
+                entry.cli_port,
+                resp_dns,
+                self.next_ip_id(),
+                64,
+            )
         }
     }
 
@@ -2000,16 +2649,31 @@ impl BrasletEngine {
         if entry.is_v6 {
             let src: std::net::Ipv6Addr = entry.cli_ip.parse().ok()?;
             let dst: std::net::Ipv6Addr = entry.dns_ip.parse().ok()?;
-            Some(build_ipv6_udp_packet(&src.octets(), entry.cli_port, &dst.octets(), 53, &entry.query_payload, 64))
+            Some(build_ipv6_udp_packet(
+                &src.octets(),
+                entry.cli_port,
+                &dst.octets(),
+                53,
+                &entry.query_payload,
+                64,
+            ))
         } else {
-            build_ipv4_udp_packet(&entry.cli_ip, entry.cli_port, &entry.dns_ip, 53, &entry.query_payload, self.next_ip_id(), 64)
+            build_ipv4_udp_packet(
+                &entry.cli_ip,
+                entry.cli_port,
+                &entry.dns_ip,
+                53,
+                &entry.query_payload,
+                self.next_ip_id(),
+                64,
+            )
         }
     }
 
     /// Resolve `entry.qname` via encrypted DNS and answer the client.
     /// - `fallback_raw_inbound`: intercepted ISP reply to re-inject when encrypted DNS cannot do better.
     /// - `query_was_dropped`: the original outbound query was swallowed, so on failure it is re-sent and on
-    ///   NXDOMAIN/NODATA an explicit NXDOMAIN is synthesized (otherwise the app would hang until timeout).
+    ///   NXDOMAIN/NODATA the original negative status is preserved (otherwise the app would hang until timeout).
     fn spawn_secure_dns_reply(
         self: &Arc<Self>,
         rt: &Arc<EngineRuntime>,
@@ -2018,9 +2682,17 @@ impl BrasletEngine {
         mark_poisoned_on_success: bool,
         query_was_dropped: bool,
     ) {
-        let handle_opt = rt.dns_rt.lock().unwrap().as_ref().map(|r| r.handle().clone());
-        let Some(rt_handle) = handle_opt else {
-            if query_was_dropped {
+        let handle_opt = rt
+            .dns_rt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.handle().clone());
+        let permit = self.dns.resolvers.clone().try_acquire_owned().ok();
+        let Some((rt_handle, permit)) = handle_opt.zip(permit) else {
+            if let Some((mut pkt, addr)) = fallback_raw_inbound {
+                self.inject_main_packet(rt, &mut pkt, &addr, false);
+            } else if query_was_dropped {
                 if let Some(mut q_pkt) = self.build_dns_query_packet(&entry) {
                     self.inject_main_packet(rt, &mut q_pkt, &entry.out_addr, true);
                 }
@@ -2030,21 +2702,22 @@ impl BrasletEngine {
         let me = self.clone();
         let rt_c = rt.clone();
         rt_handle.spawn(async move {
+            let _permit = permit;
             let relay_eu = if me.mode == "online" {
                 rt_c.relay_eu.lock().unwrap().clone()
             } else {
                 None
             };
-            let (res, _via) = me.secure_dns.resolve_ipv4(&entry.qname, relay_eu).await;
-            if !me.running.load(Ordering::Relaxed) {
+            let (res, _via) = me.secure_dns.resolve_answer(&entry.qname, relay_eu).await;
+            if !me.lifecycle.running() {
                 return;
             }
             let in_addr = make_inbound_addr(&entry.out_addr, entry.is_v6);
-            if let Some(ref ips) = res {
+            if let Some(DnsAnswer::Addresses(ref ips)) = res {
                 if !ips.is_empty() {
-                    if mark_poisoned_on_success && me.secure_dns.mark_poisoned() {
+                    if mark_poisoned_on_success && me.dns.repeated_failure(Instant::now()) && me.secure_dns.mark_poisoned() {
                         me.log(&format!(
-                            "[DNS-ЗАЩИТА] Провайдер блокирует/подменяет обычный DNS ({}) -> перехожу на шифрованный DoT/DoH",
+                            "[DNS-ЗАЩИТА] Повторные сбои обычного DNS ({}) -> перехожу на резервный DNS",
                             entry.qname
                         ));
                     }
@@ -2063,6 +2736,18 @@ impl BrasletEngine {
                     }
                 }
             }
+            if let Some(DnsAnswer::Negative(kind)) = res {
+                if query_was_dropped || fallback_raw_inbound.is_some() {
+                    let mut reply = build_dns_empty_noerror(&entry.query_payload, entry.q_end, entry.has_edns);
+                    if kind == NegativeAnswer::NxDomain && reply.len() > 3 {
+                        reply[3] = (reply[3] & 0xF0) | 3;
+                    }
+                    if let Some(mut pkt) = me.build_dns_reply_packet(&entry, &reply) {
+                        me.inject_main_packet(&rt_c, &mut pkt, &in_addr, true);
+                        return;
+                    }
+                }
+            }
             if let Some((mut raw_in, raw_addr)) = fallback_raw_inbound {
                 me.inject_main_packet(&rt_c, &mut raw_in, &raw_addr, false);
                 return;
@@ -2071,23 +2756,8 @@ impl BrasletEngine {
                 // Plain query is still in flight (watchdog path): let the ISP answer arrive on its own
                 return;
             }
-            match res {
-                Some(_) => {
-                    // Encrypted resolver says NXDOMAIN/NODATA: answer right away
-                    let mut nx = build_dns_empty_noerror(&entry.query_payload, entry.q_end, entry.has_edns);
-                    if nx.len() > 3 {
-                        nx[3] = (nx[3] & 0xF0) | 3;
-                    }
-                    if let Some(mut resp_pkt) = me.build_dns_reply_packet(&entry, &nx) {
-                        me.inject_main_packet(&rt_c, &mut resp_pkt, &in_addr, true);
-                    }
-                }
-                None => {
-                    // Every encrypted path failed: re-send the original plain query so the app does not hang
-                    if let Some(mut q_pkt) = me.build_dns_query_packet(&entry) {
-                        me.inject_main_packet(&rt_c, &mut q_pkt, &entry.out_addr, true);
-                    }
-                }
+            if let Some(mut pkt) = me.build_dns_query_packet(&entry) {
+                me.inject_main_packet(&rt_c, &mut pkt, &entry.out_addr, true);
             }
         });
     }
@@ -2109,12 +2779,16 @@ impl BrasletEngine {
         if qclass != 1 || qtype != 1 || !self.should_protect_dns(&qname) {
             return false;
         }
+        if self.is_bypass_excluded_udp_port(src_port, false) {
+            return false;
+        }
         let has_edns = arcount > 0;
 
         // 1) Instant cached encrypted DNS hit (<0.1ms)
         if let Some(ips) = self.secure_dns.cached_ips(&qname) {
             self.prewarm_dns_ips(&qname, &ips);
-            if let Some(resp_dns) = build_dns_a_multi_response(payload, q_end, &ips, 120, has_edns) {
+            if let Some(resp_dns) = build_dns_a_multi_response(payload, q_end, &ips, 120, has_edns)
+            {
                 if let Some(mut resp_pkt) = build_ipv4_udp_packet(
                     dst_ip,
                     53,
@@ -2141,7 +2815,7 @@ impl BrasletEngine {
             has_edns,
             is_v6: false,
             out_addr: *addr,
-            created_at: Instant::now(),
+            id: 0,
         };
 
         // 2) ISP already known to block/poison UDP:53 -> drop plain query and resolve directly via DoT/DoH!
@@ -2152,24 +2826,28 @@ impl BrasletEngine {
 
         // 3) Normal ISP fast-path: pass plain UDP:53 untouched AND arm a 700ms silence/poisoning watchdog
         let key: PendingDnsKey = (src_ip.to_string(), src_port, dst_ip.to_string(), txid);
-        {
-            let mut map = self.pending_dns.lock().unwrap();
-            if map.len() >= 128 {
-                let now = Instant::now();
-                map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(5));
-            }
-            map.insert(key.clone(), entry);
-        }
-        let handle_opt = rt.dns_rt.lock().unwrap().as_ref().map(|r| r.handle().clone());
+        let handle_opt = rt
+            .dns_rt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.handle().clone());
         if let Some(rt_handle) = handle_opt {
+            let Ok(timer) = self.dns.timers.clone().try_acquire_owned() else {
+                return false;
+            };
+            let Some(id) = self.dns.track(key.clone(), entry) else {
+                return false;
+            };
             let me = self.clone();
             let rt_c = rt.clone();
             rt_handle.spawn(async move {
+                let _timer = timer;
                 tokio::time::sleep(Duration::from_millis(700)).await;
-                if !me.running.load(Ordering::Relaxed) {
+                if !me.lifecycle.running() {
                     return;
                 }
-                let entry_opt = me.pending_dns.lock().unwrap().remove(&key);
+                let entry_opt = me.dns.take_if(&key, |e| e.id == id);
                 if let Some(pending) = entry_opt {
                     me.spawn_secure_dns_reply(&rt_c, pending, None, true, false);
                 }
@@ -2192,16 +2870,21 @@ impl BrasletEngine {
         payload: &[u8],
         addr: &WinDivertAddress,
     ) -> bool {
-        let Some((_txid, qname, qtype, qclass, q_end, arcount)) = parse_dns_question(payload) else {
+        let Some((_txid, qname, qtype, qclass, q_end, arcount)) = parse_dns_question(payload)
+        else {
             return false;
         };
         if qclass != 1 || qtype != 1 || !self.should_protect_dns(&qname) {
             return false;
         }
+        if self.is_bypass_excluded_udp_port(sport, true) {
+            return false;
+        }
         let has_edns = arcount > 0;
         if let Some(ips) = self.secure_dns.cached_ips(&qname) {
             self.prewarm_dns_ips(&qname, &ips);
-            if let Some(resp_dns) = build_dns_a_multi_response(payload, q_end, &ips, 120, has_edns) {
+            if let Some(resp_dns) = build_dns_a_multi_response(payload, q_end, &ips, 120, has_edns)
+            {
                 let mut resp = build_ipv6_udp_packet(dst16, 53, src16, sport, &resp_dns, 64);
                 let in_addr = make_inbound_addr(addr, true);
                 self.inject_packet(rt, h, &mut resp, &in_addr, true, false);
@@ -2221,7 +2904,7 @@ impl BrasletEngine {
             has_edns,
             is_v6: true,
             out_addr: *addr,
-            created_at: Instant::now(),
+            id: 0,
         };
         self.spawn_secure_dns_reply(rt, entry, None, false, true);
         true
@@ -2245,9 +2928,12 @@ impl BrasletEngine {
         if let Some((txid, _rcode, qname, qtype, _all_ips)) = parse_dns_response_info(payload) {
             if qtype == 1 {
                 let key: PendingDnsKey = (dip.clone(), dport, sip.clone(), txid);
-                let pending_opt = self.pending_dns.lock().unwrap().remove(&key);
+                let pending_opt = self
+                    .dns
+                    .take_if(&key, |e| e.qname.eq_ignore_ascii_case(&qname));
                 if let Some(pending) = pending_opt {
                     if is_clean_dns_a_response(payload) {
+                        self.dns.clean();
                         if let Some((_qn, ips)) = parse_dns_a_answers(payload) {
                             self.prewarm_dns_ips(&qname, &ips);
                         }
@@ -2307,6 +2993,25 @@ impl BrasletEngine {
         }
     }
 
+    fn observe_inbound_voice_pong(&self, pkt_bytes: &[u8]) {
+        let Some((sip, sport, dip, dport, payload)) = parse_ipv4_udp(pkt_bytes) else {
+            return;
+        };
+        if payload.len() != 8 || !is_discord_voice_port(sport) {
+            return;
+        }
+        let Some(path) = super::stun_voice::VoicePath::new(&dip, &sip) else {
+            return;
+        };
+        self.voice_guard.lock().unwrap().inbound_pong_on(
+            path,
+            sport,
+            dport,
+            payload,
+            Instant::now(),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_stun_voice_udp(
         &self,
@@ -2318,14 +3023,47 @@ impl BrasletEngine {
         dst_port: u16,
         payload: &[u8],
         out_addr: &WinDivertAddress,
-    ) {
+    ) -> bool {
         let now = Instant::now();
+        let Some(path) = super::stun_voice::VoicePath::new(src_ip, dst_ip) else {
+            return false;
+        };
+        if is_discord_udp_ping(payload) {
+            self.voice_guard
+                .lock()
+                .unwrap()
+                .outbound_ping_on(src_port, path, dst_port, payload, now);
+            return false;
+        }
+        if is_discord_ip_discovery(payload) {
+            let action = self.voice_guard.lock().unwrap().outbound_echo_on(
+                src_port,
+                path,
+                dst_port,
+                payload,
+                now,
+                super::process_picker::is_local_udp_port_bound,
+            );
+            if let EchoAction::DropRedundantRotate {
+                active_port,
+                log_once,
+            } = action
+            {
+                if log_once {
+                    self.log(&format!(
+                        "[ГОЛОС/ЗАЩИТА] Удерживаю живой сокет ({}:{}, порт {}) - лишняя ротация пропущена",
+                        dst_ip, dst_port, active_port
+                    ));
+                }
+                return true;
+            }
+        }
         let newly_seen = {
             let mut tr = self.stun_tracker.lock().unwrap();
             tr.should_inject(src_ip, src_port, dst_ip, dst_port, payload, now)
         };
         let Some(newly) = newly_seen else {
-            return;
+            return false;
         };
         let decoy = build_discord_voice_decoy();
         for _ in 0..STUN_VOICE_DEC_REPEATS {
@@ -2348,6 +3086,31 @@ impl BrasletEngine {
                 dst_ip, dst_port
             ));
         }
+        false
+    }
+
+    fn check_cached_local_quic_drop(
+        &self,
+        key: &(String, u16, String, u16),
+        src_port: u16,
+        is_v6: bool,
+        is_quic_initial: bool,
+    ) -> CachedQuicDrop {
+        if !self
+            .local_quic_drop_flows
+            .lock()
+            .unwrap()
+            .contains_key(key)
+        {
+            return CachedQuicDrop::Miss;
+        }
+        // Always re-check excluded process BEFORE applying a cached drop (handles UDP port reuse).
+        // On a new QUIC Initial, force-refresh port->PID so immediate reuse by an excluded app is caught.
+        if self.is_bypass_excluded_udp_port_ex(src_port, is_v6, is_quic_initial) {
+            self.local_quic_drop_flows.lock().unwrap().remove(key);
+            return CachedQuicDrop::ExcludedEvicted;
+        }
+        CachedQuicDrop::Drop
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2368,8 +3131,16 @@ impl BrasletEngine {
         }
         let now = Instant::now();
         let key = (src_ip.to_string(), src_port, dst_ip.to_string(), dst_port);
-        if self.local_quic_drop_flows.lock().unwrap().contains_key(&key) {
-            return self.drop_local_quic_flow(rt, h, key, now, orig_pkt, out_addr);
+        let is_v6 = src_ip.contains(':');
+        let is_quic_initial = is_quic_initial_packet(payload);
+        match self.check_cached_local_quic_drop(&key, src_port, is_v6, is_quic_initial) {
+            CachedQuicDrop::Drop => {
+                return self.drop_local_quic_flow(rt, h, key, now, orig_pkt, out_addr);
+            }
+            CachedQuicDrop::ExcludedEvicted => {
+                return false;
+            }
+            CachedQuicDrop::Miss => {}
         }
         if (payload[0] & 0x80) == 0 {
             return false;
@@ -2380,6 +3151,9 @@ impl BrasletEngine {
         }
         let sni = {
             let mut pend = self.local_quic_pending.lock().unwrap();
+            if pend.len() >= 512 && !pend.contains_key(&key) {
+                return false;
+            }
             let entry = pend
                 .entry(key.clone())
                 .or_insert_with(|| (StreamReassembler::new(), now));
@@ -2394,6 +3168,9 @@ impl BrasletEngine {
                     if let Some(cached_sni) = self.lookup_bypass_sni_for_ip(dst_ip) {
                         if is_local_tcp_bypass(&cached_sni) {
                             pend.remove(&key);
+                            if self.is_bypass_excluded_udp_port(src_port, false) {
+                                return false;
+                            }
                             return self.drop_local_quic_flow(rt, h, key, now, orig_pkt, out_addr);
                         }
                     }
@@ -2402,10 +3179,16 @@ impl BrasletEngine {
             }
         };
 
+        let is_v6 = src_ip.contains(':');
+        if self.is_bypass_excluded_udp_port(src_port, is_v6) {
+            return false;
+        }
         if orig_pkt.is_some() && !self.is_helper_host(&sni) {
             self.record_ip_sni(dst_ip, &sni, is_local_tcp_bypass(&sni));
         }
-        if self.is_helper_host(&sni) || is_local_infra_or_direct(&sni) || is_stun_excluded_host(&sni)
+        if self.is_helper_host(&sni)
+            || is_local_infra_or_direct(&sni)
+            || is_stun_excluded_host(&sni)
         {
             return false;
         }
@@ -2435,7 +3218,8 @@ impl BrasletEngine {
             }
             return self.drop_local_quic_flow(rt, h, key, now, orig_pkt, out_addr);
         }
-        if is_local_tcp_bypass(&sni) || (self.mode == "online" && self.is_online_loopback_domain(&sni))
+        if is_local_tcp_bypass(&sni)
+            || (self.mode == "online" && self.is_online_loopback_domain(&sni))
         {
             return self.drop_local_quic_flow(rt, h, key, now, orig_pkt, out_addr);
         }
@@ -2453,6 +3237,7 @@ impl BrasletEngine {
     ) -> bool {
         let send_icmp = {
             let mut map = self.local_quic_drop_flows.lock().unwrap();
+            make_room(&mut map, &key, 4096, |v| v.0);
             let prev_cnt = map.get(&key).map(|(_, c)| *c).unwrap_or(0);
             if orig_pkt.is_some() && out_addr.is_some() && prev_cnt < 3 {
                 map.insert(key, (now, prev_cnt + 1));
@@ -2481,16 +3266,18 @@ impl BrasletEngine {
         pkt_bytes: &[u8],
         out_addr: &WinDivertAddress,
     ) -> bool {
-        let Some((_sip, _sp, dst_ip, _dp, sni)) = parse_ipv6_tcp_tls(pkt_bytes) else {
+        let Some((_sip, sp, dst_ip, _dp, sni)) = parse_ipv6_tcp_tls(pkt_bytes) else {
             return false;
         };
-        if self.is_helper_host(&sni) || is_local_infra_or_direct(&sni) || is_stun_excluded_host(&sni)
+        if self.is_helper_host(&sni)
+            || is_local_infra_or_direct(&sni)
+            || is_stun_excluded_host(&sni)
         {
             return false;
         }
-        let needs_v4 =
-            (self.mode == "online" && self.is_online_loopback_domain(&sni)) || is_local_tcp_bypass(&sni);
-        if !needs_v4 {
+        let needs_v4 = (self.mode == "online" && self.is_online_loopback_domain(&sni))
+            || is_local_tcp_bypass(&sni);
+        if !needs_v4 || self.is_bypass_excluded_tcp_port(sp, true) {
             return false;
         }
         let now = Instant::now();
@@ -2505,9 +3292,7 @@ impl BrasletEngine {
             if cnt >= 4 {
                 return false;
             }
-            if map.len() > 1024 {
-                map.clear();
-            }
+            make_room(&mut map, &key, 1024, |v| v.1);
             map.insert(key, (cnt + 1, first));
             cnt
         };
@@ -2539,6 +3324,9 @@ impl BrasletEngine {
         if !self.is_online_loopback_domain(&parsed.sni) {
             return false;
         }
+        if self.is_bypass_excluded_tcp_port(parsed.src_port, false) {
+            return false;
+        }
         let now = Instant::now();
         let key = (parsed.sni.clone(), parsed.dst_ip.clone());
         let count = {
@@ -2558,9 +3346,7 @@ impl BrasletEngine {
                 }
                 return false;
             }
-            if map.len() > 1024 {
-                map.clear();
-            }
+            make_room(&mut map, &key, 1024, |v| v.1);
             map.insert(key, (cnt + 1, first));
             cnt
         };
@@ -2586,67 +3372,64 @@ impl BrasletEngine {
         out_addr: &WinDivertAddress,
     ) -> bool {
         let now = Instant::now();
-        let (ihl, thl, sip, sp, dst_ip, dp, payload, sni, sni_mid) =
-            if let Some(p) = parse_ipv4_tcp_tls(pkt_bytes) {
-                let bypass_ok = !self.is_helper_host(&p.sni) && is_local_tcp_bypass(&p.sni);
-                self.record_ip_sni(&p.dst_ip, &p.sni, bypass_ok);
-                if !bypass_ok {
-                    return false;
-                }
-                // Check if this ClientHello has ECH (0xfe0d) or Evo tls_* recipe -> reflect via LocalTlsProxy!
-                if rt.local_tls_proxy.lock().unwrap().is_some()
-                    && !self.is_helper_host(&p.dst_ip)
-                    && !self.tracked_tls_ips.contains(&p.dst_ip)
+        let (ihl, thl, sip, sp, dst_ip, dp, payload, sni, sni_mid) = if let Some(p) =
+            parse_ipv4_tcp_tls(pkt_bytes)
+        {
+            let mut bypass_ok = !self.is_helper_host(&p.sni) && is_local_tcp_bypass(&p.sni);
+            if !self.extra_apps.is_empty()
+                && !self.is_helper_host(&p.sni)
+                && !is_local_infra_or_direct(&p.sni)
+                && !is_stun_excluded_host(&p.sni)
+            {
+                let sni_low = p.sni.trim().trim_end_matches('.').to_ascii_lowercase();
+                let already_known = self.extra_app_domains.lock().unwrap().contains(&sni_low);
+                if already_known {
+                    bypass_ok = true;
+                } else if !bypass_ok
+                    || (self.mode == "online" && !self.route_all_apps && !self.public_hybrid)
                 {
-                    if let Some(reason) = self.should_route_via_local_tls_proxy(&p.sni, &p.payload[5..]) {
-                        if self.tracked_tls_ips.insert(&p.dst_ip, reason) {
-                            self.stall_watches.lock().unwrap().remove_by_ip(&p.dst_ip);
-                            self.sync_proxy_handle(rt);
-                            self.notify_dyn_change();
+                    if let Some(exe) = self.match_extra_app_for_src_port(p.src_port) {
+                        bypass_ok = true;
+                        let inserted = {
+                            let mut set = self.extra_app_domains.lock().unwrap();
+                            if set.len() < 512 {
+                                set.insert(sni_low)
+                            } else {
+                                false
+                            }
+                        };
+                        if inserted {
                             self.log(&format!(
-                                "[TLS-ПРОКСИ] {} ({}) -> включён SPLIT_0300_0304 ({})",
-                                p.sni, p.dst_ip, reason
+                                "[ПРИЛОЖЕНИЕ] {} -> {} (обход активен)",
+                                exe, p.sni
                             ));
-                        }
-                        if let Some(mut rst) = build_tcp_rst_ack_packet(pkt_bytes) {
-                            let in_addr = make_inbound_addr(out_addr, false);
-                            self.inject_packet(rt, h, &mut rst, &in_addr, true, false);
-                            return true;
                         }
                     }
                 }
-                (
-                    p.ihl,
-                    p.thl,
-                    p.src_ip,
-                    p.src_port,
-                    p.dst_ip,
-                    p.dst_port,
-                    p.payload,
-                    p.sni,
-                    p.sni_mid,
-                )
-            } else if let Some((ihl, thl, sip, sp, dst_ip, dp, payload)) =
-                parse_ipv4_tcp_truncated_tls_header(pkt_bytes)
+            }
+            if bypass_ok
+                && (self.is_bypass_excluded_tcp_port(p.src_port, false) || self.evo_plain(&p.sni))
             {
-                let Some(cached_sni) = self.lookup_bypass_sni_for_ip(&dst_ip) else {
-                    return false;
-                };
-                if !is_local_tcp_bypass(&cached_sni) {
-                    return false;
-                }
-                // Chrome MLKEM768 ClientHello (>1460B) spans 2 TCP segments so raw WinDivert cannot
-                // cut SNI in segment 2 -> promote cleanly to LocalTlsProxy (SPLIT_0300_0304).
-                let has_ltp = rt.local_tls_proxy.lock().unwrap().is_some();
-                if has_ltp && !self.is_helper_host(&dst_ip) && !self.tracked_tls_ips.contains(&dst_ip)
+                return false;
+            }
+            self.record_ip_sni(&p.dst_ip, &p.sni, bypass_ok);
+            if !bypass_ok {
+                return false;
+            }
+            // The local proxy applies both TLS and TCP Evo recipes.
+            if rt.local_tls_proxy.lock().unwrap().is_some()
+                && !self.is_helper_host(&p.dst_ip)
+                && !self.tracked_tls_ips.contains(&p.dst_ip)
+            {
+                if let Some(reason) = self.should_route_via_local_tls_proxy(&p.sni, &p.payload[5..])
                 {
-                    if self.tracked_tls_ips.insert(&dst_ip, "mlkem_split") {
-                        self.stall_watches.lock().unwrap().remove_by_ip(&dst_ip);
+                    if self.tracked_tls_ips.insert(&p.dst_ip, reason) {
+                        self.stall_watches.lock().unwrap().remove_by_ip(&p.dst_ip);
                         self.sync_proxy_handle(rt);
                         self.notify_dyn_change();
                         self.log(&format!(
-                            "[TLS-ПРОКСИ] {} ({}) -> включён SPLIT_0300_0304 (MLKEM768)",
-                            cached_sni, dst_ip
+                            "[TLS-ПРОКСИ] {} ({}) -> включён SPLIT_0300_0304 ({})",
+                            p.sni, p.dst_ip, reason
                         ));
                     }
                     if let Some(mut rst) = build_tcp_rst_ack_packet(pkt_bytes) {
@@ -2655,11 +3438,47 @@ impl BrasletEngine {
                         return true;
                     }
                 }
-                let mid = if payload.len() > 4 { 2 } else { 1 };
-                (ihl, thl, sip, sp, dst_ip, dp, payload, cached_sni, mid)
-            } else {
+            }
+            (
+                p.ihl, p.thl, p.src_ip, p.src_port, p.dst_ip, p.dst_port, p.payload, p.sni,
+                p.sni_mid,
+            )
+        } else if let Some((ihl, thl, sip, sp, dst_ip, dp, payload)) =
+            parse_ipv4_tcp_truncated_tls_header(pkt_bytes)
+        {
+            let Some(cached_sni) = self.lookup_bypass_sni_for_ip(&dst_ip) else {
                 return false;
             };
+            if !is_local_tcp_bypass(&cached_sni)
+                || self.is_bypass_excluded_tcp_port(sp, false)
+                || self.evo_plain(&cached_sni)
+            {
+                return false;
+            }
+            // Chrome MLKEM768 ClientHello (>1460B) spans 2 TCP segments so raw WinDivert cannot
+            // cut SNI in segment 2 -> promote cleanly to LocalTlsProxy (SPLIT_0300_0304).
+            let has_ltp = rt.local_tls_proxy.lock().unwrap().is_some();
+            if has_ltp && !self.is_helper_host(&dst_ip) && !self.tracked_tls_ips.contains(&dst_ip) {
+                if self.tracked_tls_ips.insert(&dst_ip, "mlkem_split") {
+                    self.stall_watches.lock().unwrap().remove_by_ip(&dst_ip);
+                    self.sync_proxy_handle(rt);
+                    self.notify_dyn_change();
+                    self.log(&format!(
+                        "[TLS-ПРОКСИ] {} ({}) -> включён SPLIT_0300_0304 (MLKEM768)",
+                        cached_sni, dst_ip
+                    ));
+                }
+                if let Some(mut rst) = build_tcp_rst_ack_packet(pkt_bytes) {
+                    let in_addr = make_inbound_addr(out_addr, false);
+                    self.inject_packet(rt, h, &mut rst, &in_addr, true, false);
+                    return true;
+                }
+            }
+            let mid = if payload.len() > 4 { 2 } else { 1 };
+            (ihl, thl, sip, sp, dst_ip, dp, payload, cached_sni, mid)
+        } else {
+            return false;
+        };
 
         let seq = u32::from_be_bytes(pkt_bytes[ihl + 4..ihl + 8].try_into().unwrap());
         let (strategy, auto_ttl, switched) = self
@@ -2706,213 +3525,67 @@ impl BrasletEngine {
         }
     }
 
-    /// Zero-drop atomic hot-swap for LocalTlsProxy outbound reflection handle.
-    /// Alternates WinDivert priority (103 <-> 104) and uses `shutdown_recv` so `old_thread` drains
-    /// every already-queued packet before closing, and NEVER shares a handle with StallWatch churn!
     fn sync_proxy_handle(self: &Arc<Self>, rt: &Arc<EngineRuntime>) {
-        let _rebuild_guard = rt.proxy_rebuild_lock.lock().unwrap();
-        if !self.running.load(Ordering::Relaxed) {
-            return;
-        }
-        let (ip_gen, tracked_ips) = self.tracked_tls_ips.snapshot();
-        {
-            let last = *rt.last_proxy_gen.lock().unwrap();
-            let has_ph = rt.proxy_handle.lock().unwrap().is_some();
-            let need_ph = !tracked_ips.is_empty();
-            if last == ip_gen && has_ph == need_ph {
-                return;
-            }
-        }
-
-        if let Some(flt) = build_tls_proxy_filter(LOCAL_TLS_PROXY_PORT, &tracked_ips) {
-            let next_prio = {
-                let p = *rt.proxy_prio.lock().unwrap();
-                if p == 103 { 104 } else { 103 }
-            };
-            if let Ok(new_ph) =
-                rt.dll
-                    .open(&flt, WINDIVERT_LAYER_NETWORK, next_prio, WINDIVERT_FLAG_NONE)
-            {
-                if !self.running.load(Ordering::Relaxed) {
-                    rt.dll.close(new_ph);
-                    return;
-                }
-                *rt.proxy_prio.lock().unwrap() = next_prio;
-                let old_ph = rt.proxy_handle.lock().unwrap().replace(new_ph);
-                let me_p = self.clone();
-                let rt_p = rt.clone();
-                let new_thread = std::thread::Builder::new()
-                    .name("windivert-tls-proxy".to_string())
-                    .spawn(move || me_p.proxy_recv_loop(rt_p, new_ph))
-                    .ok();
-                let old_thread = {
-                    let mut pt_guard = rt.proxy_thread.lock().unwrap();
-                    std::mem::replace(&mut *pt_guard, new_thread)
-                };
-                let mut old_closed = false;
-                if let Some(oph) = old_ph {
-                    if !rt.dll.shutdown_recv(oph) {
-                        rt.dll.close_raw(oph);
-                        old_closed = true;
-                    }
-                }
-                if let Some(ot) = old_thread {
-                    if ot.thread().id() != std::thread::current().id() {
-                        let _ = ot.join();
-                    }
-                }
-                if !old_closed {
-                    if let Some(oph) = old_ph {
-                        rt.dll.close_raw(oph);
-                    }
-                }
-                *rt.last_proxy_gen.lock().unwrap() = ip_gen;
-            }
-        } else {
-            let old_ph = rt.proxy_handle.lock().unwrap().take();
-            let old_thread = rt.proxy_thread.lock().unwrap().take();
-            let mut old_closed = false;
-            if let Some(oph) = old_ph {
-                if !rt.dll.shutdown_recv(oph) {
-                    rt.dll.close_raw(oph);
-                    old_closed = true;
-                }
-            }
-            if let Some(ot) = old_thread {
-                if ot.thread().id() != std::thread::current().id() {
-                    let _ = ot.join();
-                }
-            }
-            if !old_closed {
-                if let Some(oph) = old_ph {
-                    rt.dll.close_raw(oph);
-                }
-            }
-            *rt.last_proxy_gen.lock().unwrap() = ip_gen;
-        }
+        rt.proxy.sync(
+            self,
+            rt,
+            || self.tracked_tls_ips.snapshot(),
+            |ips| build_tls_proxy_filter(LOCAL_TLS_PROXY_PORT, ips),
+            Self::proxy_recv_loop,
+        );
     }
 
-    /// Zero-drop atomic hot-swap for inbound StallWatch observation handle (priority 101 <-> 102).
-    /// Completely isolated from `proxy_handle` (103 <-> 104) so ephemeral ServerHello watches never disturb LocalTlsProxy!
-    fn sync_stall_handle(self: &Arc<Self>, rt: &Arc<EngineRuntime>) {
-        let _rebuild_guard = rt.stall_rebuild_lock.lock().unwrap();
-        if !self.running.load(Ordering::Relaxed) {
-            return;
-        }
-        let (st_gen, stall_keys) = self.stall_watches.lock().unwrap().list_keys();
-        {
-            let last = *rt.last_stall_gen.lock().unwrap();
-            let has_sh = rt.stall_handle.lock().unwrap().is_some();
-            let need_sh = !stall_keys.is_empty();
-            if last == st_gen && has_sh == need_sh {
-                return;
-            }
-        }
+    fn sync_app_bridge_handle(self: &Arc<Self>, rt: &Arc<EngineRuntime>) {
+        rt.app_bridge.sync(
+            self,
+            rt,
+            || self.tracked_app_bridge_ips.snapshot(),
+            |ips| build_app_bridge_filter(APP_BRIDGE_PROXY_PORT, ips),
+            Self::app_bridge_recv_loop,
+        );
+    }
 
-        if let Some(flt) = build_stall_watch_filter(&stall_keys) {
-            let next_prio = {
-                let p = *rt.stall_prio.lock().unwrap();
-                if p == 101 { 102 } else { 101 }
-            };
-            if let Ok(new_sh) =
-                rt.dll
-                    .open(&flt, WINDIVERT_LAYER_NETWORK, next_prio, WINDIVERT_FLAG_NONE)
-            {
-                if !self.running.load(Ordering::Relaxed) {
-                    rt.dll.close(new_sh);
-                    return;
-                }
-                *rt.stall_prio.lock().unwrap() = next_prio;
-                let old_sh = rt.stall_handle.lock().unwrap().replace(new_sh);
-                let me_s = self.clone();
-                let rt_s = rt.clone();
-                let new_thread = std::thread::Builder::new()
-                    .name("windivert-stall-watch".to_string())
-                    .spawn(move || me_s.stall_recv_loop(rt_s, new_sh))
-                    .ok();
-                let old_thread = {
-                    let mut st_guard = rt.stall_thread.lock().unwrap();
-                    std::mem::replace(&mut *st_guard, new_thread)
-                };
-                let mut old_closed = false;
-                if let Some(osh) = old_sh {
-                    if !rt.dll.shutdown_recv(osh) {
-                        rt.dll.close_raw(osh);
-                        old_closed = true;
-                    }
-                }
-                if let Some(ot) = old_thread {
-                    if ot.thread().id() != std::thread::current().id() {
-                        let _ = ot.join();
-                    }
-                }
-                if !old_closed {
-                    if let Some(osh) = old_sh {
-                        rt.dll.close_raw(osh);
-                    }
-                }
-                *rt.last_stall_gen.lock().unwrap() = st_gen;
-            }
-        } else {
-            let old_sh = rt.stall_handle.lock().unwrap().take();
-            let old_thread = rt.stall_thread.lock().unwrap().take();
-            let mut old_closed = false;
-            if let Some(osh) = old_sh {
-                if !rt.dll.shutdown_recv(osh) {
-                    rt.dll.close_raw(osh);
-                    old_closed = true;
-                }
-            }
-            if let Some(ot) = old_thread {
-                if ot.thread().id() != std::thread::current().id() {
-                    let _ = ot.join();
-                }
-            }
-            if !old_closed {
-                if let Some(osh) = old_sh {
-                    rt.dll.close_raw(osh);
-                }
-            }
-            *rt.last_stall_gen.lock().unwrap() = st_gen;
-        }
+    fn sync_stall_handle(self: &Arc<Self>, rt: &Arc<EngineRuntime>) {
+        rt.stall.sync(
+            self,
+            rt,
+            || self.stall_watches.lock().unwrap().list_keys(),
+            build_stall_watch_filter,
+            Self::stall_recv_loop,
+        );
     }
 
     fn maintenance_loop(self: Arc<Self>, rt: Arc<EngineRuntime>) {
-        while self.running.load(Ordering::Relaxed) {
+        while self.lifecycle.running() {
             {
                 let (lock, cvar) = &rt.maint_wakeup;
                 let mut woke = lock.lock().unwrap();
-                if !*woke && self.running.load(Ordering::Relaxed) {
+                if !*woke && self.lifecycle.running() {
                     let (guard, _) = cvar.wait_timeout(woke, Duration::from_millis(250)).unwrap();
                     woke = guard;
                 }
                 *woke = false;
             }
-            if !self.running.load(Ordering::Relaxed) {
+            if !self.lifecycle.running() {
                 break;
             }
             let now = Instant::now();
 
             self.tcp_strategy_mgr.lock().unwrap().cleanup(now);
             self.tracked_tls_ips.cleanup();
-            {
-                let mut flows = self.tls_reflected_flows.lock().unwrap();
-                let mut expired = Vec::new();
-                flows.retain(|k, ts| {
-                    let keep = now.duration_since(*ts).as_secs_f64() <= 300.0;
-                    if !keep {
-                        expired.push(k.clone());
-                    }
-                    keep
-                });
-                if !expired.is_empty() {
-                    let mut orig = self.tls_orig_ports.lock().unwrap();
-                    for k in expired {
-                        orig.remove(&k);
-                    }
-                }
-            }
-
+            self.tracked_app_bridge_ips.cleanup();
+            expire_reflections(
+                &self.tls_reflected_flows,
+                &self.tls_orig_ports,
+                now,
+                Duration::from_secs(300),
+            );
+            expire_reflections(
+                &self.app_bridge_reflected_flows,
+                &self.app_bridge_orig_ports,
+                now,
+                Duration::from_secs(180),
+            );
             // Evaluate raw StallBreak timers: ONLY fire on genuine mid-TLS-record TSPU cut
             // (never on completed 16KB HTTP responses sitting idle on keep-alive!)
             let mut triggered_stalls = Vec::new();
@@ -2964,7 +3637,11 @@ impl BrasletEngine {
                         let in_addr = make_inbound_addr(&entry.out_addr, false);
                         self.inject_packet(&rt, mh, &mut rst, &in_addr, true, false);
                         self.total_stall_breaks.fetch_add(1, Ordering::Relaxed);
-                        let next_strat = self.tcp_strategy_mgr.lock().unwrap().rotate_domain(&entry.sni);
+                        let next_strat = self
+                            .tcp_strategy_mgr
+                            .lock()
+                            .unwrap()
+                            .rotate_domain(&entry.sni);
                         self.log(&format!(
                             "[STALLBREAK] {} ({}) завис на {} Б -> RST + SPLIT_0300_0304 ({})",
                             entry.sni, entry.srv_ip, entry.bytes_after_sh, next_strat
@@ -2973,9 +3650,15 @@ impl BrasletEngine {
                 }
             }
 
-            // Independently sync proxy handle (103/104) and stall-watch handle (101/102)
+            // Independently sync app-bridge (105/106), proxy (103/104) and stall-watch (101/102) handles
+            self.sync_app_bridge_handle(&rt);
             self.sync_proxy_handle(&rt);
             self.sync_stall_handle(&rt);
+
+            self.dns_ip_host_cache
+                .lock()
+                .unwrap()
+                .retain(|_, (_, ts)| now.duration_since(*ts).as_secs_f64() <= 600.0);
 
             self.local_quic_pending
                 .lock()
@@ -2988,7 +3671,9 @@ impl BrasletEngine {
             self.quic_incompatible_domains
                 .lock()
                 .unwrap()
-                .retain(|_, ts| now.duration_since(*ts).as_secs_f64() <= QuicBoosterProxy::INCOMPATIBLE_TTL_S);
+                .retain(|_, ts| {
+                    now.duration_since(*ts).as_secs_f64() <= QuicBoosterProxy::INCOMPATIBLE_TTL_S
+                });
             self.bridge_bypass_hosts
                 .lock()
                 .unwrap()
@@ -3001,6 +3686,12 @@ impl BrasletEngine {
                 .lock()
                 .unwrap()
                 .retain(|_, (_, ts)| now.duration_since(*ts).as_secs_f64() <= 600.0);
+            self.port_pid_cache
+                .lock()
+                .unwrap()
+                .retain(|_, (_, ts)| {
+                    now.duration_since(*ts).as_secs_f64() <= Self::PORT_PID_CACHE_TTL_S
+                });
         }
     }
 }
@@ -3010,6 +3701,31 @@ mod tests {
     use super::*;
     use crate::net::dns_ignition::build_dns_query;
     use crate::net::types::is_tcp_only_loopback_ip;
+
+    #[test]
+    fn reflection_capacity_preserves_active_ports() {
+        let flows = Mutex::new(HashMap::new());
+        let ports = Mutex::new(HashMap::new());
+        let t = Instant::now();
+        for port in 0..4096 {
+            record_reflection(
+                &flows,
+                &ports,
+                ("test".into(), port),
+                port,
+                t + Duration::from_millis(port as u64),
+            );
+        }
+        let now = t + Duration::from_secs(5);
+        record_reflection(&flows, &ports, ("test".into(), 0), 80, now);
+        record_reflection(&flows, &ports, ("test".into(), 4096), 443, now);
+        assert_eq!(ports.lock().unwrap().len(), 4096);
+        assert_eq!(ports.lock().unwrap()[&("test".into(), 0)], 80);
+        assert!(!ports.lock().unwrap().contains_key(&("test".into(), 1)));
+        expire_reflections(&flows, &ports, now, Duration::from_millis(100));
+        assert_eq!(ports.lock().unwrap().len(), 2);
+        assert_eq!(flows.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn test_dns_bypass_stun_geo_sticky_and_ignition_passthrough() {
@@ -3059,7 +3775,12 @@ mod tests {
         ] {
             let qa = build_dns_query(0x3331, host, 1).unwrap();
             let ra = eng.build_dns_reply_if_boosted(&qa).unwrap();
-            let ip = Ipv4Addr::new(ra[ra.len() - 15], ra[ra.len() - 14], ra[ra.len() - 13], ra[ra.len() - 12]);
+            let ip = Ipv4Addr::new(
+                ra[ra.len() - 15],
+                ra[ra.len() - 14],
+                ra[ra.len() - 13],
+                ra[ra.len() - 12],
+            );
             // Note: EDNS0 OPT adds 11 bytes at the end, so IPv4 is right before EDNS0 OPT (at -15..-11)
             let ip_str = ip.to_string();
             assert!(
@@ -3084,9 +3805,11 @@ mod tests {
         assert!(!eng.should_use_quic_braslet_dns("cdn.discordapp.com"));
         assert!(!eng.should_use_quic_braslet_dns("media.discordapp.net"));
         assert!(!eng.should_use_quic_braslet_dns("cdnjs.cloudflare.com"));
-        let q_gv_a = build_dns_query(0x4441, "rr2---sn-c5niuxaxjvh-045l.googlevideo.com", 1).unwrap();
+        let q_gv_a =
+            build_dns_query(0x4441, "rr2---sn-c5niuxaxjvh-045l.googlevideo.com", 1).unwrap();
         assert!(eng.build_dns_reply_if_boosted(&q_gv_a).is_none());
-        let q_gv_65 = build_dns_query(0x4442, "rr2---sn-c5niuxaxjvh-045l.googlevideo.com", 65).unwrap();
+        let q_gv_65 =
+            build_dns_query(0x4442, "rr2---sn-c5niuxaxjvh-045l.googlevideo.com", 65).unwrap();
         let r_gv_65 = eng.build_dns_reply_if_boosted(&q_gv_65).unwrap();
         // HTTPS/SVCB returns empty NOERROR so Chrome goes straight to IPv4 H2 via LocalTlsProxy!
         assert_eq!(u16::from_be_bytes([r_gv_65[6], r_gv_65[7]]), 0);
@@ -3107,7 +3830,13 @@ mod tests {
         for tcp_host in ["chatgpt.com", "api.anthropic.com"] {
             let qa = build_dns_query(0x4441, tcp_host, 1).unwrap();
             let ra = eng.build_dns_reply_if_boosted(&qa).unwrap();
-            let ip = Ipv4Addr::new(ra[ra.len() - 15], ra[ra.len() - 14], ra[ra.len() - 13], ra[ra.len() - 12]).to_string();
+            let ip = Ipv4Addr::new(
+                ra[ra.len() - 15],
+                ra[ra.len() - 14],
+                ra[ra.len() - 13],
+                ra[ra.len() - 12],
+            )
+            .to_string();
             assert!(is_tcp_only_loopback_ip(&ip), "{} got {}", tcp_host, ip);
             let q65 = build_dns_query(0x4442, tcp_host, 65).unwrap();
             let r65 = eng.build_dns_reply_if_boosted(&q65).unwrap();
@@ -3122,13 +3851,17 @@ mod tests {
         let ex = eng.port_exclusions();
         {
             let _g = ex.guard_tcp(45123);
-            let mut pkt = vec![0x45, 0x00, 0x00, 40, 0, 1, 0x40, 0, 64, 6, 0, 0, 192, 168, 1, 2, 1, 1, 1, 1];
+            let mut pkt = vec![
+                0x45, 0x00, 0x00, 40, 0, 1, 0x40, 0, 64, 6, 0, 0, 192, 168, 1, 2, 1, 1, 1, 1,
+            ];
             pkt.extend_from_slice(&45123u16.to_be_bytes());
             pkt.extend_from_slice(&443u16.to_be_bytes());
             pkt.extend_from_slice(&[0u8; 16]);
             assert!(eng.is_packet_excluded(&pkt));
         }
-        let mut pkt2 = vec![0x45, 0x00, 0x00, 40, 0, 1, 0x40, 0, 64, 6, 0, 0, 192, 168, 1, 2, 1, 1, 1, 1];
+        let mut pkt2 = vec![
+            0x45, 0x00, 0x00, 40, 0, 1, 0x40, 0, 64, 6, 0, 0, 192, 168, 1, 2, 1, 1, 1, 1,
+        ];
         pkt2.extend_from_slice(&45123u16.to_be_bytes());
         pkt2.extend_from_slice(&443u16.to_be_bytes());
         pkt2.extend_from_slice(&[0u8; 16]);
@@ -3186,12 +3919,229 @@ mod tests {
         assert_eq!(eng.stall_watches.lock().unwrap().entries.len(), 1);
 
         // Promoting IP to tracked_tls_ips + remove_by_ip clears existing stall watches
-        assert!(eng.tracked_tls_ips.insert(&srv_ip.to_string(), "ech_0xfe0d"));
-        assert!(eng.stall_watches.lock().unwrap().remove_by_ip(&srv_ip.to_string()));
+        assert!(eng
+            .tracked_tls_ips
+            .insert(&srv_ip.to_string(), "ech_0xfe0d"));
+        assert!(eng
+            .stall_watches
+            .lock()
+            .unwrap()
+            .remove_by_ip(&srv_ip.to_string()));
         assert_eq!(eng.stall_watches.lock().unwrap().entries.len(), 0);
 
         // Subsequent reflected ServerHello from tracked_tls_ips MUST NOT re-insert into stall_watches!
         eng.observe_inbound_tcp(&sh_pkt, &addr);
         assert_eq!(eng.stall_watches.lock().unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn test_extra_app_dns_ip_cache_and_domain_registration() {
+        let mut cfg = EngineConfig::default();
+        cfg.mode = "online".to_string();
+        cfg.is_public_helper = false;
+        cfg.extra_apps = vec!["code.exe".to_string()];
+        let eng = BrasletEngine::new(cfg, Arc::new(|_| {})).unwrap();
+
+        // DNS A response for a non-bypass domain still caches IP -> host for SYN-stage extra_apps detection
+        eng.prewarm_dns_ips(
+            "marketplace.visualstudio.com",
+            &["150.171.73.16".to_string()],
+        );
+        assert_eq!(
+            eng.lookup_dns_host_for_ip("150.171.73.16").as_deref(),
+            Some("marketplace.visualstudio.com")
+        );
+        // Private IPs are never cached
+        eng.record_dns_ip_host("192.168.0.1", "router.local");
+        assert!(eng.lookup_dns_host_for_ip("192.168.0.1").is_none());
+
+        // Registering domain via extra_apps promotes it to Personal EU TCP bridge (127.64.x.y)
+        assert!(eng.register_extra_app_domain("marketplace.visualstudio.com", Some("code.exe")));
+        assert!(!eng.register_extra_app_domain("marketplace.visualstudio.com", Some("code.exe")));
+        assert!(!eng.register_extra_app_domain("ya.ru", Some("code.exe")));
+        assert!(!eng.register_extra_app_domain("150.171.73.16", Some("code.exe")));
+
+        let qa = build_dns_query(0x5551, "marketplace.visualstudio.com", 1).unwrap();
+        let ra = eng.build_dns_reply_if_boosted(&qa).unwrap();
+        let ip = Ipv4Addr::new(
+            ra[ra.len() - 15],
+            ra[ra.len() - 14],
+            ra[ra.len() - 13],
+            ra[ra.len() - 12],
+        )
+        .to_string();
+        assert!(is_tcp_only_loopback_ip(&ip), "got {}", ip);
+    }
+
+    #[test]
+    fn test_evo_local_tls_proxy_scope_and_agunlocker_route_all_exclusions() {
+        let mut cfg = EngineConfig::default();
+        cfg.mode = "online".to_string();
+        cfg.is_public_helper = false;
+        cfg.route_all_apps = true;
+        cfg.evo_recipes.insert(
+            "youtube".to_string(),
+            "evo1:0300/0300:tls_1w:pos1_sni:0ms:none".to_string(),
+        );
+        cfg.evo_recipes.insert(
+            "discord".to_string(),
+            "evo1:PLAIN".to_string(),
+        );
+        let eng = BrasletEngine::new(cfg, Arc::new(|_| {})).unwrap();
+
+        assert!(eng.evo_plain("discord.com"));
+        assert!(!eng.evo_plain("www.youtube.com"));
+        assert!(!eng.evo_plain("example.com"));
+        // 1) YouTube Evo recipe applies ONLY to YouTube/googlevideo, never to unrelated hosts
+        let plain_ch = &[0u8; 64];
+        assert_eq!(
+            eng.should_route_via_local_tls_proxy("www.youtube.com", plain_ch),
+            Some("evo_tls_recipe")
+        );
+        assert_eq!(
+            eng.should_route_via_local_tls_proxy("rr4---sn-abc.googlevideo.com", plain_ch),
+            Some("evo_tls_recipe")
+        );
+        for host in [
+            "ag-proxy5.nova-app.eu",
+            "ag-proxy12.nova-app.eu",
+            "eu14-aiu.nova-app.eu",
+            "example.com",
+            "github.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "discord.com",
+        ] {
+            assert_eq!(
+                eng.should_route_via_local_tls_proxy(host, plain_ch),
+                None,
+                "{} must NOT inherit youtube Evo recipe",
+                host
+            );
+        }
+
+        // 2) Even with route_all_apps = true, AGUnlocker & Antigravity endpoints never get FakeIP / AAAA drop / DNS hijack
+        for host in [
+            "ag-proxy.nova-app.eu",
+            "ag-proxy11.nova-app.eu",
+            "eu14-aiu.nova-app.eu",
+            "dns-ai.ru",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+            "aisandbox-pa.googleapis.com",
+            "jetski-webchannel-pa.googleapis.com",
+        ] {
+            assert!(!eng.should_use_tcp_only_dns(host), "{} must not get 127.64.x", host);
+            assert!(!eng.should_protect_dns(host), "{} must not be DNS-hijacked", host);
+            for qt in [1u16, 28, 65] {
+                let q = build_dns_query(0x7777, host, qt).unwrap();
+                assert!(
+                    eng.build_dns_reply_if_boosted(&q).is_none(),
+                    "{} qtype {} must pass DNS untouched",
+                    host,
+                    qt
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_excluded_process_quic_drop_fakeip_and_port_pid_cache() {
+        let mut cfg = EngineConfig::default();
+        cfg.mode = "online".to_string();
+        cfg.is_public_helper = false;
+        cfg.extra_apps = vec!["code.exe".to_string()];
+        let eng = BrasletEngine::new(cfg, Arc::new(|_| {})).unwrap();
+
+        let now = Instant::now();
+
+        // 1) DNS boost MUST NOT allocate FakeIP or increment counters when process is excluded
+        let q_disc = build_dns_query(0x8801, "discord.com", 1).unwrap();
+        let q_yt = build_dns_query(0x8802, "www.youtube.com", 1).unwrap();
+        assert_eq!(
+            eng.build_dns_reply_if_boosted_checked(&q_disc, || true),
+            DnsBoostOutcome::ExcludedPass
+        );
+        assert_eq!(
+            eng.build_dns_reply_if_boosted_checked(&q_yt, || true),
+            DnsBoostOutcome::ExcludedPass
+        );
+        assert_eq!(eng.total_dns_a.load(Ordering::Relaxed), 0);
+        assert!(eng.tcp_ip_pool.lock().unwrap().resolve_ip("127.64.0.1").is_none());
+        assert!(eng.quic_ip_pool.lock().unwrap().resolve_ip("127.32.0.1").is_none());
+
+        // Non-boosted domain MUST NOT invoke the excluded-process lookup at all
+        let q_ru = build_dns_query(0x8803, "ya.ru", 1).unwrap();
+        let mut called = false;
+        assert_eq!(
+            eng.build_dns_reply_if_boosted_checked(&q_ru, || {
+                called = true;
+                true
+            }),
+            DnsBoostOutcome::NotBoosted
+        );
+        assert!(!called, "non-boosted DNS must skip port->PID check");
+
+        // Non-excluded process allocates FakeIP normally
+        assert!(matches!(
+            eng.build_dns_reply_if_boosted_checked(&q_disc, || false),
+            DnsBoostOutcome::Reply(_)
+        ));
+        assert_eq!(eng.total_dns_a.load(Ordering::Relaxed), 1);
+
+        // 2) Short-TTL port_pid_cache serves repeated TCP/UDP checks without OS syscalls
+        eng.pid_exe_cache
+            .lock()
+            .unwrap()
+            .insert(99001, ("xray.exe".to_string(), now));
+        eng.pid_exe_cache
+            .lock()
+            .unwrap()
+            .insert(99002, ("code.exe".to_string(), now));
+        eng.port_pid_cache
+            .lock()
+            .unwrap()
+            .insert((6, false, 61001), (99001, now));
+        eng.port_pid_cache
+            .lock()
+            .unwrap()
+            .insert((6, false, 61002), (99002, now));
+        assert!(eng.is_bypass_excluded_tcp_port(61001, false));
+        assert!(!eng.is_bypass_excluded_tcp_port(61002, false));
+        assert_eq!(
+            eng.match_extra_app_for_src_port(61002).as_deref(),
+            Some("code.exe")
+        );
+
+        // 3) Cached QUIC drop MUST check excluded process first and evict stale entry on port reuse
+        let key = (
+            "192.168.0.14".to_string(),
+            61003u16,
+            "142.251.155.4".to_string(),
+            443u16,
+        );
+        eng.local_quic_drop_flows
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (now, 1));
+        eng.port_pid_cache
+            .lock()
+            .unwrap()
+            .insert((17, false, 61003), (99002, now));
+        // Owned by non-excluded process -> cached drop applies
+        assert_eq!(
+            eng.check_cached_local_quic_drop(&key, 61003, false, false),
+            CachedQuicDrop::Drop
+        );
+        // Port reused by excluded process (xray.exe) -> drop is skipped and stale entry evicted!
+        eng.port_pid_cache
+            .lock()
+            .unwrap()
+            .insert((17, false, 61003), (99001, now));
+        assert_eq!(
+            eng.check_cached_local_quic_drop(&key, 61003, false, false),
+            CachedQuicDrop::ExcludedEvicted
+        );
+        assert!(!eng.local_quic_drop_flows.lock().unwrap().contains_key(&key));
     }
 }

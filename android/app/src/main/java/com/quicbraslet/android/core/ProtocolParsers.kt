@@ -1,7 +1,5 @@
 package com.quicbraslet.android.core
 
-import java.security.SecureRandom
-
 data class TlsSniResult(
     val sni: String,
     val sniMidOffset: Int,
@@ -613,8 +611,11 @@ object DnsParser {
 object DiscordVoiceHelper {
     const val DECOY_REPEATS = 6
     const val MAX_TRIGGERS_PER_FLOW = 3
+    const val RETRANSMIT_WINDOW_MS = 8_000L
     const val IDLE_RESET_MS = 30_000L
-    private val rng = SecureRandom()
+    const val VOICE_PIN_MIN_OK_PINGS = 4
+    const val VOICE_PIN_PONG_FRESH_MS = 12_000L
+    const val VOICE_PIN_PING_OVERDUE_MS = 2_000L
 
     fun isVoicePort(port: Int): Boolean =
         port == 3478 ||
@@ -622,38 +623,334 @@ object DiscordVoiceHelper {
             port in 596..599 ||
             port == 1400 ||
             port in 19294..19344 ||
-            port in 50000..50100
+            port in 49152..65535
 
     fun isVoiceOrStunPort(port: Int): Boolean = isVoicePort(port)
 
+    fun isDiscordVoicePort(port: Int): Boolean =
+        port in 19294..19344 || port in 49152..65535
+
     fun isIpDiscoveryPacket(payload: ByteArray, length: Int = payload.size): Boolean {
-        return length == 74 &&
+        return length == 74 && length <= payload.size &&
             payload[0].toInt() == 0x00 && payload[1].toInt() == 0x01 &&
             payload[2].toInt() == 0x00 && payload[3].toInt() == 0x46
     }
 
-    fun isDiscoveryOrStun(payload: ByteArray, length: Int = payload.size): Boolean {
-        if (isIpDiscoveryPacket(payload, length)) {
-            return true
-        }
-        // RFC 5389 / 8489 STUN: top 2 bits == 0b00 and magic cookie 0x2112A442 at bytes 4..7
-        if (length >= 20 &&
-            (payload[0].toInt() and 0xC0) == 0 &&
-            (payload[4].toInt() and 0xFF) == 0x21 && (payload[5].toInt() and 0xFF) == 0x12 &&
-            (payload[6].toInt() and 0xFF) == 0xA4 && (payload[7].toInt() and 0xFF) == 0x42
-        ) {
-            return true
-        }
-        return false
+    fun extractDiscordDiscoverySsrc(payload: ByteArray, length: Int = payload.size): Long? {
+        if (!isIpDiscoveryPacket(payload, length)) return null
+        return ((payload[4].toLong() and 0xFFL) shl 24) or
+            ((payload[5].toLong() and 0xFFL) shl 16) or
+            ((payload[6].toLong() and 0xFFL) shl 8) or
+            (payload[7].toLong() and 0xFFL)
     }
 
-    fun buildDecoyPacket(): ByteArray {
-        val out = ByteArray(1200)
-        rng.nextBytes(out)
-        out[0] = 0xC5.toByte()
-        out[1] = 0x00; out[2] = 0x00; out[3] = 0x00; out[4] = 0x01
-        out[5] = 0x14 // 20B DCID
-        out[26] = 0x00; out[27] = 0x00; out[28] = 0x44; out[29] = 0x9E.toByte()
-        return out
+    fun isDiscordUdpPing(payload: ByteArray, length: Int = payload.size): Boolean {
+        return length == 8 && length <= payload.size &&
+            (payload[0].toInt() and 0xFF) == 0x13 &&
+            (payload[1].toInt() and 0xFF) == 0x37 &&
+            (payload[2].toInt() and 0xFF) == 0xCA &&
+            (payload[3].toInt() and 0xFF) == 0xFE
+    }
+
+    fun isDiscordUdpPong(payload: ByteArray, length: Int = payload.size): Boolean {
+        if (length != 8 || length > payload.size) return false
+        val b0 = payload[0].toInt() and 0xFF
+        val b1 = payload[1].toInt() and 0xFF
+        val b2 = payload[2].toInt() and 0xFF
+        val b3 = payload[3].toInt() and 0xFF
+        return b0 == 0x13 && b1 == 0x37 &&
+            ((b2 == 0xF0 && b3 == 0x0D) || (b2 == 0xCA && b3 == 0xFE))
+    }
+
+    fun isStunPacket(payload: ByteArray, length: Int = payload.size): Boolean {
+        if (length < 20 || length > payload.size) return false
+        if ((payload[0].toInt() and 0xC0) != 0) return false
+        if ((payload[3].toInt() and 3) != 0) return false
+        val msgLen = ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+        if (msgLen != length - 20) return false
+        // RFC 5389 / 8489 STUN magic cookie 0x2112A442 at bytes 4..7
+        return (payload[4].toInt() and 0xFF) == 0x21 &&
+            (payload[5].toInt() and 0xFF) == 0x12 &&
+            (payload[6].toInt() and 0xFF) == 0xA4 &&
+            (payload[7].toInt() and 0xFF) == 0x42
+    }
+
+    fun isDiscoveryOrStun(payload: ByteArray, length: Int = payload.size): Boolean {
+        return isIpDiscoveryPacket(payload, length) || isStunPacket(payload, length)
+    }
+
+    /**
+     * Default UDP fake payload matching bol-van/zapret `--filter-l7=discord,stun --dpi-desync=fake`:
+     * 64 zero bytes (never mimics QUIC Initial 0xC5 00 00 00 01, which TSPU actively blocks).
+     */
+    fun buildDecoyPacket(): ByteArray = ByteArray(64)
+}
+
+/**
+ * Smart retransmit-gated voice bypass (parity with Windows Rust `StunVoiceTracker`):
+ * - First packet of a new flow (or slow STUN keepalive > 8s later) passes clean without fakes.
+ * - If Discord/STUN retransmits within 8s, inject up to 3 decoy bursts, then stay silent during the call.
+ */
+class StunVoiceTracker {
+    private data class FlowKey(val assocId: Long, val dstIp: String, val dstPort: Int)
+    private data class FlowState(var seen: Int, var injected: Int, var lastTsMs: Long)
+
+    private val flows = HashMap<FlowKey, FlowState>()
+    private val seenDstIps = HashSet<String>()
+
+    /** Returns `null` if no decoy should be sent; otherwise `Boolean` indicating first-seen dstIp for logging. */
+    @Synchronized
+    fun shouldInject(
+        assocId: Long,
+        dstIp: String,
+        dstPort: Int,
+        payload: ByteArray,
+        length: Int = payload.size,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean? {
+        val isDisc = DiscordVoiceHelper.isIpDiscoveryPacket(payload, length)
+        if (!isDisc && !DiscordVoiceHelper.isStunPacket(payload, length)) {
+            return null
+        }
+        val key = FlowKey(assocId, dstIp, dstPort)
+        val prev = flows[key]
+        var seen = prev?.seen ?: 0
+        var injected = prev?.injected ?: 0
+        val lastTs = prev?.lastTsMs ?: (nowMs - 120_000L)
+        val elapsed = (nowMs - lastTs).coerceAtLeast(0L)
+        if (elapsed > DiscordVoiceHelper.IDLE_RESET_MS) {
+            seen = 0
+            injected = 0
+        }
+        if (flows.size >= 512 && prev == null) {
+            val cutoff = DiscordVoiceHelper.IDLE_RESET_MS * 2L
+            val it = flows.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs - it.next().value.lastTsMs > cutoff) it.remove()
+            }
+            if (flows.size >= 512) {
+                var oldestKey: FlowKey? = null
+                var oldestTs = Long.MAX_VALUE
+                for ((k, st) in flows) {
+                    if (st.lastTsMs < oldestTs) {
+                        oldestTs = st.lastTsMs
+                        oldestKey = k
+                    }
+                }
+                if (oldestKey != null) flows.remove(oldestKey)
+            }
+        }
+        // First packet of a flow (or slow periodic STUN keepalive > 8s later): pass clean without fakes.
+        if (seen == 0 || (!isDisc && elapsed > DiscordVoiceHelper.RETRANSMIT_WINDOW_MS)) {
+            if (prev != null) {
+                prev.seen = 1
+                prev.injected = 0
+                prev.lastTsMs = nowMs
+            } else {
+                flows[key] = FlowState(1, 0, nowMs)
+            }
+            return null
+        }
+        if (injected >= DiscordVoiceHelper.MAX_TRIGGERS_PER_FLOW) {
+            if (prev != null) {
+                prev.seen = seen + 1
+                prev.injected = injected
+                prev.lastTsMs = nowMs
+            } else {
+                flows[key] = FlowState(seen + 1, injected, nowMs)
+            }
+            return null
+        }
+        if (prev != null) {
+            prev.seen = seen + 1
+            prev.injected = injected + 1
+            prev.lastTsMs = nowMs
+        } else {
+            flows[key] = FlowState(seen + 1, injected + 1, nowMs)
+        }
+        val newlySeen = if (seenDstIps.size < 1024) seenDstIps.add(dstIp) else false
+        return newlySeen
+    }
+
+    @Synchronized
+    fun clear() {
+        flows.clear()
+        seenDstIps.clear()
+    }
+}
+
+sealed class VoiceEchoAction {
+    object Pass : VoiceEchoAction()
+    data class DropRedundantRotate(val activeAssocId: Long, val logOnce: Boolean) : VoiceEchoAction()
+}
+
+/**
+ * Prevents Discord's blind 60-second UDP socket rotation from abandoning a proven-healthy
+ * UDP association on TSPU-filtered Cloudflare voice servers (104.29.x.x:193xx).
+ * Mirrors Windows Rust `VoiceSocketGuard`: watches only 8-byte 0x1337CAFE pings/pongs
+ * and 74-byte IP Discovery echo packets; never touches SRTP media and unpins immediately on stall or new call.
+ */
+class VoiceSocketGuard {
+    private data class EndpointKey(val dstIp: String, val dstPort: Int)
+    private data class EndpointState(
+        var activeAssocId: Long? = null,
+        var activeSsrc: Long? = null,
+        var consecutiveOk: Int = 0,
+        var lastPongMs: Long? = null,
+        var lastPingSeq: Int? = null,
+        var lastPingAssocId: Long? = null,
+        var unansweredPingSinceMs: Long? = null,
+        var pinnedLoggedAssocId: Long? = null,
+        var lastActivityMs: Long = 0L,
+    )
+
+    private val endpoints = HashMap<EndpointKey, EndpointState>()
+
+    private fun readSeq(payload: ByteArray): Int =
+        ((payload[4].toInt() and 0xFF) shl 24) or
+            ((payload[5].toInt() and 0xFF) shl 16) or
+            ((payload[6].toInt() and 0xFF) shl 8) or
+            (payload[7].toInt() and 0xFF)
+
+    private fun prune(key: EndpointKey, nowMs: Long) {
+        if (endpoints.size >= 128 && !endpoints.containsKey(key)) {
+            val it = endpoints.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs - it.next().value.lastActivityMs >= 300_000L) it.remove()
+            }
+            if (endpoints.size >= 128) {
+                var oldestKey: EndpointKey? = null
+                var oldestTs = Long.MAX_VALUE
+                for ((k, st) in endpoints) {
+                    if (st.lastActivityMs < oldestTs) {
+                        oldestTs = st.lastActivityMs
+                        oldestKey = k
+                    }
+                }
+                if (oldestKey != null) endpoints.remove(oldestKey)
+            }
+        }
+    }
+
+    @Synchronized
+    fun onOutboundPing(
+        assocId: Long,
+        dstIp: String,
+        dstPort: Int,
+        payload: ByteArray,
+        length: Int = payload.size,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!DiscordVoiceHelper.isDiscordVoicePort(dstPort) || !DiscordVoiceHelper.isDiscordUdpPing(payload, length)) {
+            return false
+        }
+        val key = EndpointKey(dstIp, dstPort)
+        prune(key, nowMs)
+        val seq = readSeq(payload)
+        val st = endpoints.getOrPut(key) { EndpointState(lastActivityMs = nowMs) }
+        if (st.lastPingAssocId == assocId && st.lastPingSeq == seq) {
+            return false // duplicate outbound packet
+        }
+        val lastPong = st.lastPongMs
+        if (st.unansweredPingSinceMs != null ||
+            st.lastPingAssocId != assocId ||
+            (lastPong != null && (nowMs - lastPong) > DiscordVoiceHelper.VOICE_PIN_PONG_FRESH_MS)
+        ) {
+            st.consecutiveOk = 0
+            st.pinnedLoggedAssocId = null
+        }
+        st.unansweredPingSinceMs = nowMs
+        st.lastPingAssocId = assocId
+        st.lastPingSeq = seq
+        st.lastActivityMs = nowMs
+        return true
+    }
+
+    @Synchronized
+    fun onInboundPong(
+        serverIp: String,
+        serverPort: Int,
+        assocId: Long,
+        payload: ByteArray,
+        length: Int = payload.size,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!DiscordVoiceHelper.isDiscordVoicePort(serverPort) || !DiscordVoiceHelper.isDiscordUdpPong(payload, length)) {
+            return false
+        }
+        val st = endpoints[EndpointKey(serverIp, serverPort)] ?: return false
+        val seq = readSeq(payload)
+        if (st.lastPingAssocId != assocId || st.lastPingSeq != seq) {
+            return false
+        }
+        // Consume matching ping once; late or duplicate replies cannot restore streak.
+        val sentAt = st.unansweredPingSinceMs ?: return false
+        st.unansweredPingSinceMs = null
+        if (nowMs - sentAt > DiscordVoiceHelper.VOICE_PIN_PING_OVERDUE_MS) {
+            st.consecutiveOk = 0
+            st.pinnedLoggedAssocId = null
+            return false
+        }
+        if (st.activeAssocId == assocId) {
+            st.consecutiveOk = (st.consecutiveOk + 1).coerceAtMost(Int.MAX_VALUE - 1)
+        } else {
+            st.activeAssocId = assocId
+            st.consecutiveOk = 1
+            st.pinnedLoggedAssocId = null
+        }
+        st.lastPongMs = nowMs
+        st.lastActivityMs = nowMs
+        return true
+    }
+
+    @Synchronized
+    fun onOutboundEcho(
+        assocId: Long,
+        dstIp: String,
+        dstPort: Int,
+        payload: ByteArray,
+        length: Int = payload.size,
+        nowMs: Long = System.currentTimeMillis(),
+        isAssocAlive: (Long) -> Boolean,
+    ): VoiceEchoAction {
+        if (!DiscordVoiceHelper.isDiscordVoicePort(dstPort)) return VoiceEchoAction.Pass
+        val ssrc = DiscordVoiceHelper.extractDiscordDiscoverySsrc(payload, length) ?: return VoiceEchoAction.Pass
+        val key = EndpointKey(dstIp, dstPort)
+        prune(key, nowMs)
+        val st = endpoints.getOrPut(key) { EndpointState(lastActivityMs = nowMs) }
+
+        val prevSsrc = st.activeSsrc
+        if (prevSsrc != null && prevSsrc != ssrc) {
+            endpoints[key] = EndpointState(activeSsrc = ssrc, lastActivityMs = nowMs)
+            return VoiceEchoAction.Pass
+        }
+
+        val activeId = st.activeAssocId
+        if (activeId != null && activeId != assocId) {
+            val lastPong = st.lastPongMs
+            val pongFresh = lastPong != null && (nowMs - lastPong) <= DiscordVoiceHelper.VOICE_PIN_PONG_FRESH_MS
+            val unanswered = st.unansweredPingSinceMs
+            val noOverduePing = unanswered == null || (nowMs - unanswered) <= DiscordVoiceHelper.VOICE_PIN_PING_OVERDUE_MS
+            if (st.consecutiveOk >= DiscordVoiceHelper.VOICE_PIN_MIN_OK_PINGS &&
+                pongFresh &&
+                noOverduePing &&
+                isAssocAlive(activeId)
+            ) {
+                if (st.activeSsrc == null) st.activeSsrc = ssrc
+                val logOnce = st.pinnedLoggedAssocId != activeId
+                st.pinnedLoggedAssocId = activeId
+                st.lastActivityMs = nowMs
+                return VoiceEchoAction.DropRedundantRotate(activeId, logOnce)
+            }
+        }
+
+        st.activeSsrc = ssrc
+        st.lastActivityMs = nowMs
+        return VoiceEchoAction.Pass
+    }
+
+    @Synchronized
+    fun clear() {
+        endpoints.clear()
     }
 }

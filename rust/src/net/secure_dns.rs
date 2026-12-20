@@ -240,11 +240,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplitClientHelloStream<S> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DnsAnswer {
+    Addresses(Vec<String>),
+    Negative(NegativeAnswer),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NegativeAnswer {
+    NoData,
+    NxDomain,
+}
+
 pub struct SecureDnsResolver {
     exclusions: PortExclusions,
     tls_connector: TlsConnector,
     cache: Mutex<HashMap<String, (Vec<String>, Instant)>>,
-    neg_cache: Mutex<HashMap<String, Instant>>,
+    neg_cache: Mutex<HashMap<String, (NegativeAnswer, Instant)>>,
     in_flight: Mutex<HashSet<String>>,
     preferred_idx: AtomicUsize,
     poisoned_until: Mutex<Option<Instant>>,
@@ -313,7 +325,13 @@ impl SecureDnsResolver {
         let h = h.trim_end_matches('.').to_string();
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&h) {
-            cache.clear();
+            if let Some(key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.1)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&key);
+            }
         }
         cache.insert(
             h,
@@ -329,16 +347,30 @@ impl SecureDnsResolver {
         host: &str,
         relay_eu: Option<Arc<TokenRelayClient>>,
     ) -> (Option<Vec<String>>, Option<&'static str>) {
-        let h = host.trim().to_ascii_lowercase();
-        let h = h.trim_end_matches('.').to_string();
+        let (answer, via) = self.resolve_answer(host, relay_eu).await;
+        (
+            answer.map(|a| match a {
+                DnsAnswer::Addresses(ips) => ips,
+                DnsAnswer::Negative(_) => Vec::new(),
+            }),
+            via,
+        )
+    }
+
+    pub(crate) async fn resolve_answer(
+        &self,
+        host: &str,
+        relay_eu: Option<Arc<TokenRelayClient>>,
+    ) -> (Option<DnsAnswer>, Option<&'static str>) {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if h.is_empty() || !h.contains('.') {
-            return (Some(Vec::new()), None);
+            return (Some(DnsAnswer::Negative(NegativeAnswer::NoData)), None);
         }
         if let Some(cached) = self.cached_ips(&h) {
-            return (Some(cached), Some("cache"));
+            return (Some(DnsAnswer::Addresses(cached)), Some("cache"));
         }
-        if self.is_negative_cached(&h) {
-            return (Some(Vec::new()), Some("neg-cache"));
+        if let Some(kind) = self.negative_cached(&h) {
+            return (Some(DnsAnswer::Negative(kind)), Some("neg-cache"));
         }
 
         // Deduplicate concurrent lookups for the same hostname (simple poll, no lost-wakeup races)
@@ -356,10 +388,10 @@ impl SecureDnsResolver {
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 if let Some(cached) = self.cached_ips(&h) {
-                    return (Some(cached), Some("cache"));
+                    return (Some(DnsAnswer::Addresses(cached)), Some("cache"));
                 }
-                if self.is_negative_cached(&h) {
-                    return (Some(Vec::new()), Some("neg-cache"));
+                if let Some(kind) = self.negative_cached(&h) {
+                    return (Some(DnsAnswer::Negative(kind)), Some("neg-cache"));
                 }
                 if !self.in_flight.lock().unwrap().contains(&h) {
                     break;
@@ -368,8 +400,7 @@ impl SecureDnsResolver {
             return (None, None);
         }
 
-        let mut resolved: Option<Vec<String>> = None;
-        let mut negative = false;
+        let mut resolved = None;
         let mut winner_lbl: Option<&'static str> = None;
 
         if let Some(query) = build_simple_a_query(&h, 0x4251) {
@@ -388,17 +419,12 @@ impl SecureDnsResolver {
                 };
                 self.preferred_idx.store(idx, Ordering::Relaxed);
                 winner_lbl = Some(ep.label);
-                if ips.is_empty() {
-                    // NXDOMAIN / NODATA from an encrypted resolver: stop instead of hammering every endpoint
-                    negative = true;
-                } else {
-                    resolved = Some(ips);
-                }
+                resolved = Some(ips);
                 break;
             }
         }
 
-        if resolved.is_none() && !negative {
+        if resolved.is_none() {
             if let Some(relay) = relay_eu {
                 let h_clone = h.clone();
                 if let Ok(Some(ip)) = tokio::task::spawn_blocking(move || {
@@ -407,41 +433,43 @@ impl SecureDnsResolver {
                 .await
                 {
                     if ip.parse::<Ipv4Addr>().is_ok_and(is_public_unicast_ipv4) {
-                        resolved = Some(vec![ip]);
+                        resolved = Some(DnsAnswer::Addresses(vec![ip]));
                         winner_lbl = Some("helper");
                     }
                 }
             }
         }
 
-        if let Some(ref ips) = resolved {
-            self.put_cache(&h, ips);
-        } else if negative {
-            self.put_negative(&h);
-            resolved = Some(Vec::new());
+        match &resolved {
+            Some(DnsAnswer::Addresses(ips)) => self.put_cache(&h, ips),
+            Some(DnsAnswer::Negative(kind)) => self.put_negative(&h, *kind),
+            None => {}
         }
-
         self.in_flight.lock().unwrap().remove(&h);
         (resolved, winner_lbl)
     }
 
-    fn is_negative_cached(&self, h: &str) -> bool {
+    fn negative_cached(&self, h: &str) -> Option<NegativeAnswer> {
         let mut neg = self.neg_cache.lock().unwrap();
-        if let Some(&until) = neg.get(h) {
-            if Instant::now() < until {
-                return true;
-            }
-            neg.remove(h);
+        let &(kind, until) = neg.get(h)?;
+        if Instant::now() < until {
+            return Some(kind);
         }
-        false
+        neg.remove(h);
+        None
     }
 
-    fn put_negative(&self, h: &str) {
+    fn put_negative(&self, h: &str, kind: NegativeAnswer) {
         let mut neg = self.neg_cache.lock().unwrap();
-        if neg.len() >= MAX_CACHE_ENTRIES {
-            neg.clear();
+        if neg.len() >= MAX_CACHE_ENTRIES && !neg.contains_key(h) {
+            if let Some(key) = neg.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone()) {
+                neg.remove(&key);
+            }
         }
-        neg.insert(h.to_string(), Instant::now() + Duration::from_secs(60));
+        neg.insert(
+            h.to_string(),
+            (kind, Instant::now() + Duration::from_secs(60)),
+        );
     }
 
     async fn connect_tcp_excluded(
@@ -464,7 +492,7 @@ impl SecureDnsResolver {
         Some((stream, guard))
     }
 
-    async fn query_dot(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<Vec<String>> {
+    async fn query_dot(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<DnsAnswer> {
         let Some((tcp, _guard)) = self
             .connect_tcp_excluded(ep.ip, ep.port, Duration::from_millis(1500))
             .await
@@ -476,7 +504,8 @@ impl SecureDnsResolver {
         };
         let Ok(Ok(mut tls)) = tokio::time::timeout(
             Duration::from_millis(1500),
-            self.tls_connector.connect(sni, SplitClientHelloStream::new(tcp)),
+            self.tls_connector
+                .connect(sni, SplitClientHelloStream::new(tcp)),
         )
         .await
         else {
@@ -519,10 +548,10 @@ impl SecureDnsResolver {
         {
             return None;
         }
-        extract_public_a_ips(&resp)
+        extract_public_a_ips(query, &resp)
     }
 
-    async fn query_tcp53(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<Vec<String>> {
+    async fn query_tcp53(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<DnsAnswer> {
         let Some((mut tcp, _guard)) = self
             .connect_tcp_excluded(ep.ip, ep.port, Duration::from_millis(1400))
             .await
@@ -562,10 +591,10 @@ impl SecureDnsResolver {
         {
             return None;
         }
-        extract_public_a_ips(&resp)
+        extract_public_a_ips(query, &resp)
     }
 
-    async fn query_doh(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<Vec<String>> {
+    async fn query_doh(&self, ep: SecureDnsEndpoint, query: &[u8]) -> Option<DnsAnswer> {
         let Some((tcp, _guard)) = self
             .connect_tcp_excluded(ep.ip, ep.port, Duration::from_millis(1800))
             .await
@@ -577,7 +606,8 @@ impl SecureDnsResolver {
         };
         let Ok(Ok(mut tls)) = tokio::time::timeout(
             Duration::from_millis(1800),
-            self.tls_connector.connect(sni, SplitClientHelloStream::new(tcp)),
+            self.tls_connector
+                .connect(sni, SplitClientHelloStream::new(tcp)),
         )
         .await
         else {
@@ -610,12 +640,11 @@ impl SecureDnsResolver {
         let mut is_chunked = false;
 
         while buf.len() < 8192 {
-            let n = match tokio::time::timeout(Duration::from_millis(1800), tls.read(&mut tmp))
-                .await
-            {
-                Ok(Ok(n)) if n > 0 => n,
-                _ => break,
-            };
+            let n =
+                match tokio::time::timeout(Duration::from_millis(1800), tls.read(&mut tmp)).await {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => break,
+                };
             buf.extend_from_slice(&tmp[..n]);
             if hdr_end.is_none() {
                 if let Some(pos) = find_crlf_crlf(&buf) {
@@ -667,7 +696,7 @@ impl SecureDnsResolver {
         if body.len() < 12 {
             return None;
         }
-        extract_public_a_ips(&body)
+        extract_public_a_ips(query, &body)
     }
 }
 
@@ -698,14 +727,21 @@ pub fn build_simple_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// None = server/transport failure (try next endpoint), Some(empty) = authoritative NXDOMAIN/NODATA.
-fn extract_public_a_ips(resp: &[u8]) -> Option<Vec<String>> {
-    let (_txid, rcode, _qname, _qtype, all_ips) = parse_dns_response_info(resp)?;
+/// Reject unrelated or truncated replies; cache only explicit DNS outcomes.
+fn extract_public_a_ips(query: &[u8], resp: &[u8]) -> Option<DnsAnswer> {
+    let (id, host, _, _, _, _) = super::windivert::parse_dns_question(query)?;
+    let (txid, rcode, qname, qtype, all_ips) = parse_dns_response_info(resp)?;
+    if txid != id || qname != host || qtype != 1 || resp[2] & 2 != 0 {
+        return None;
+    }
     if rcode == 3 {
-        return Some(Vec::new());
+        return Some(DnsAnswer::Negative(NegativeAnswer::NxDomain));
     }
     if rcode != 0 {
         return None;
+    }
+    if all_ips.is_empty() {
+        return Some(DnsAnswer::Negative(NegativeAnswer::NoData));
     }
     let mut out = Vec::new();
     for ip in all_ips {
@@ -713,7 +749,7 @@ fn extract_public_a_ips(resp: &[u8]) -> Option<Vec<String>> {
             out.push(ip);
         }
     }
-    Some(out)
+    (!out.is_empty()).then_some(DnsAnswer::Addresses(out))
 }
 
 fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
@@ -759,6 +795,7 @@ mod tests {
     #[test]
     fn test_secure_dns_query_and_poisoning_detection() {
         let q = build_simple_a_query("www.youtube.com", 0x1A2B).unwrap();
+        let query = &q[..];
         let (txid, qname, qtype, qclass, q_end, _ar) = parse_dns_question(&q).unwrap();
         assert_eq!(txid, [0x1A, 0x2B]);
         assert_eq!(qname, "www.youtube.com");
@@ -775,8 +812,11 @@ mod tests {
         .unwrap();
         assert!(is_clean_dns_a_response(&clean));
         assert_eq!(
-            extract_public_a_ips(&clean),
-            Some(vec!["142.250.74.110".to_string(), "142.251.1.190".to_string()])
+            extract_public_a_ips(query, &clean),
+            Some(DnsAnswer::Addresses(vec![
+                "142.250.74.110".to_string(),
+                "142.251.1.190".to_string()
+            ]))
         );
 
         let spoof_127 =
@@ -800,11 +840,20 @@ mod tests {
         assert_eq!(r_qtype, 1);
         assert!(r_ips.is_empty());
         // NXDOMAIN from an encrypted resolver is an authoritative negative, SERVFAIL is a failure
-        assert_eq!(extract_public_a_ips(&nx), Some(Vec::new()));
+        assert_eq!(
+            extract_public_a_ips(query, &nx),
+            Some(DnsAnswer::Negative(NegativeAnswer::NxDomain))
+        );
         let mut servfail = empty_noerr.clone();
         servfail[3] = (servfail[3] & 0xF0) | 2;
-        assert_eq!(extract_public_a_ips(&servfail), None);
-        assert_eq!(extract_public_a_ips(&empty_noerr), Some(Vec::new()));
+        assert_eq!(extract_public_a_ips(query, &servfail), None);
+        assert_eq!(
+            extract_public_a_ips(query, &empty_noerr),
+            Some(DnsAnswer::Negative(NegativeAnswer::NoData))
+        );
+        let wrong = build_simple_a_query("other.example", 0x1A2B).unwrap();
+        assert_eq!(extract_public_a_ips(&wrong, &clean), None);
+        assert_eq!(extract_public_a_ips(query, &spoof_priv), None);
 
         let chunked = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(chunked).unwrap(), b"Wikipedia");
@@ -813,6 +862,16 @@ mod tests {
     #[test]
     fn test_secure_dns_cache_and_poisoned_flag() {
         let resolver = SecureDnsResolver::new(PortExclusions::new());
+        resolver.put_negative("nx.test", NegativeAnswer::NxDomain);
+        resolver.put_negative("empty.test", NegativeAnswer::NoData);
+        assert_eq!(
+            resolver.negative_cached("nx.test"),
+            Some(NegativeAnswer::NxDomain)
+        );
+        assert_eq!(
+            resolver.negative_cached("empty.test"),
+            Some(NegativeAnswer::NoData)
+        );
         assert!(!resolver.is_poisoned());
         assert!(resolver.mark_poisoned());
         assert!(!resolver.mark_poisoned()); // second call returns false (log once)

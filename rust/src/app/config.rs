@@ -105,7 +105,7 @@ pub struct ServerProfile {
     pub server_spki_pin: String,
     #[serde(default = "default_false")]
     pub builtin: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub route_all_apps: bool,
     #[serde(default = "default_true")]
     pub enable_chatgpt: bool,
@@ -123,6 +123,8 @@ pub struct ServerProfile {
     pub enable_supercell: bool,
     #[serde(default)]
     pub extra_tcp_domains: Vec<String>,
+    #[serde(default)]
+    pub extra_apps: Vec<String>,
 }
 
 impl Default for ServerProfile {
@@ -136,7 +138,7 @@ impl Default for ServerProfile {
             use_tls: true,
             server_spki_pin: String::new(),
             builtin: false,
-            route_all_apps: true,
+            route_all_apps: false,
             enable_chatgpt: true,
             enable_claude: true,
             enable_instagram: true,
@@ -145,6 +147,7 @@ impl Default for ServerProfile {
             enable_books_forums: true,
             enable_supercell: true,
             extra_tcp_domains: Vec::new(),
+            extra_apps: Vec::new(),
         }
     }
 }
@@ -235,6 +238,7 @@ pub fn make_builtin_eu_profile() -> ServerProfile {
         enable_books_forums: true,
         enable_supercell: false,
         extra_tcp_domains: Vec::new(),
+        extra_apps: Vec::new(),
     }
 }
 
@@ -268,6 +272,8 @@ pub struct AppConfig {
     pub enable_supercell: bool,
     #[serde(default)]
     pub extra_tcp_domains: Vec<String>,
+    #[serde(default)]
+    pub extra_apps: Vec<String>,
     #[serde(default = "default_false")]
     pub route_all_apps: bool,
     #[serde(default = "default_theme_dark")]
@@ -329,6 +335,7 @@ impl Default for AppConfig {
             enable_books_forums: true,
             enable_supercell: false,
             extra_tcp_domains: Vec::new(),
+            extra_apps: Vec::new(),
             route_all_apps: false,
             theme: "dark".to_string(),
             config_version: CONFIG_VERSION,
@@ -424,6 +431,7 @@ impl AppConfig {
                     .map(|d| d.trim().to_ascii_lowercase())
                     .filter(|d| !d.is_empty())
                     .collect(),
+                extra_apps: normalize_custom_apps(&p.extra_apps),
             });
         }
 
@@ -445,7 +453,7 @@ impl AppConfig {
                     use_tls: self.use_tls,
                     server_spki_pin: self.server_spki_pin.trim().to_string(),
                     builtin: false,
-                    route_all_apps: if has_extra { self.route_all_apps } else { true },
+                    route_all_apps: self.route_all_apps,
                     enable_chatgpt: self.enable_chatgpt,
                     enable_claude: self.enable_claude,
                     enable_instagram: self.enable_instagram,
@@ -459,6 +467,7 @@ impl AppConfig {
                         .map(|d| d.trim().to_ascii_lowercase())
                         .filter(|d| !d.is_empty())
                         .collect(),
+                    extra_apps: normalize_custom_apps(&self.extra_apps),
                 });
                 if self.active_profile_id == BUILTIN_EU_PROFILE_ID {
                     self.active_profile_id = custom_id;
@@ -510,6 +519,7 @@ impl AppConfig {
             self.enable_books_forums = true;
             self.enable_supercell = false;
             self.extra_tcp_domains.clear();
+            self.extra_apps.clear();
         } else {
             self.route_all_apps = p.route_all_apps;
             self.enable_chatgpt = p.enable_chatgpt;
@@ -520,6 +530,7 @@ impl AppConfig {
             self.enable_books_forums = p.enable_books_forums;
             self.enable_supercell = p.enable_supercell;
             self.extra_tcp_domains = p.extra_tcp_domains;
+            self.extra_apps = p.extra_apps;
         }
     }
 
@@ -564,6 +575,7 @@ impl AppConfig {
                 .map(|d| d.trim().to_ascii_lowercase())
                 .filter(|d| !d.is_empty())
                 .collect(),
+            extra_apps: normalize_custom_apps(&profile.extra_apps),
         };
         if let Some(pos) = self.profiles.iter().position(|p| p.id == pid) {
             self.profiles[pos] = clean.clone();
@@ -610,6 +622,9 @@ impl AppConfig {
                     .map(|d| d.trim().to_ascii_lowercase())
                     .filter(|d| !d.is_empty())
                     .collect();
+            }
+            if let Some(ref apps) = patch.extra_apps {
+                p.extra_apps = normalize_custom_apps(apps);
             }
         }
         self.sync_active_fields();
@@ -773,6 +788,7 @@ impl AppConfig {
             route_all_apps: self.route_all_apps,
             is_public_helper: self.is_using_public_helper(),
             active_tcp_domains: self.active_tcp_bridge_domains(),
+            extra_apps: self.extra_apps.clone(),
             public_ai_domains: self.active_public_ai_domains(),
             enable_telegram: self.enable_telegram,
             enable_supercell: self.enable_supercell,
@@ -795,6 +811,7 @@ pub struct ServicesPatch {
     pub enable_books_forums: Option<bool>,
     pub enable_supercell: Option<bool>,
     pub extra_tcp_domains: Option<Vec<String>>,
+    pub extra_apps: Option<Vec<String>>,
 }
 
 pub fn is_valid_domain_label(host: &str) -> bool {
@@ -823,12 +840,39 @@ pub fn is_valid_domain_label(host: &str) -> bool {
     true
 }
 
+pub fn normalize_custom_apps(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let trimmed = item.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(trimmed)
+            .trim()
+            .to_ascii_lowercase();
+        if base.is_empty() || base.len() > 128 {
+            continue;
+        }
+        if base.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+            continue;
+        }
+        if seen.insert(base.clone()) {
+            out.push(base);
+        }
+    }
+    out
+}
+
 pub fn normalize_custom_domains(raw: &str) -> (Vec<String>, Vec<String>) {
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
     let mut seen = HashSet::new();
 
-    for chunk in raw.split([',', ';', '\n']) {
+    for chunk in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let mut item = chunk.trim().to_ascii_lowercase();
         if item.is_empty() {
             continue;
@@ -838,6 +882,11 @@ pub fn normalize_custom_domains(raw: &str) -> (Vec<String>, Vec<String>) {
         }
         if let Some((head, _)) = item.split_once('/') {
             item = head.to_string();
+        }
+        if let Some((head, port)) = item.rsplit_once(':') {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                item = head.to_string();
+            }
         }
         item = item.trim().trim_matches('.').to_string();
         if let Some(stripped) = item.strip_prefix("*.") {
@@ -894,8 +943,8 @@ pub fn build_profile_uri(profile: &ServerProfile) -> Result<String, String> {
                 }
             }
         }
-        if !profile.route_all_apps {
-            qp.append_pair("all", "0");
+        if profile.route_all_apps {
+            qp.append_pair("all", "1");
         }
     }
     Ok(url.to_string())
@@ -929,7 +978,7 @@ pub fn parse_profile_uri(raw: &str) -> Result<ServerProfile, String> {
     let mut tls_raw = "1".to_string();
     let mut pin = String::new();
     let mut msk = String::new();
-    let mut all_raw = "1".to_string();
+    let mut all_raw = "0".to_string();
 
     for (k, v) in parsed.query_pairs() {
         let val = v.trim();
@@ -985,7 +1034,7 @@ pub fn parse_profile_uri(raw: &str) -> Result<ServerProfile, String> {
     } else {
         !matches!(tls_raw.as_str(), "0" | "false" | "no" | "off")
     };
-    let route_all = !matches!(all_raw.as_str(), "0" | "false" | "no" | "off");
+    let route_all = matches!(all_raw.as_str(), "1" | "true" | "yes" | "on");
     Ok(ServerProfile {
         id: format!("srv_{}", short_uuid()),
         name: if name.is_empty() { ep.0.clone() } else { name },
@@ -1004,6 +1053,7 @@ pub fn parse_profile_uri(raw: &str) -> Result<ServerProfile, String> {
         enable_books_forums: true,
         enable_supercell: true,
         extra_tcp_domains: Vec::new(),
+        extra_apps: Vec::new(),
     })
 }
 
@@ -1120,7 +1170,7 @@ pub fn parse_config_value(val: &Value) -> Result<(AppConfig, bool), String> {
                 use_tls: json_bool(pobj.get("use_tls"), true),
                 server_spki_pin: json_str(pobj.get("server_spki_pin"), "").trim().to_string(),
                 builtin: false,
-                route_all_apps: json_bool(pobj.get("route_all_apps"), true),
+                route_all_apps: json_bool(pobj.get("route_all_apps"), false),
                 enable_chatgpt: json_bool(pobj.get("enable_chatgpt"), legacy_chatgpt),
                 enable_claude: json_bool(pobj.get("enable_claude"), legacy_claude),
                 enable_instagram: json_bool(pobj.get("enable_instagram"), legacy_ig),
@@ -1129,6 +1179,17 @@ pub fn parse_config_value(val: &Value) -> Result<(AppConfig, bool), String> {
                 enable_books_forums: json_bool(pobj.get("enable_books_forums"), legacy_books),
                 enable_supercell: json_bool(pobj.get("enable_supercell"), true),
                 extra_tcp_domains: p_extra,
+                extra_apps: pobj
+                    .get("extra_apps")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        let raw: Vec<String> = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect();
+                        normalize_custom_apps(&raw)
+                    })
+                    .unwrap_or_default(),
             });
         }
         let cand_id = json_str(obj.get("active_profile_id"), BUILTIN_EU_PROFILE_ID)
@@ -1158,7 +1219,7 @@ pub fn parse_config_value(val: &Value) -> Result<(AppConfig, bool), String> {
                 use_tls: saved_tls,
                 server_spki_pin: saved_pin,
                 builtin: false,
-                route_all_apps: json_bool(obj.get("route_all_apps"), true),
+                route_all_apps: json_bool(obj.get("route_all_apps"), false),
                 enable_chatgpt: legacy_chatgpt,
                 enable_claude: legacy_claude,
                 enable_instagram: legacy_ig,
@@ -1167,6 +1228,7 @@ pub fn parse_config_value(val: &Value) -> Result<(AppConfig, bool), String> {
                 enable_books_forums: legacy_books,
                 enable_supercell: legacy_supercell,
                 extra_tcp_domains: extra.clone(),
+                extra_apps: Vec::new(),
             };
             active_id = migrated.id.clone();
             profiles.push(migrated);
@@ -1200,6 +1262,7 @@ pub fn parse_config_value(val: &Value) -> Result<(AppConfig, bool), String> {
         enable_books_forums: legacy_books,
         enable_supercell: legacy_supercell,
         extra_tcp_domains: extra,
+        extra_apps: Vec::new(),
         route_all_apps: false,
         theme,
         config_version: CONFIG_VERSION,
@@ -1470,5 +1533,22 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.services_summary_text().contains("фиксированный список"));
         assert_eq!(cfg.enabled_service_count(), 6);
+    }
+
+    #[test]
+    fn test_normalize_custom_domains_and_apps() {
+        let (valid, invalid) = normalize_custom_domains(
+            "example.org, https://News.Example.ORG:443/path  *.sub.site.io\nfoo.bar;bad_domain",
+        );
+        assert_eq!(valid, vec!["example.org", "news.example.org", "sub.site.io", "foo.bar"]);
+        assert_eq!(invalid, vec!["bad_domain"]);
+
+        let apps = normalize_custom_apps(&[
+            "C:\\Program Files\\Discord\\Discord.exe".to_string(),
+            "discord.exe".to_string(),
+            "  /opt/Spotify.exe  ".to_string(),
+            "bad:name.exe".to_string(),
+        ]);
+        assert_eq!(apps, vec!["discord.exe", "spotify.exe"]);
     }
 }

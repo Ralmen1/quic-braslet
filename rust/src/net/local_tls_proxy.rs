@@ -4,11 +4,9 @@ use tokio::net::TcpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
-use super::evo_engine::{parse_evo_code, transform_client_hello_chunks, StrategyGenome};
-use super::quic_core::transform_client_hello_split;
+use super::evo_engine::{recipe_for_host, HelloPlan, StrategyGenome};
 use super::relay_client::{pipe_full_duplex_with_stall_break, read_tls_client_hello_and_sni};
 use super::types::{safe_log, PortExclusions, LOCAL_TLS_PROXY_PORT};
 
@@ -253,66 +251,13 @@ impl LocalTlsProxy {
         }
     }
 
-    fn select_split_payload(&self, sni: &str, raw_ch: &[u8]) -> (Vec<Vec<u8>>, &'static str) {
-        let fails = self
-            .domain_fail_counts
-            .lock()
-            .unwrap()
-            .get(sni)
-            .copied()
-            .unwrap_or(0);
-
-        if fails == 0 {
-            if let Some(g) = self.lookup_evo_recipe(sni) {
-                if g.split_mode != "plain" {
-                    return (
-                        transform_client_hello_chunks(raw_ch, sni, &g),
-                        "EVO_RECIPE",
-                    );
-                }
-            }
-            return (
-                vec![transform_client_hello_split(raw_ch, 0x0300, 0x0304, true)],
-                "SPLIT_0300_0304",
-            );
-        }
-        if fails == 1 {
-            return (
-                vec![transform_client_hello_split(raw_ch, 0x0300, 0x0300, true)],
-                "SPLIT_0300_0300",
-            );
-        }
-        let shred = StrategyGenome {
-            ver1: 0x0300,
-            ver2: 0x0304,
-            split_mode: "tls_shred2".to_string(),
-            cut_mode: "sni_mid".to_string(),
-            delay_ms: 0,
-            extra: "none".to_string(),
-        };
-        (transform_client_hello_chunks(raw_ch, sni, &shred), "TLS_SHRED2")
+    fn select_split_payload(&self, sni: &str, raw_ch: &[u8]) -> HelloPlan {
+        let fails = self.domain_fail_counts.lock().unwrap().get(sni).copied().unwrap_or(0);
+        HelloPlan::select(raw_ch, sni, fails, || self.lookup_evo_recipe(sni))
     }
 
     fn lookup_evo_recipe(&self, host: &str) -> Option<StrategyGenome> {
-        let recipes = self.evo_recipes.lock().unwrap();
-        let h = host.to_ascii_lowercase();
-        let fam = if h.contains("instagram") || h.contains("fbcdn") || h.contains("facebook") {
-            "meta"
-        } else if h.contains("discord") {
-            "discord"
-        } else if h.contains("rutracker") || h.contains("cloudflare") {
-            "ech"
-        } else {
-            "youtube"
-        };
-        for (k, v) in recipes.iter() {
-            if k == fam || k.ends_with(&format!(":{}", fam)) {
-                if let Ok(g) = parse_evo_code(v) {
-                    return Some(g);
-                }
-            }
-        }
-        None
+        recipe_for_host(&self.evo_recipes.lock().unwrap(), host)
     }
 
     async fn connect_upstream_excluded(
@@ -358,7 +303,8 @@ impl LocalTlsProxy {
         };
         self.total_conns.fetch_add(1, Ordering::Relaxed);
 
-        let (chunks, strat_lbl) = self.select_split_payload(&sni, &raw_ch);
+        let plan = self.select_split_payload(&sni, &raw_ch);
+        let strat_lbl = plan.label;
         {
             let mut seen = self.seen_hosts.lock().unwrap();
             if seen.len() < 2048 && seen.insert(format!("{}:{}", sni, strat_lbl)) {
@@ -371,10 +317,8 @@ impl LocalTlsProxy {
                 );
             }
         }
-        for ch in chunks {
-            if up.write_all(&ch).await.is_err() {
-                return;
-            }
+        if plan.write_to(&mut up.split().1).await.is_err() {
+            return;
         }
 
         self.pipe_with_stall_break(cli, up, &sni).await;
@@ -454,20 +398,23 @@ mod tests {
         rec.extend_from_slice(&ch);
 
         // Fail 0 -> SPLIT_0300_0304
-        let (chunks0, lbl0) = proxy.select_split_payload("www.instagram.com", &rec);
+        let plan = proxy.select_split_payload("www.instagram.com", &rec);
+        let (chunks0, lbl0) = (plan.chunks, plan.label);
         assert_eq!(lbl0, "SPLIT_0300_0304");
         assert_eq!(chunks0.len(), 1);
         assert_eq!(&chunks0[0][0..3], &[0x16, 0x03, 0x00]);
 
         // Fail 1 -> SPLIT_0300_0300
         proxy.domain_fail_counts.lock().unwrap().insert("www.instagram.com".into(), 1);
-        let (chunks1, lbl1) = proxy.select_split_payload("www.instagram.com", &rec);
+        let plan = proxy.select_split_payload("www.instagram.com", &rec);
+        let (chunks1, lbl1) = (plan.chunks, plan.label);
         assert_eq!(lbl1, "SPLIT_0300_0300");
         assert_eq!(&chunks1[0][0..3], &[0x16, 0x03, 0x00]);
 
         // Fail 2 -> TLS_SHRED2
         proxy.domain_fail_counts.lock().unwrap().insert("www.instagram.com".into(), 2);
-        let (_chunks2, lbl2) = proxy.select_split_payload("www.instagram.com", &rec);
+        let plan = proxy.select_split_payload("www.instagram.com", &rec);
+        let (_chunks2, lbl2) = (plan.chunks, plan.label);
         assert_eq!(lbl2, "TLS_SHRED2");
 
         // Evo recipe override when fails == 0
@@ -476,8 +423,20 @@ mod tests {
             "meta".to_string(),
             "evo1:0300/0304:tls_shred2:sni_mid:0ms:none".to_string(),
         );
-        let (_chunks_evo, lbl_evo) = proxy.select_split_payload("www.instagram.com", &rec);
+        let plan = proxy.select_split_payload("www.instagram.com", &rec);
+        let (_chunks_evo, lbl_evo) = (plan.chunks, plan.label);
         assert_eq!(lbl_evo, "EVO_RECIPE");
+
+        // YouTube Evo recipe MUST NOT leak onto unrelated hosts (e.g. AGUnlocker proxies or example.com)
+        recipes.lock().unwrap().insert(
+            "youtube".to_string(),
+            "evo1:0300/0300:tls_1w:pos1_sni:0ms:none".to_string(),
+        );
+        assert!(proxy.lookup_evo_recipe("www.youtube.com").is_some());
+        assert!(proxy.lookup_evo_recipe("rr4---sn-abc.googlevideo.com").is_some());
+        assert!(proxy.lookup_evo_recipe("ag-proxy5.nova-app.eu").is_none());
+        assert!(proxy.lookup_evo_recipe("eu14-aiu.nova-app.eu").is_none());
+        assert!(proxy.lookup_evo_recipe("example.com").is_none());
     }
 
     #[test]

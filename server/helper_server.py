@@ -306,7 +306,12 @@ class BrasletHelperServer:
             return
 
         try:
-            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, target_port), timeout=8.0)
+            connect_timeout = (
+                2.0
+                if target_host.endswith(".googlevideo.com") or target_host.endswith(".xn--ngstr-lra8j.com")
+                else 8.0
+            )
+            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, target_port), timeout=connect_timeout)
             self._enable_tcp_nodelay(up_w)
         except Exception:
             writer.write(b"ERR CONNECT_FAILED\n")
@@ -537,7 +542,11 @@ def main() -> int:
     ap.add_argument("--max-quic-sec", type=float, default=15.0, help="Max lifetime per QUIC Ignition flow in sec (0 = unlimited)")
     ap.add_argument("--quic-ports", default="443", help="Allowed UDP target ports for QUIC Ignition (default: 443)")
     ap.add_argument("--disable-tcp-bridge", action="store_true", help="Disable TCP SNI bridge (QUIC-Braslet Ignition only)")
-    ap.add_argument("--tcp-ports", default="80,443,9339", help="Allowed TCP target ports for bridge (default: 80,443,9339)")
+    ap.add_argument(
+        "--tcp-ports",
+        default="80,443,2053,2083,2087,2096,8443,9339",
+        help="Allowed TCP target ports for bridge (default: 80,443,2053,2083,2087,2096,8443,9339)",
+    )
     ap.add_argument("--allow-domains", default="", help="Optional comma-separated domain allowlist for TCP bridge")
     ap.add_argument("--max-conns", type=int, default=512, help="Global max concurrent connections (default: 512)")
     ap.add_argument("--max-conns-per-ip", type=int, default=64, help="Max concurrent connections per client IP (default: 64)")

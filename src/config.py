@@ -115,6 +115,7 @@ SERVICE_DOMAIN_GROUPS: dict[str, tuple[str, ...]] = {
         "discord.gg",
         "discordapp.com",
         "discordapp.net",
+        "discord.media",
     ),
     "books_forums": (
         "flibusta.is",
