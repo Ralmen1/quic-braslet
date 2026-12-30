@@ -133,4 +133,4 @@ jobs:
         with:
           name: QuicBraslet-iOS-unsigned
           path: ios/QuicBraslet-iOS-unsigned.ipa
-          retention-days: 30
+          retention-days: 7
