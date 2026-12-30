@@ -1,0 +1,93 @@
+name: QuicBraslet
+options:
+  bundleIdPrefix: com.quicbraslet
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ARCHS: "arm64"
+    SUPPORTED_PLATFORMS: "iphoneos"
+    ENABLE_BITCODE: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  QuicBraslet:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: QuicBraslet
+        excludes:
+          - "**/*.entitlements"
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quicbraslet.ios
+        PRODUCT_NAME: QuicBraslet
+        PRODUCT_MODULE_NAME: QuicBraslet
+        INFOPLIST_FILE: QuicBraslet/Info.plist
+        CODE_SIGN_ENTITLEMENTS: QuicBraslet/QuicBraslet.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - target: QuicBrasletTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+      - sdk: AVFoundation.framework
+      - sdk: Security.framework
+
+  QuicBrasletTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: QuicBrasletTunnel
+        excludes:
+          - "**/*.entitlements"
+          - "Info.plist"
+          - "QuicBrasletTunnel-Bridging-Header.h"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quicbraslet.ios.tunnel
+        PRODUCT_NAME: QuicBrasletTunnel
+        PRODUCT_MODULE_NAME: QuicBrasletTunnel
+        INFOPLIST_FILE: QuicBrasletTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: QuicBrasletTunnel/QuicBrasletTunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: QuicBrasletTunnel/QuicBrasletTunnel-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/core-rust/include"
+          - "$(inherited)"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/Frameworks"
+          - "$(inherited)"
+        OTHER_LDFLAGS:
+          - "-lquicbraslet_ios"
+          - "-lresolv"
+          - "$(inherited)"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - framework: Frameworks/HevSocks5Tunnel.xcframework
+        link: true
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: libresolv.tbd
+
+schemes:
+  QuicBraslet:
+    build:
+      targets:
+        QuicBraslet: all
+        QuicBrasletTunnel: all
+    run:
+      config: Debug
+    archive:
+      config: Release

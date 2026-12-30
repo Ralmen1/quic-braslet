@@ -1,0 +1,9 @@
+build-out/
+Payload/
+QuicBraslet.xcodeproj/
+QuicBraslet-iOS-unsigned.ipa
+Frameworks/libquicbraslet_ios.a
+Frameworks/HevSocks5Tunnel.xcframework/
+core-rust/target/
+*.ipa
+.DS_Store

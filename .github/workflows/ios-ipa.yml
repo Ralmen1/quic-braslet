@@ -1,0 +1,119 @@
+name: Build iOS Unsigned IPA (KSign)
+
+on:
+  push:
+    branches: [ ios-beta ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable with aarch64-apple-ios target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy
+
+      - name: Test and clippy Rust iOS core on host
+        working-directory: ios/core-rust
+        run: |
+          cargo test --no-fail-fast
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build libquicbraslet_ios.a for aarch64-apple-ios
+        working-directory: ios/core-rust
+        run: |
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release --target aarch64-apple-ios
+          mkdir -p ../Frameworks
+          cp target/aarch64-apple-ios/release/libquicbraslet_ios.a ../Frameworks/libquicbraslet_ios.a
+          lipo -info ../Frameworks/libquicbraslet_ios.a
+
+      - name: Build official HevSocks5Tunnel.xcframework v2.21.0 (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          WORKDIR="$RUNNER_TEMP/hev-socks5-tunnel"
+          rm -rf "$WORKDIR"
+          git clone --depth 1 --branch 2.21.0 --recursive https://github.com/heiher/hev-socks5-tunnel.git "$WORKDIR"
+          cd "$WORKDIR"
+
+          make PP="xcrun --sdk iphoneos clang" \
+               CC="xcrun --sdk iphoneos clang" \
+               CFLAGS="-arch arm64 -mios-version-min=16.0 -Wno-error" \
+               LFLAGS="-arch arm64 -mios-version-min=16.0" static
+
+          mkdir -p apple_xcframework/iphoneos-arm64 apple_xcframework/include/HevSocks5Tunnel
+          libtool -static -o apple_xcframework/iphoneos-arm64/libhev-socks5-tunnel.a \
+              bin/libhev-socks5-tunnel.a \
+              third-part/lwip/bin/liblwip.a \
+              third-part/yaml/bin/libyaml.a \
+              third-part/hev-task-system/bin/libhev-task-system.a
+
+          cp ./src/hev-main.h ./module.modulemap apple_xcframework/include/HevSocks5Tunnel/
+          rm -rf "$GITHUB_WORKSPACE/ios/Frameworks/HevSocks5Tunnel.xcframework"
+          xcodebuild -create-xcframework \
+              -library apple_xcframework/iphoneos-arm64/libhev-socks5-tunnel.a \
+              -headers apple_xcframework/include \
+              -output "$GITHUB_WORKSPACE/ios/Frameworks/HevSocks5Tunnel.xcframework"
+          lipo -info "$GITHUB_WORKSPACE/ios/Frameworks/HevSocks5Tunnel.xcframework/ios-arm64/libhev-socks5-tunnel.a"
+
+      - name: Install XcodeGen and generate QuicBraslet.xcodeproj
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          cd ios
+          xcodegen generate
+
+      - name: Build unsigned Release iOS app and NetworkExtension
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project QuicBraslet.xcodeproj \
+            -scheme QuicBraslet \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build-out"
+
+      - name: Package and verify QuicBraslet-iOS-unsigned.ipa
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_DIR="build-out/QuicBraslet.app"
+          APPEX_DIR="$APP_DIR/PlugIns/QuicBrasletTunnel.appex"
+
+          test -d "$APP_DIR"
+          test -d "$APPEX_DIR"
+          test -f "$APP_DIR/QuicBraslet"
+          test -f "$APPEX_DIR/QuicBrasletTunnel"
+
+          lipo -info "$APP_DIR/QuicBraslet" | grep -q "arm64"
+          lipo -info "$APPEX_DIR/QuicBrasletTunnel" | grep -q "arm64"
+          lipo -info "$APP_DIR/QuicBraslet"
+          lipo -info "$APPEX_DIR/QuicBrasletTunnel"
+
+          rm -rf Payload QuicBraslet-iOS-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_DIR" Payload/QuicBraslet.app
+          zip -qry QuicBraslet-iOS-unsigned.ipa Payload
+
+          ls -lh QuicBraslet-iOS-unsigned.ipa
+          shasum -a 256 QuicBraslet-iOS-unsigned.ipa
+
+      - name: Upload QuicBraslet-iOS-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuicBraslet-iOS-unsigned
+          path: ios/QuicBraslet-iOS-unsigned.ipa
+          retention-days: 30
