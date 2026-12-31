@@ -225,7 +225,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor = nil
     }
 
-    private func selectInterfaceIndex(from path: NWPath) -> UInt32 {
+    private func selectInterfaceIndex(from path: Network.NWPath) -> UInt32 {
         let candidates = path.availableInterfaces.filter { iface in
             let n = iface.name
             if n.hasPrefix("lo") || n.hasPrefix("utun") || n.hasPrefix("ipsec")
