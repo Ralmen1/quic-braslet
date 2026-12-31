@@ -56,6 +56,26 @@ const TELEGRAM_BRIDGE_SUFFIXES: &[&str] = &[
     "fragment.com",
 ];
 
+const SUPERCELL_GAME_PORT: u16 = 9339;
+const SUPERCELL_BRIDGE_SUFFIXES: &[&str] = &[
+    "brawlstarsgame.com",
+    "brawlstars.com",
+    "supercell.com",
+    "supercell.net",
+    "supercellid.com",
+    "supercellcdn.com",
+    "supercellgames.com",
+    "clashroyaleapp.com",
+    "clashroyale.com",
+    "clashofclans.com",
+    "clash.com",
+    "boombeach.com",
+    "haydaygame.com",
+    "hayday.com",
+    "squadbusters.com",
+    "sc-static.net",
+];
+
 const MAX_CONCURRENT_CONNS: usize = 320;
 const MAX_LOG_LINES: usize = 200;
 const DNS_LRU_CAP: usize = 512;
@@ -733,6 +753,7 @@ impl Socks5Engine {
         }
         domain_matches(&h, DEFAULT_TCP_BRIDGE_SUFFIXES)
             || domain_matches(&h, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+            || domain_matches(&h, SUPERCELL_BRIDGE_SUFFIXES)
             || (self.cfg.enable_telegram && domain_matches(&h, TELEGRAM_BRIDGE_SUFFIXES))
     }
 
@@ -1013,13 +1034,41 @@ impl Socks5Engine {
             return;
         }
 
+        let personal_bridge_available =
+            self.is_online && !self.is_public_helper && self.primary_helper.is_some();
+
+        // Fast path for Supercell game protocol (Brawl Stars, Clash of Clans, Clash Royale) on TCP:9339:
+        // Supercell uses binary Pepper/NaCl (no TLS SNI) and geo-blocks Russian IPs, so on a personal
+        // EU server we immediately bridge TCP:9339 by real target IP/host with zero ClientHello peek delay.
+        if port == SUPERCELL_GAME_PORT && personal_bridge_available {
+            let sc_target = dst_ip_opt
+                .map(|ip| ip.to_string())
+                .or_else(|| socks_domain_opt.clone())
+                .unwrap_or_default();
+            if !sc_target.is_empty() {
+                let sc_key = match dst_ip_opt {
+                    Some(IpAddr::V4(v4)) => TelemetryKey::from_raw_ipv4(v4).brain_key().into_owned(),
+                    _ => sc_target.clone(),
+                };
+                self.log_route_event(
+                    &format!("sc:{}", sc_target),
+                    &format!("[SUPERCELL] {}:9339 -> личный EU-мост", sc_target),
+                );
+                if let Some((up, _guard, _resolved)) =
+                    self.open_helper_bridge_stream(&sc_target, SUPERCELL_GAME_PORT).await
+                {
+                    self.serve_opened_eu_bridge(cli, up, &[], false, &sc_key, true)
+                        .await;
+                    return;
+                }
+            }
+        }
+
         // Fast path for Telegram DC IPs (IPv4 & IPv6):
         // - Personal EU server: dial actual DC IP directly via TCP_BRIDGE (0 peek delay, never hijacked
         //   by Fake-TLS cover SNI).
         // - Built-in Public EU server (allowlists AI domains only) or Local mode: serve via Zero-VPS
         //   Telegram IPv6 + MTProto-over-WebSocket (/apiws) bridge!
-        let personal_bridge_available =
-            self.is_online && !self.is_public_helper && self.primary_helper.is_some();
         let is_tg_dc = dst_ip_opt.is_some_and(is_telegram_dc_ip) && self.cfg.enable_telegram;
         if is_tg_dc {
             if let Some(tg_ip) = dst_ip_opt {
