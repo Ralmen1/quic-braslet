@@ -120,6 +120,19 @@ jobs:
           lipo -info "$APP_DIR/QuicBraslet"
           lipo -info "$APPEX_DIR/QuicBrasletTunnel"
 
+          # Ad-hoc sign inside-out with exact minimal entitlements so LC_CODE_SIGNATURE
+          # and XML/DER entitlement blobs exist for KSign/Feather/zsign re-signing.
+          codesign --force --sign - --timestamp=none \
+            --entitlements QuicBrasletTunnel/QuicBrasletTunnel.entitlements \
+            "$APPEX_DIR"
+          codesign --force --sign - --timestamp=none \
+            --entitlements QuicBraslet/QuicBraslet.entitlements \
+            "$APP_DIR"
+          codesign -dvv "$APPEX_DIR"
+          codesign -d --entitlements :- "$APPEX_DIR"
+          codesign -dvv "$APP_DIR"
+          codesign -d --entitlements :- "$APP_DIR"
+
           rm -rf Payload QuicBraslet-iOS-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_DIR" Payload/QuicBraslet.app
