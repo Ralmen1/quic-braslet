@@ -3,6 +3,7 @@
 pub mod ios_socket;
 pub mod net;
 pub mod socks5_engine;
+pub mod tg_ws;
 
 use once_cell::sync::Lazy;
 use std::ffi::{c_char, CStr};
@@ -875,6 +876,69 @@ mod tests {
 
         engine.clear_logs();
         assert!(engine.status_snapshot().logs.is_empty());
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn test_loopback_status_http_auth_and_clear_logs() {
+        // Reserve a free ephemeral port and pass it to Socks5Engine
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let status_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+        let cfg = IosCoreConfig {
+            mode: "local".to_string(),
+            status_port,
+            status_token: token.clone(),
+            ..IosCoreConfig::default()
+        };
+        let (engine, _socks_port) = Socks5Engine::start(cfg).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 1) Missing/wrong token must return 403
+        {
+            let mut cli = TcpStream::connect(("127.0.0.1", status_port)).await.unwrap();
+            cli.write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-QB-Token: wrong\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            cli.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 403"));
+        }
+
+        // 2) Valid token returns live JSON status with logs
+        {
+            let mut cli = TcpStream::connect(("127.0.0.1", status_port)).await.unwrap();
+            let req = format!(
+                "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-QB-Token: {}\r\n\r\n",
+                token
+            );
+            cli.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            cli.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"));
+            let body = resp.split("\r\n\r\n").nth(1).unwrap();
+            let snap: crate::socks5_engine::CoreStatusSnapshot =
+                serde_json::from_str(body).unwrap();
+            assert!(snap.running);
+            assert!(!snap.logs.is_empty());
+        }
+
+        // 3) POST /clear_logs clears the log ring
+        {
+            let mut cli = TcpStream::connect(("127.0.0.1", status_port)).await.unwrap();
+            let req = format!(
+                "POST /clear_logs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-QB-Token: {}\r\n\r\n",
+                token
+            );
+            cli.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            cli.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"));
+            assert!(engine.status_snapshot().logs.is_empty());
+        }
+
         engine.stop();
     }
 

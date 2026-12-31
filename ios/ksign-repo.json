@@ -12,33 +12,33 @@
       "bundleIdentifier": "com.quicbraslet.ios",
       "developerName": "QuicBraslet",
       "subtitle": "Умный обход блокировок для iPhone",
-      "localizedDescription": "Нативный клиент QuicBraslet для iOS: локальный обход, SPKI-защищенный EU-мост, поддержка Telegram, Instagram, YouTube и X, нейросеть AutonomousFlowBrain v3.2, интерфейс Swiss Minimal 2.0.",
+      "localizedDescription": "Нативный клиент QuicBraslet для iOS: локальный обход, SPKI-защищенный EU-мост, поддержка Telegram (личный EU-мост + Zero-VPS WebSocket), Instagram, YouTube и X, нейросеть AutonomousFlowBrain v3.2, интерфейс Swiss Minimal 2.0.",
       "iconURL": "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/QuicBraslet/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "#10B981",
       "category": "utilities",
-      "version": "2.0.2",
-      "versionDate": "2026-12-31T15:35:00+05:00",
-      "versionDescription": "Исправлены Telegram, Google (ошибка сертификата при сплите), сообщения Instagram/WhatsApp, захват IPv6 и живые логи. Новый интерфейс в стиле Android (Swiss Minimal 2.0), экран настроек, темная/светлая темы, выбор цвета кольца, QR-экспорт профиля и проверка обновлений.",
-      "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-3/QuicBraslet-iOS-unsigned.ipa",
-      "size": 1800000,
+      "version": "2.0.3",
+      "versionDate": "2026-12-31T15:52:00+05:00",
+      "versionDescription": "Живая статистика и логи ядра через защищенный локальный канал (работает с KSign). Встроенный Zero-VPS Telegram WebSocket/IPv6 мост для общего сервера и локального режима, корректный allowlist общего EU-сервера (только AI, без ERR DOMAIN_FORBIDDEN для остальных сайтов).",
+      "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-4/QuicBraslet-iOS-unsigned.ipa",
+      "size": 1960000,
       "minOSVersion": "16.0",
       "versions": [
+        {
+          "version": "2.0.3",
+          "buildVersion": "4",
+          "date": "2026-12-31T15:52:00+05:00",
+          "localizedDescription": "Живая статистика и логи ядра через защищенный локальный канал (работает с KSign). Zero-VPS Telegram WebSocket/IPv6 мост для общего сервера и локального режима, корректный allowlist общего EU-сервера.",
+          "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-4/QuicBraslet-iOS-unsigned.ipa",
+          "size": 1960000,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "2.0.2",
           "buildVersion": "3",
           "date": "2026-12-31T15:35:00+05:00",
-          "localizedDescription": "Исправлены Telegram, Google, сообщения Instagram/WhatsApp, захват IPv6 и живые логи. Интерфейс в стиле Android, настройки, темы, QR-экспорт и автопроверка обновлений.",
+          "localizedDescription": "Исправлены Google, Telegram (на личном сервере), сообщения Instagram/WhatsApp, захват IPv6. Интерфейс в стиле Android, настройки, темы, QR-экспорт и автопроверка обновлений.",
           "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-3/QuicBraslet-iOS-unsigned.ipa",
-          "size": 1800000,
-          "minOSVersion": "16.0"
-        },
-        {
-          "version": "2.0.1",
-          "buildVersion": "1",
-          "date": "2026-12-31T08:00:00+05:00",
-          "localizedDescription": "Первая тестовая сборка QuicBraslet для iOS (KSign).",
-          "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-2/QuicBraslet-iOS-unsigned.ipa",
-          "size": 1753237,
+          "size": 1908585,
           "minOSVersion": "16.0"
         }
       ]

@@ -80,6 +80,7 @@ private enum ActiveSheet: Identifiable {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vpn = VpnManager()
     @State private var activeSheet: ActiveSheet?
 
@@ -167,6 +168,11 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                vpn.pollStatusOnce()
+            }
+        }
         .onOpenURL { url in
             handleIncomingUri(url.absoluteString)
         }
@@ -660,12 +666,24 @@ private struct SettingsSheetView: View {
                     Toggle(isOn: $vpn.enableTelegram) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Обход Telegram")
-                            Text("Направляет DC и домены Telegram напрямую через EU-мост.")
+                            Text("Направляет DC Telegram через личный EU-мост или встроенный WebSocket-мост.")
                                 .font(.caption)
                                 .foregroundColor(pal.muted)
                         }
                     }
                     .disabled(vpn.isConnected || vpn.isBusy)
+
+                    if vpn.enableTelegram {
+                        Toggle(isOn: $vpn.enableTgCfRelays) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Cloudflare-релеи Telegram")
+                                Text("Работает на общем сервере и в локальном режиме при блокировке IP Telegram оператором.")
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                            }
+                        }
+                        .disabled(vpn.isConnected || vpn.isBusy)
+                    }
                 }
 
                 Section("Свои домены через мост") {
@@ -1022,6 +1040,9 @@ private struct LogsSheetView: View {
             }
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
+        .onAppear {
+            vpn.pollStatusOnce()
+        }
     }
 
     private func logColor(for line: String) -> Color {
@@ -1095,6 +1116,9 @@ private struct StatsSheetView: View {
             }
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
+        .onAppear {
+            vpn.pollStatusOnce()
+        }
     }
 
     private func statsCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {

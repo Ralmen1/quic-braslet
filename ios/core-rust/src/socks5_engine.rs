@@ -37,11 +37,11 @@ use crate::net::relay_client::{
 };
 use crate::net::secure_dns::SecureDnsResolver;
 use crate::net::types::{
-    domain_matches, is_local_infra_or_direct, is_public_unicast_ip, is_public_unicast_ipv4,
-    is_ru_excluded, is_tcp_bridge_domain, is_telegram_dc_ip, parse_endpoint, redact_secrets,
-    write_all_flush_timeout, PortExclusions, DEFAULT_TCP_BRIDGE_SUFFIXES,
-    GEO_FORCE_RELAY_ONLY_SUFFIXES, GOOGLE_SEARCH_BYPASS_SKIP, PRE_PIPE_WRITE_TIMEOUT,
-    PUBLIC_EU_ENDPOINT, PUBLIC_EU_SPKI_PINS, PUBLIC_QUIC_TOKEN,
+    default_public_ai_domains, domain_matches, is_local_infra_or_direct, is_public_unicast_ip,
+    is_public_unicast_ipv4, is_ru_excluded, is_tcp_bridge_domain, is_telegram_dc_ip,
+    parse_endpoint, redact_secrets, write_all_flush_timeout, PortExclusions,
+    DEFAULT_TCP_BRIDGE_SUFFIXES, GEO_FORCE_RELAY_ONLY_SUFFIXES, GOOGLE_SEARCH_BYPASS_SKIP,
+    PRE_PIPE_WRITE_TIMEOUT, PUBLIC_EU_ENDPOINT, PUBLIC_EU_SPKI_PINS, PUBLIC_QUIC_TOKEN,
 };
 
 const TELEGRAM_BRIDGE_SUFFIXES: &[&str] = &[
@@ -51,6 +51,9 @@ const TELEGRAM_BRIDGE_SUFFIXES: &[&str] = &[
     "tdesktop.com",
     "telegra.ph",
     "telesco.pe",
+    "cdn-telegram.org",
+    "telegram-cdn.org",
+    "fragment.com",
 ];
 
 const MAX_CONCURRENT_CONNS: usize = 192;
@@ -92,10 +95,16 @@ pub struct IosCoreConfig {
     pub extra_domains: Vec<String>,
     #[serde(default = "default_true")]
     pub enable_telegram: bool,
+    #[serde(default = "default_true")]
+    pub enable_tg_cf_relays: bool,
     #[serde(default)]
     pub socks_username: String,
     #[serde(default)]
     pub socks_password: String,
+    #[serde(default)]
+    pub status_port: u16,
+    #[serde(default)]
+    pub status_token: String,
     #[serde(default)]
     pub system_dns: Vec<String>,
     #[serde(default)]
@@ -124,8 +133,11 @@ impl Default for IosCoreConfig {
             route_all_apps: false,
             extra_domains: Vec::new(),
             enable_telegram: true,
+            enable_tg_cf_relays: true,
             socks_username: String::new(),
             socks_password: String::new(),
+            status_port: 0,
+            status_token: String::new(),
             system_dns: Vec::new(),
             debug_mode: false,
             #[cfg(test)]
@@ -235,6 +247,8 @@ impl LogRing {
 pub struct Socks5Engine {
     cfg: IosCoreConfig,
     is_online: bool,
+    is_public_helper: bool,
+    public_ai_domains: Vec<String>,
     primary_helper: Option<ResolvedHelperEndpoint>,
     msk_helper: Option<ResolvedHelperEndpoint>,
     helper_token: String,
@@ -448,6 +462,9 @@ impl Socks5Engine {
         if !cfg.socks_password.is_empty() {
             secrets.push(cfg.socks_password.clone());
         }
+        if !cfg.status_token.is_empty() {
+            secrets.push(cfg.status_token.clone());
+        }
         let logs = Arc::new(LogRing::new(secrets));
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -484,6 +501,8 @@ impl Socks5Engine {
         let engine = Arc::new(Self {
             cfg: normalized_cfg,
             is_online,
+            is_public_helper,
+            public_ai_domains: default_public_ai_domains(),
             primary_helper,
             msk_helper,
             helper_token: helper_tok,
@@ -573,9 +592,22 @@ impl Socks5Engine {
         }
 
         let eng_accept = engine.clone();
+        let sd_socks = shutdown_rx.clone();
         tokio::spawn(async move {
-            eng_accept.accept_loop(listener, shutdown_rx).await;
+            eng_accept.accept_loop(listener, sd_socks).await;
         });
+
+        // Authenticated loopback HTTP status endpoint (127.0.0.1:<status_port>) so iOS app
+        // reliably receives live stats and logs even under KSign wildcard provisioning profiles.
+        if engine.cfg.status_port > 0 && engine.cfg.status_token.len() >= 16 {
+            if let Ok(status_listener) = bind_loopback_reuse(engine.cfg.status_port) {
+                let eng_status = engine.clone();
+                let sd_status = shutdown_rx;
+                tokio::spawn(async move {
+                    eng_status.accept_status_http_loop(status_listener, sd_status).await;
+                });
+            }
+        }
 
         Ok((engine, socks_port))
     }
@@ -660,10 +692,30 @@ impl Socks5Engine {
         cache.get(&ip).cloned()
     }
 
+    fn bridge_allowed_for_host(&self, host: &str) -> bool {
+        if !self.is_online || self.primary_helper.is_none() {
+            return false;
+        }
+        if !self.is_public_helper {
+            return true;
+        }
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        self.public_ai_domains.iter().any(|suffix| {
+            let s = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+            !s.is_empty() && (h == s || h.ends_with(&format!(".{}", s)))
+        })
+    }
+
     fn is_explicit_bridge_host(&self, host: &str) -> bool {
         let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if h.is_empty() || is_ru_or_local_host(&h) {
             return false;
+        }
+        if self.is_public_helper {
+            return self.bridge_allowed_for_host(&h);
         }
         if self.route_all_apps {
             return true;
@@ -953,25 +1005,53 @@ impl Socks5Engine {
             return;
         }
 
-        // Fast path for Telegram DC IPs (IPv4 & IPv6): dial the real DC IP directly over EU Bridge
-        // with zero ClientHello peek delay so MTProto Obfuscated2 / Fake-TLS cover SNIs never hijack
-        // the destination host and persistent chat sockets connect immediately.
-        let bridge_available = self.is_online && self.primary_helper.is_some();
+        // Fast path for Telegram DC IPs (IPv4 & IPv6):
+        // - Personal EU server: dial actual DC IP directly via TCP_BRIDGE (0 peek delay, never hijacked
+        //   by Fake-TLS cover SNI).
+        // - Built-in Public EU server (allowlists AI domains only) or Local mode: serve via Zero-VPS
+        //   Telegram IPv6 + MTProto-over-WebSocket (/apiws) bridge!
+        let personal_bridge_available =
+            self.is_online && !self.is_public_helper && self.primary_helper.is_some();
         let is_tg_dc = dst_ip_opt.is_some_and(is_telegram_dc_ip) && self.cfg.enable_telegram;
-        if is_tg_dc && bridge_available {
+        if is_tg_dc {
             if let Some(tg_ip) = dst_ip_opt {
-                let tg_host = tg_ip.to_string();
-                let tg_key = match tg_ip {
-                    IpAddr::V4(v4) => TelemetryKey::from_raw_ipv4(v4).brain_key().into_owned(),
-                    IpAddr::V6(_) => tg_host.clone(),
-                };
-                self.log_route_event(
-                    &format!("tg:{}", tg_host),
-                    &format!("[TG] {}:{} -> EU мост", tg_host, port),
-                );
-                let _ = self
-                    .serve_via_eu_bridge(cli, &tg_host, port, &[], false, &tg_key, true)
-                    .await;
+                if personal_bridge_available {
+                    let tg_host = tg_ip.to_string();
+                    let tg_key = match tg_ip {
+                        IpAddr::V4(v4) => TelemetryKey::from_raw_ipv4(v4).brain_key().into_owned(),
+                        IpAddr::V6(_) => tg_host.clone(),
+                    };
+                    self.log_route_event(
+                        &format!("tg:{}", tg_host),
+                        &format!("[TG] {}:{} -> личный EU-мост", tg_host, port),
+                    );
+                    let _ = self
+                        .serve_via_eu_bridge(cli, &tg_host, port, &[], false, &tg_key, true)
+                        .await;
+                    return;
+                }
+                let dc_id = crate::tg_ws::infer_dc_from_ip(tg_ip);
+                let kws_host = format!("kws{}.web.telegram.org", dc_id);
+                let kws_ips = self.resolve_host_ipv4s(&kws_host).await;
+                let handled = crate::tg_ws::serve_telegram_zero_vps(
+                    cli,
+                    tg_ip,
+                    port,
+                    kws_ips,
+                    self.cfg.enable_tg_cf_relays,
+                    &self.tx_bytes,
+                    &self.rx_bytes,
+                    |msg| self.log_route_event(&format!("tgws:dc{}", dc_id), msg),
+                )
+                .await;
+                if handled {
+                    self.local_bypass_conns.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.log_route_event(
+                        &format!("tgfail:dc{}", dc_id),
+                        &format!("[TG] DC{} не удалось подключить (проверь CF-релеи в Настройках)", dc_id),
+                    );
+                }
                 return;
             }
         }
@@ -1034,7 +1114,17 @@ impl Socks5Engine {
         };
         let brain_key_str = telemetry_key.brain_key().into_owned();
 
-        // Decide whether to go straight to EU Bridge in Online mode
+        let dial_host_for_bridge = if is_tg_dc {
+            dst_ip_opt.map(|ip| ip.to_string()).unwrap_or_default()
+        } else {
+            resolved_host
+                .clone()
+                .or_else(|| dst_ip_opt.map(|ip| ip.to_string()))
+                .unwrap_or_default()
+        };
+
+        // Decide whether EU Bridge is permitted for this host (Public EU only allows AI domains)
+        let bridge_available = self.bridge_allowed_for_host(&dial_host_for_bridge);
         let explicit_bridge = bridge_available
             && !is_ru_direct
             && !is_google_skip_direct
@@ -1044,22 +1134,14 @@ impl Socks5Engine {
                     .as_deref()
                     .is_some_and(|h| self.is_explicit_bridge_host(h)));
 
-        let brain_wants_bridge = if bridge_available && !is_ru_direct && !is_google_skip_direct && !explicit_bridge {
-            let mut b = self.brain.lock().unwrap_or_else(|e| e.into_inner());
-            let dec = b.select_route(&brain_key_str, now_unix_s(), true, false);
-            dec.choice == RouteChoice::Bridge
-        } else {
-            false
-        };
-
-        let dial_host_for_bridge = if is_tg_dc {
-            dst_ip_opt.map(|ip| ip.to_string()).unwrap_or_default()
-        } else {
-            resolved_host
-                .clone()
-                .or_else(|| dst_ip_opt.map(|ip| ip.to_string()))
-                .unwrap_or_default()
-        };
+        let brain_wants_bridge =
+            if bridge_available && !is_ru_direct && !is_google_skip_direct && !explicit_bridge {
+                let mut b = self.brain.lock().unwrap_or_else(|e| e.into_inner());
+                let dec = b.select_route(&brain_key_str, now_unix_s(), true, false);
+                dec.choice == RouteChoice::Bridge
+            } else {
+                false
+            };
 
         if (explicit_bridge || brain_wants_bridge) && !dial_host_for_bridge.is_empty() {
             let tag = if brain_wants_bridge && !explicit_bridge {
@@ -2066,6 +2148,113 @@ impl Socks5Engine {
         let _ = assoc_done_tx.send(true);
         let _ = assoc_done_rx.borrow();
     }
+
+    async fn accept_status_http_loop(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = listener.accept() => {
+                    if let Ok((stream, peer)) = res {
+                        if !peer.ip().is_loopback() {
+                            drop(stream);
+                            continue;
+                        }
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            eng.handle_status_http_client(stream).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_status_http_client(self: Arc<Self>, mut cli: TcpStream) {
+        let mut req_buf = vec![0u8; 4096];
+        let mut total = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while total < req_buf.len() {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return;
+            }
+            match tokio::time::timeout(rem, cli.read(&mut req_buf[total..])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    total += n;
+                    if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let Ok(head) = std::str::from_utf8(&req_buf[..total]) else {
+            return;
+        };
+        let mut lines = head.split("\r\n");
+        let first_line = lines.next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+
+        let mut token_ok = false;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("x-qb-token") {
+                    token_ok = constant_time_eq(v.trim().as_bytes(), self.cfg.status_token.as_bytes());
+                }
+            }
+        }
+
+        if !token_ok {
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
+            let _ = cli.write_all(resp.as_bytes()).await;
+            return;
+        }
+
+        if method == "GET" && path == "/status" {
+            let snap = self.status_snapshot();
+            let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = cli.write_all(resp.as_bytes()).await;
+        } else if method == "POST" && path == "/clear_logs" {
+            self.clear_logs();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            let _ = cli.write_all(resp.as_bytes()).await;
+        } else {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+            let _ = cli.write_all(resp.as_bytes()).await;
+        }
+        let _ = cli.flush().await;
+    }
+}
+
+fn bind_loopback_reuse(port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    let addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    sock.bind(&addr.into())?;
+    sock.listen(16)?;
+    sock.set_nonblocking(true)?;
+    let std_l: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_l)
 }
 
 async fn pipe_helper_stream_bidir(

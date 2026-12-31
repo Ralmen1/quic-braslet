@@ -165,7 +165,8 @@ private enum KeychainVault {
 final class VpnManager: ObservableObject {
     static let ksignRepoUrl =
         "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/ksign-repo.json"
-    static let currentReleaseTag = "ios-beta-3"
+    static let currentReleaseTag = "ios-beta-4"
+    static let statusHttpPort: UInt16 = 19818
 
     @Published var connectionStatus: NEVPNStatus = .disconnected
     @Published var mode: VpnMode = .online {
@@ -183,6 +184,9 @@ final class VpnManager: ObservableObject {
     }
     @Published var enableTelegram: Bool = true {
         didSet { UserDefaults.standard.set(enableTelegram, forKey: Keys.enableTelegram) }
+    }
+    @Published var enableTgCfRelays: Bool = true {
+        didSet { UserDefaults.standard.set(enableTgCfRelays, forKey: Keys.enableTgCfRelays) }
     }
     @Published var debugMode: Bool = false {
         didSet { UserDefaults.standard.set(debugMode, forKey: Keys.debugMode) }
@@ -211,6 +215,14 @@ final class VpnManager: ObservableObject {
     private var pollTimer: Timer?
     private var clockTimer: Timer?
     private var connectedDate: Date?
+    private var statusToken: String = ""
+    private var loopbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(configuration: cfg)
+    }()
 
     private enum Keys {
         static let mode = "qb_ios_mode"
@@ -218,6 +230,7 @@ final class VpnManager: ObservableObject {
         static let activeProfileId = "qb_ios_active_profile_id"
         static let routeAllApps = "qb_ios_route_all_apps"
         static let enableTelegram = "qb_ios_enable_telegram"
+        static let enableTgCfRelays = "qb_ios_enable_tg_cf_relays"
         static let debugMode = "qb_ios_debug_mode"
         static let extraDomains = "qb_ios_extra_domains"
         static let isDarkTheme = "qb_ios_dark_theme"
@@ -225,11 +238,11 @@ final class VpnManager: ObservableObject {
     }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.3"
     }
 
     var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
     }
 
     var tunnelBundleIdentifier: String {
@@ -311,6 +324,14 @@ final class VpnManager: ObservableObject {
     func clearLogs() {
         appLogs.removeAll()
         coreStatus.logs.removeAll()
+        let tok = statusToken
+        if !tok.isEmpty,
+           let url = URL(string: "http://127.0.0.1:\(Self.statusHttpPort)/clear_logs") {
+            var req = URLRequest(url: url, timeoutInterval: 1.5)
+            req.httpMethod = "POST"
+            req.setValue(tok, forHTTPHeaderField: "X-QB-Token")
+            loopbackSession.dataTask(with: req) { _, _, _ in }.resume()
+        }
         if let session = tunnelManager?.connection as? NETunnelProviderSession,
            session.status == .connected,
            let payload = "CLEAR_LOGS".data(using: .utf8) {
@@ -440,7 +461,39 @@ final class VpnManager: ObservableObject {
               session.status == .connected else {
             return
         }
-        guard let payload = "STATUS".data(using: .utf8) else { return }
+        // Primary channel: authenticated localhost HTTP inside NEPacketTunnelProvider.
+        // Immune to KSign wildcard provisioning IPC restrictions on sendProviderMessage.
+        let tok = statusToken
+        if !tok.isEmpty,
+           let url = URL(string: "http://127.0.0.1:\(Self.statusHttpPort)/status") {
+            var req = URLRequest(url: url, timeoutInterval: 1.5)
+            req.httpMethod = "GET"
+            req.setValue(tok, forHTTPHeaderField: "X-QB-Token")
+            loopbackSession.dataTask(with: req) { [weak self] data, resp, _ in
+                if let http = resp as? HTTPURLResponse,
+                   http.statusCode == 200,
+                   let data = data,
+                   let decoded = try? JSONDecoder().decode(CoreStatusDTO.self, from: data) {
+                    Task { @MainActor [weak self] in
+                        self?.coreStatus = decoded
+                    }
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.pollViaProviderMessage()
+                }
+            }.resume()
+            return
+        }
+        pollViaProviderMessage()
+    }
+
+    private func pollViaProviderMessage() {
+        guard let session = tunnelManager?.connection as? NETunnelProviderSession,
+              session.status == .connected,
+              let payload = "STATUS".data(using: .utf8) else {
+            return
+        }
         do {
             try session.sendProviderMessage(payload) { [weak self] response in
                 guard let data = response,
@@ -452,8 +505,26 @@ final class VpnManager: ObservableObject {
                 }
             }
         } catch {
-            // Transient IPC error while extension is transitioning
+            // Fallback IPC ignored when loopback channel is active
         }
+    }
+
+    private static func generateRandomHex(bytesCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: bytesCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytesCount, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func restoreStatusToken(from manager: NETunnelProviderManager) {
+        guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+              let rawJson = proto.providerConfiguration?["config_json"] as? String,
+              let data = rawJson.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tok = parsed["status_token"] as? String,
+              tok.count >= 16 else {
+            return
+        }
+        statusToken = tok
     }
 
     func checkForUpdates(manual: Bool) async {
@@ -537,6 +608,7 @@ final class VpnManager: ObservableObject {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == tunnelBundleIdentifier
             }) ?? managers.first {
                 tunnelManager = existing
+                restoreStatusToken(from: existing)
                 connectionStatus = existing.connection.status
                 syncConnectedClock(for: existing.connection)
                 if connectionStatus == .connected {
@@ -560,6 +632,8 @@ final class VpnManager: ObservableObject {
         proto.serverAddress = mode == .online ? profile.euEndpoint : "127.0.0.1"
 
         let effectiveRouteAll = (mode == .online && !profile.builtin && routeAllApps)
+        let sessionStatusToken = Self.generateRandomHex(bytesCount: 16)
+        statusToken = sessionStatusToken
         let configPayload: [String: Any] = [
             "mode": mode.rawValue,
             "helper_endpoint": mode == .online ? profile.euEndpoint : "",
@@ -571,6 +645,9 @@ final class VpnManager: ObservableObject {
             "route_all_apps": effectiveRouteAll,
             "extra_domains": profile.builtin ? [] : extraDomains,
             "enable_telegram": enableTelegram,
+            "enable_tg_cf_relays": enableTgCfRelays,
+            "status_port": Int(Self.statusHttpPort),
+            "status_token": sessionStatusToken,
             "debug_mode": debugMode,
         ]
         let configData = try JSONSerialization.data(withJSONObject: configPayload)
@@ -667,6 +744,9 @@ final class VpnManager: ObservableObject {
         }
         if ud.object(forKey: Keys.enableTelegram) != nil {
             enableTelegram = ud.bool(forKey: Keys.enableTelegram)
+        }
+        if ud.object(forKey: Keys.enableTgCfRelays) != nil {
+            enableTgCfRelays = ud.bool(forKey: Keys.enableTgCfRelays)
         }
         if ud.object(forKey: Keys.debugMode) != nil {
             debugMode = ud.bool(forKey: Keys.debugMode)
