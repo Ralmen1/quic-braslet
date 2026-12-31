@@ -12,33 +12,33 @@
       "bundleIdentifier": "com.quicbraslet.ios",
       "developerName": "QuicBraslet",
       "subtitle": "Умный обход блокировок для iPhone",
-      "localizedDescription": "Нативный клиент QuicBraslet для iOS: локальный обход, SPKI-защищенный EU-мост, поддержка Telegram (личный EU-мост + Zero-VPS WebSocket), Instagram, YouTube и X, нейросеть AutonomousFlowBrain v3.2, интерфейс Swiss Minimal 2.0.",
+      "localizedDescription": "Нативный клиент QuicBraslet для iOS: локальный обход, SPKI-защищенный EU-мост, поддержка Telegram (личный EU-мост + Zero-VPS WebSocket), Instagram (рилсы, сообщения, отправка фото), YouTube и X, нейросеть AutonomousFlowBrain v3.2, интерфейс Swiss Minimal 2.0.",
       "iconURL": "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/QuicBraslet/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "#10B981",
       "category": "utilities",
-      "version": "2.0.3",
-      "versionDate": "2026-12-31T15:52:00+05:00",
-      "versionDescription": "Живая статистика и логи ядра через защищенный локальный канал (работает с KSign). Встроенный Zero-VPS Telegram WebSocket/IPv6 мост для общего сервера и локального режима, корректный allowlist общего EU-сервера (только AI, без ERR DOMAIN_FORBIDDEN для остальных сайтов).",
-      "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-4/QuicBraslet-iOS-unsigned.ipa",
-      "size": 1960000,
+      "version": "2.0.4",
+      "versionDate": "2026-12-31T21:12:00+05:00",
+      "versionDescription": "Исправлена отправка фото и медиа в Instagram: добавлен явный TLS flush на каждом блоке аплоада, увеличен буфер туннеля до 64 КБ и MTU 1400, исправлен прямой обход для Apple Push (5223) и DoT (853) без ERR PORT_FORBIDDEN и добавлен fallback на прямой канал при отказе моста.",
+      "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-5/QuicBraslet-iOS-unsigned.ipa",
+      "size": 1965000,
       "minOSVersion": "16.0",
       "versions": [
+        {
+          "version": "2.0.4",
+          "buildVersion": "5",
+          "date": "2026-12-31T21:12:00+05:00",
+          "localizedDescription": "Исправлена отправка фото и медиа в Instagram (TLS flush + 64 КБ TCP буфер + MTU 1400), прямой пропуск Apple Push (5223) и DoT (853) без ERR PORT_FORBIDDEN.",
+          "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-5/QuicBraslet-iOS-unsigned.ipa",
+          "size": 1965000,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "2.0.3",
           "buildVersion": "4",
           "date": "2026-12-31T15:52:00+05:00",
-          "localizedDescription": "Живая статистика и логи ядра через защищенный локальный канал (работает с KSign). Zero-VPS Telegram WebSocket/IPv6 мост для общего сервера и локального режима, корректный allowlist общего EU-сервера.",
+          "localizedDescription": "Живая статистика и логи ядра через защищенный локальный канал, Zero-VPS Telegram WebSocket/IPv6 мост, корректный allowlist общего EU-сервера.",
           "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-4/QuicBraslet-iOS-unsigned.ipa",
-          "size": 1960000,
-          "minOSVersion": "16.0"
-        },
-        {
-          "version": "2.0.2",
-          "buildVersion": "3",
-          "date": "2026-12-31T15:35:00+05:00",
-          "localizedDescription": "Исправлены Google, Telegram (на личном сервере), сообщения Instagram/WhatsApp, захват IPv6. Интерфейс в стиле Android, настройки, темы, QR-экспорт и автопроверка обновлений.",
-          "downloadURL": "https://github.com/Ralmen1/quic-braslet/releases/download/ios-beta-3/QuicBraslet-iOS-unsigned.ipa",
-          "size": 1908585,
+          "size": 1958918,
           "minOSVersion": "16.0"
         }
       ]

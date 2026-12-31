@@ -82,7 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let remoteAddr = helperExcludedIpv4s.first ?? "198.18.0.1"
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddr)
-        settings.mtu = 1500
+        settings.mtu = 1400
 
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
@@ -134,7 +134,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let yaml = """
             tunnel:
-              mtu: 1500
+              mtu: 1400
               ipv4: 198.18.0.1
               ipv6: 'fd00:198:18::1'
             socks5:
@@ -144,11 +144,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               username: '\(socksUser)'
               password: '\(socksPass)'
             misc:
-              task-stack-size: 20480
-              tcp-buffer-size: 16384
+              task-stack-size: 24576
+              tcp-buffer-size: 65536
               udp-recv-buffer-size: 65536
-              udp-copy-buffer-nums: 6
-              max-session-count: 160
+              udp-copy-buffer-nums: 8
+              max-session-count: 384
               connect-timeout: 8000
               tcp-read-write-timeout: 300000
               udp-read-write-timeout: 30000

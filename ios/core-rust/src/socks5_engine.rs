@@ -56,11 +56,13 @@ const TELEGRAM_BRIDGE_SUFFIXES: &[&str] = &[
     "fragment.com",
 ];
 
-const MAX_CONCURRENT_CONNS: usize = 192;
+const MAX_CONCURRENT_CONNS: usize = 320;
 const MAX_LOG_LINES: usize = 200;
 const DNS_LRU_CAP: usize = 512;
 const VIRTUAL_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const DIRECT_PUBLIC_DNS_SERVERS: &[&str] = &["1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"];
+const HELPER_BRIDGE_ALLOWED_PORTS: &[u16] = &[80, 443, 2053, 2083, 2087, 2096, 8443, 9339];
+const APPLE_DIRECT_INFRA_SUFFIXES: &[&str] = &["push.apple.com"];
 const UDP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HELPER_OPEN_TIMEOUT: Duration = Duration::from_secs(7);
@@ -692,14 +694,20 @@ impl Socks5Engine {
         cache.get(&ip).cloned()
     }
 
-    fn bridge_allowed_for_host(&self, host: &str) -> bool {
+    fn bridge_allowed_for_host_and_port(&self, host: &str, port: u16) -> bool {
         if !self.is_online || self.primary_helper.is_none() {
+            return false;
+        }
+        if !HELPER_BRIDGE_ALLOWED_PORTS.contains(&port) {
+            return false;
+        }
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !h.is_empty() && domain_matches(&h, APPLE_DIRECT_INFRA_SUFFIXES) {
             return false;
         }
         if !self.is_public_helper {
             return true;
         }
-        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if h.is_empty() {
             return false;
         }
@@ -711,11 +719,11 @@ impl Socks5Engine {
 
     fn is_explicit_bridge_host(&self, host: &str) -> bool {
         let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if h.is_empty() || is_ru_or_local_host(&h) {
+        if h.is_empty() || is_ru_or_local_host(&h) || domain_matches(&h, APPLE_DIRECT_INFRA_SUFFIXES) {
             return false;
         }
         if self.is_public_helper {
-            return self.bridge_allowed_for_host(&h);
+            return self.bridge_allowed_for_host_and_port(&h, 443);
         }
         if self.route_all_apps {
             return true;
@@ -1015,7 +1023,7 @@ impl Socks5Engine {
         let is_tg_dc = dst_ip_opt.is_some_and(is_telegram_dc_ip) && self.cfg.enable_telegram;
         if is_tg_dc {
             if let Some(tg_ip) = dst_ip_opt {
-                if personal_bridge_available {
+                if personal_bridge_available && HELPER_BRIDGE_ALLOWED_PORTS.contains(&port) {
                     let tg_host = tg_ip.to_string();
                     let tg_key = match tg_ip {
                         IpAddr::V4(v4) => TelemetryKey::from_raw_ipv4(v4).brain_key().into_owned(),
@@ -1025,10 +1033,13 @@ impl Socks5Engine {
                         &format!("tg:{}", tg_host),
                         &format!("[TG] {}:{} -> личный EU-мост", tg_host, port),
                     );
-                    let _ = self
-                        .serve_via_eu_bridge(cli, &tg_host, port, &[], false, &tg_key, true)
-                        .await;
-                    return;
+                    if let Some((up, _guard, _resolved)) =
+                        self.open_helper_bridge_stream(&tg_host, port).await
+                    {
+                        self.serve_opened_eu_bridge(cli, up, &[], false, &tg_key, true)
+                            .await;
+                        return;
+                    }
                 }
                 let dc_id = crate::tg_ws::infer_dc_from_ip(tg_ip);
                 let kws_host = format!("kws{}.web.telegram.org", dc_id);
@@ -1123,8 +1134,8 @@ impl Socks5Engine {
                 .unwrap_or_default()
         };
 
-        // Decide whether EU Bridge is permitted for this host (Public EU only allows AI domains)
-        let bridge_available = self.bridge_allowed_for_host(&dial_host_for_bridge);
+        // Decide whether EU Bridge is permitted for this host and port
+        let bridge_available = self.bridge_allowed_for_host_and_port(&dial_host_for_bridge, port);
         let explicit_bridge = bridge_available
             && !is_ru_direct
             && !is_google_skip_direct
@@ -1153,22 +1164,22 @@ impl Socks5Engine {
                 &format!("bridge:{}", dial_host_for_bridge),
                 &format!("[{}] {}:{}", tag, dial_host_for_bridge, port),
             );
-            if self
-                .serve_via_eu_bridge(
+            if let Some((up, _guard, _resolved)) =
+                self.open_helper_bridge_stream(&dial_host_for_bridge, port).await
+            {
+                self.serve_opened_eu_bridge(
                     cli,
-                    &dial_host_for_bridge,
-                    port,
+                    up,
                     &initial,
                     is_tls_ch,
                     &brain_key_str,
                     explicit_bridge,
                 )
-                .await
-            {
+                .await;
                 return;
             }
-            // If EU bridge failed before commit, we already closed cli (cli was moved)
-            return;
+            // Bridge refused or temporarily unavailable BEFORE committing any bytes:
+            // fall through cleanly to direct/local bypass instead of dropping the connection!
         }
 
         // Resolve IPv4/IPv6 for direct/local-bypass connection
@@ -1196,8 +1207,12 @@ impl Socks5Engine {
             }
         };
 
-        // Direct passthrough for RU / local infra / Google Search (never corrupt Google GFE with 0x0300 split)
-        if is_ru_direct || is_google_skip_direct {
+        // Direct passthrough for RU / local infra / Google Search / Apple Push / non-HTTP(S) ports
+        let is_non_bridge_port = !HELPER_BRIDGE_ALLOWED_PORTS.contains(&port);
+        let is_apple_direct = resolved_host
+            .as_deref()
+            .is_some_and(|h| domain_matches(h, APPLE_DIRECT_INFRA_SUFFIXES));
+        if is_ru_direct || is_google_skip_direct || is_non_bridge_port || is_apple_direct {
             if self.cfg.debug_mode {
                 let label = resolved_host.as_deref().unwrap_or("direct");
                 self.logs.push(&format!("[DIRECT] {}:{}", label, port));
@@ -1290,12 +1305,26 @@ impl Socks5Engine {
         brain_key: &str,
         is_explicit_bridge: bool,
     ) -> bool {
-        let started = Instant::now();
-        let Some((mut up, _guard, _resolved)) =
+        let Some((up, _guard, _resolved)) =
             self.open_helper_bridge_stream(target_host, target_port).await
         else {
             return false;
         };
+        self.serve_opened_eu_bridge(cli, up, initial, is_tls, brain_key, is_explicit_bridge)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_opened_eu_bridge(
+        &self,
+        cli: TcpStream,
+        mut up: HelperStream,
+        initial: &[u8],
+        is_tls: bool,
+        brain_key: &str,
+        is_explicit_bridge: bool,
+    ) -> bool {
+        let started = Instant::now();
         self.helper_ok_seen.store(true, Ordering::Relaxed);
         self.bridge_conns.fetch_add(1, Ordering::Relaxed);
 
@@ -2266,24 +2295,45 @@ async fn pipe_helper_stream_bidir(
     let (mut cli_r, mut cli_w) = cli.into_split();
     let (mut up_r, mut up_w) = tokio::io::split(up);
     let idle = Duration::from_secs(300);
+    let (abort_tx, abort_rx) = watch::channel(false);
+    let mut abort_c2u = abort_rx.clone();
+    let mut abort_u2c = abort_rx;
 
     let c2u = async {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 32768];
         let mut total = 0u64;
         loop {
-            let Ok(Ok(n)) = tokio::time::timeout(idle, cli_r.read(&mut buf)).await else {
+            let read_res = tokio::select! {
+                biased;
+                _ = abort_c2u.changed() => {
+                    if *abort_c2u.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                r = tokio::time::timeout(idle, cli_r.read(&mut buf)) => r,
+            };
+            let Ok(Ok(n)) = read_res else {
+                let _ = abort_tx.send(true);
                 break;
             };
             if n == 0 {
-                let _ = up_w.shutdown().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), up_w.flush()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), up_w.shutdown()).await;
                 break;
             }
-            if tokio::time::timeout(idle, up_w.write_all(&buf[..n]))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .is_none()
-            {
+            // Always flush after write_all so tokio_rustls never leaves the tail of a large
+            // HTTP/2 photo/video upload stuck inside its internal TLS write buffer!
+            let write_ok = tokio::time::timeout(idle, async {
+                up_w.write_all(&buf[..n]).await?;
+                up_w.flush().await
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some();
+            if !write_ok {
+                let _ = abort_tx.send(true);
                 break;
             }
             total = total.saturating_add(n as u64);
@@ -2292,15 +2342,26 @@ async fn pipe_helper_stream_bidir(
     };
 
     let u2c = async {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 32768];
         let mut total = 0u64;
         let mut first_rx_ms: Option<f32> = None;
         let mut server_hello = false;
         let mut rst = false;
         loop {
-            match tokio::time::timeout(idle, up_r.read(&mut buf)).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = abort_u2c.changed() => {
+                    if *abort_u2c.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                r = tokio::time::timeout(idle, up_r.read(&mut buf)) => r,
+            };
+            match read_res {
                 Ok(Ok(0)) => {
-                    let _ = cli_w.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), cli_w.flush()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), cli_w.shutdown()).await;
                     break;
                 }
                 Ok(Ok(n)) => {
@@ -2310,12 +2371,16 @@ async fn pipe_helper_stream_bidir(
                             server_hello = true;
                         }
                     }
-                    if tokio::time::timeout(idle, cli_w.write_all(&buf[..n]))
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .is_none()
-                    {
+                    let write_ok = tokio::time::timeout(idle, async {
+                        cli_w.write_all(&buf[..n]).await?;
+                        cli_w.flush().await
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some();
+                    if !write_ok {
+                        let _ = abort_tx.send(true);
                         break;
                     }
                     total = total.saturating_add(n as u64);
@@ -2324,9 +2389,13 @@ async fn pipe_helper_stream_bidir(
                     if e.kind() == std::io::ErrorKind::ConnectionReset {
                         rst = true;
                     }
+                    let _ = abort_tx.send(true);
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    let _ = abort_tx.send(true);
+                    break;
+                }
             }
         }
         (total, server_hello, first_rx_ms, rst)

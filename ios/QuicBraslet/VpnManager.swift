@@ -165,7 +165,7 @@ private enum KeychainVault {
 final class VpnManager: ObservableObject {
     static let ksignRepoUrl =
         "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/ksign-repo.json"
-    static let currentReleaseTag = "ios-beta-4"
+    static let currentReleaseTag = "ios-beta-5"
     static let statusHttpPort: UInt16 = 19818
 
     @Published var connectionStatus: NEVPNStatus = .disconnected
@@ -238,11 +238,11 @@ final class VpnManager: ObservableObject {
     }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.4"
     }
 
     var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
     }
 
     var tunnelBundleIdentifier: String {
