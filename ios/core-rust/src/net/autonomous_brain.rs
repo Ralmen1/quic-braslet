@@ -1104,13 +1104,13 @@ impl HostRingEntry {
             return 0.0;
         }
         let mut sum = 0.0;
-        for i in 0..n {
-            sum += self.recent_log_down[i];
+        for &v in self.recent_log_down.iter().take(n) {
+            sum += v;
         }
         let mean = sum / (n as f64);
         let mut var_sum = 0.0;
-        for i in 0..n {
-            let d = self.recent_log_down[i] - mean;
+        for &v in self.recent_log_down.iter().take(n) {
+            let d = v - mean;
             var_sum += d * d;
         }
         let std = (var_sum / (n as f64)).max(0.0).sqrt();

@@ -583,14 +583,14 @@ impl Socks5Engine {
     }
 
     fn is_target_ip_allowed(&self, ip: IpAddr) -> bool {
-        if is_public_unicast_ip(ip) {
-            return true;
-        }
         #[cfg(test)]
-        if self.cfg.allow_loopback_target_for_test && ip.is_loopback() {
-            return true;
+        {
+            is_public_unicast_ip(ip) || (self.cfg.allow_loopback_target_for_test && ip.is_loopback())
         }
-        false
+        #[cfg(not(test))]
+        {
+            is_public_unicast_ip(ip)
+        }
     }
 
     fn cache_ip_host(&self, ip: IpAddr, host: &str) {

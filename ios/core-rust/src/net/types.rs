@@ -574,10 +574,8 @@ pub fn default_public_ai_domains() -> Vec<String> {
             }
         }
     }
-    for extra in ["telegra.ph"] {
-        if !out.iter().any(|x| x == extra) {
-            out.push(extra.to_string());
-        }
+    if !out.iter().any(|x| x == "telegra.ph") {
+        out.push("telegra.ph".to_string());
     }
     if let Some((_, list)) = SERVICE_DOMAIN_GROUPS.iter().find(|(k, _)| *k == "geo_unblock") {
         for &d in *list {
@@ -814,14 +812,10 @@ pub fn is_local_infra_or_direct(host: &str) -> bool {
 pub fn is_local_tcp_bypass(sni: &str) -> bool {
     let h = sni.trim().to_ascii_lowercase();
     let h = h.trim_end_matches('.');
-    if h.is_empty()
+    !(h.is_empty()
         || is_local_infra_or_direct(h)
         || GOOGLE_SEARCH_BYPASS_SKIP.contains(&h)
-        || domain_matches(h, HEAVY_GAME_DOWNLOAD_CDN_SKIP_SUFFIXES)
-    {
-        return false;
-    }
-    true
+        || domain_matches(h, HEAVY_GAME_DOWNLOAD_CDN_SKIP_SUFFIXES))
 }
 
 pub fn is_bypass_excluded_exe(exe: &str) -> bool {
@@ -1357,18 +1351,30 @@ pub fn is_path_symlink_or_reparse(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn is_apple_system_root_symlink(ancestor: &std::path::Path) -> bool {
+    let expected_target = match ancestor.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    matches!(
+        std::fs::read_link(ancestor).ok().and_then(|p| p.to_str().map(str::to_string)),
+        Some(ref t) if t == expected_target || t == format!("/{expected_target}")
+    )
 }
 
 /// Reject any filesystem path if the target itself or ANY existing ancestor directory is a
@@ -1376,6 +1382,10 @@ pub fn is_path_symlink_or_reparse(path: &std::path::Path) -> bool {
 pub fn ensure_no_symlink_or_reparse_in_path(path: &std::path::Path) -> std::io::Result<()> {
     for ancestor in path.ancestors() {
         if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if is_apple_system_root_symlink(ancestor) {
             continue;
         }
         if is_path_symlink_or_reparse(ancestor) {
