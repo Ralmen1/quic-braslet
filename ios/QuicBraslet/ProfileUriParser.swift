@@ -258,6 +258,32 @@ enum ProfileUriParser {
         }
         return lines.joined(separator: "\n")
     }
+
+    static func buildShareUri(for profile: ServerProfile) -> String {
+        var comps = URLComponents()
+        comps.scheme = "quicbraslet"
+        comps.host = "v1"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "eu", value: profile.euEndpoint),
+            URLQueryItem(name: "token", value: profile.token),
+            URLQueryItem(name: "name", value: profile.name),
+            URLQueryItem(name: "tls", value: profile.effectiveUseTls ? "1" : "0"),
+        ]
+        if !profile.spkiPin.isEmpty {
+            items.append(URLQueryItem(name: "pin", value: profile.spkiPin))
+        }
+        if !profile.mskEndpoint.isEmpty {
+            items.append(URLQueryItem(name: "msk", value: profile.mskEndpoint))
+            if !profile.mskSpkiPin.isEmpty {
+                items.append(URLQueryItem(name: "msk_pin", value: profile.mskSpkiPin))
+            }
+        }
+        if profile.routeAllApps {
+            items.append(URLQueryItem(name: "all", value: "1"))
+        }
+        comps.queryItems = items
+        return comps.string ?? ""
+    }
 }
 
 struct ProfileParseError: LocalizedError {

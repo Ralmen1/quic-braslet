@@ -100,6 +100,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4.excludedRoutes = excluded
         settings.ipv4Settings = ipv4
 
+        // Capture global IPv6 inside utun as well so Telegram iOS hardcoded IPv6 DCs
+        // (2001:67c:4e8::/48, 2001:b28:f23c::/46) cannot bypass the tunnel on 4G/5G.
+        let ipv6 = NEIPv6Settings(addresses: ["fd00:198:18::1"], networkPrefixLengths: [64])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        ipv6.excludedRoutes = [
+            NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
+            NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+            NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+        ]
+        settings.ipv6Settings = ipv6
+
         let dns = NEDNSSettings(servers: ["198.18.0.2"])
         dns.matchDomains = [""]
         settings.dnsSettings = dns
@@ -125,6 +136,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             tunnel:
               mtu: 1500
               ipv4: 198.18.0.1
+              ipv6: 'fd00:198:18::1'
             socks5:
               port: \(socksPort)
               address: 127.0.0.1
@@ -138,7 +150,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               udp-copy-buffer-nums: 6
               max-session-count: 160
               connect-timeout: 8000
-              tcp-read-write-timeout: 120000
+              tcp-read-write-timeout: 300000
               udp-read-write-timeout: 30000
               log-level: warn
             """
@@ -171,6 +183,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let jsonStr = String(cString: buf)
             handler(jsonStr.data(using: .utf8))
+        } else if cmd == "CLEAR_LOGS" {
+            qb_ios_clear_logs()
+            handler("OK".data(using: .utf8))
         } else {
             handler(nil)
         }
@@ -256,9 +271,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         defer { freeifaddrs(ifaddrPtr) }
 
-        var wifiIdx: UInt32 = 0
-        var cellIdx: UInt32 = 0
-        var otherIdx: UInt32 = 0
+        var wifiV4Idx: UInt32 = 0
+        var cellV4Idx: UInt32 = 0
+        var otherV4Idx: UInt32 = 0
+        var wifiV6Idx: UInt32 = 0
+        var cellV6Idx: UInt32 = 0
+        var otherV6Idx: UInt32 = 0
 
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
@@ -272,6 +290,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let family = Int32(addr.pointee.sa_family)
             guard family == AF_INET || family == AF_INET6 else { continue }
+            // Skip link-local addresses (169.254.0.0/16 and fe80::/10) so an idle/disconnected
+            // en0 Wi-Fi interface never beats an active pdp_ip0 cellular interface.
+            if family == AF_INET {
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+                let a = (ip >> 24) & 0xFF
+                let b = (ip >> 16) & 0xFF
+                if a == 0 || a == 127 || (a == 169 && b == 254) {
+                    continue
+                }
+            } else {
+                let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                var in6 = sin6.sin6_addr
+                let (b0, b1) = withUnsafeBytes(of: &in6) { raw -> (UInt8, UInt8) in
+                    guard raw.count >= 2 else { return (0, 0) }
+                    return (raw[0], raw[1])
+                }
+                // Skip fe80::/10 link-local and ::1/::
+                if (b0 == 0xfe && (b1 & 0xc0) == 0x80) || b0 == 0x00 {
+                    continue
+                }
+            }
             let name = String(cString: current.pointee.ifa_name)
             if name.hasPrefix("lo") || name.hasPrefix("utun") || name.hasPrefix("ipsec")
                 || name.hasPrefix("awdl") || name.hasPrefix("llw") || name.hasPrefix("bridge")
@@ -280,22 +320,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let idx = if_nametoindex(name)
             guard idx > 0 else { continue }
-            if name == "en0" {
-                wifiIdx = idx
-            } else if name == "pdp_ip0" {
-                cellIdx = idx
-            } else if name.hasPrefix("en") && wifiIdx == 0 {
-                wifiIdx = idx
-            } else if name.hasPrefix("pdp_ip") && cellIdx == 0 {
-                cellIdx = idx
-            } else if otherIdx == 0 {
-                otherIdx = idx
+            if family == AF_INET {
+                if name == "en0" {
+                    wifiV4Idx = idx
+                } else if name == "pdp_ip0" {
+                    cellV4Idx = idx
+                } else if name.hasPrefix("en") && wifiV4Idx == 0 {
+                    wifiV4Idx = idx
+                } else if name.hasPrefix("pdp_ip") && cellV4Idx == 0 {
+                    cellV4Idx = idx
+                } else if otherV4Idx == 0 {
+                    otherV4Idx = idx
+                }
+            } else {
+                if name == "en0" {
+                    wifiV6Idx = idx
+                } else if name == "pdp_ip0" {
+                    cellV6Idx = idx
+                } else if name.hasPrefix("en") && wifiV6Idx == 0 {
+                    wifiV6Idx = idx
+                } else if name.hasPrefix("pdp_ip") && cellV6Idx == 0 {
+                    cellV6Idx = idx
+                } else if otherV6Idx == 0 {
+                    otherV6Idx = idx
+                }
             }
         }
 
-        if wifiIdx > 0 { return wifiIdx }
-        if cellIdx > 0 { return cellIdx }
-        return otherIdx
+        if wifiV4Idx > 0 { return wifiV4Idx }
+        if cellV4Idx > 0 { return cellV4Idx }
+        if otherV4Idx > 0 { return otherV4Idx }
+        if wifiV6Idx > 0 { return wifiV6Idx }
+        if cellV6Idx > 0 { return cellV6Idx }
+        return otherV6Idx
     }
 
     private func locateTunnelFileDescriptor() -> Int32? {

@@ -171,6 +171,15 @@ pub unsafe extern "C" fn qb_ios_status_json(out_buf: *mut c_char, out_len: usize
     write_c_string(out_buf, out_len, &json)
 }
 
+/// Clear the in-memory ring buffer of core operational logs.
+#[no_mangle]
+pub extern "C" fn qb_ios_clear_logs() {
+    let guard = CORE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = guard.as_ref() {
+        handle.engine.clear_logs();
+    }
+}
+
 /// Parsed `quicbraslet://v1?...` invite profile (parity with Android/Windows/Swift).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedProfileUri {
@@ -800,5 +809,108 @@ mod tests {
         }
 
         engine.stop();
+    }
+
+    #[tokio::test]
+    async fn test_split_tls_alert_retries_plain_direct_without_leaking_alert() {
+        // Mock strict TLS server: returns TLS Alert (0x15) if it receives split record (ver 0x0300),
+        // returns synthetic ServerHello (0x16 0x03 0x03 ... 0x02) on clean unsplit ClientHello.
+        let mock_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_up_addr = mock_up.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = mock_up.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        if let Ok(n) = s.read(&mut buf).await {
+                            if n >= 5 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] == 0x00 {
+                                // Reject SPLIT_0300_0304 with TLS protocol_version alert
+                                let _ = s
+                                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])
+                                    .await;
+                            } else if n >= 5 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] == 0x01 {
+                                let _ = s
+                                    .write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00])
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let cfg = IosCoreConfig {
+            mode: "local".to_string(),
+            allow_loopback_target_for_test: true,
+            override_direct_connect_for_test: Some(mock_up_addr),
+            ..IosCoreConfig::default()
+        };
+        let (engine, port) = Socks5Engine::start(cfg).await.unwrap();
+
+        let mut cli = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        cli.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        cli.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+
+        // CONNECT to example-strict.com:443
+        let host = b"strict-tls.example.com";
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        cli.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 10];
+        cli.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+
+        // Send valid synthetic TLS ClientHello (record version 0x0301) with SNI
+        let ch = build_synthetic_client_hello("strict-tls.example.com");
+        cli.write_all(&ch).await.unwrap();
+
+        let mut resp = [0u8; 9];
+        cli.read_exact(&mut resp).await.unwrap();
+        // Client must receive clean ServerHello (0x16), NEVER the rejected TLS Alert (0x15)!
+        assert_eq!(resp[0], 0x16);
+        assert_eq!(resp[5], 0x02);
+
+        engine.clear_logs();
+        assert!(engine.status_snapshot().logs.is_empty());
+        engine.stop();
+    }
+
+    fn build_synthetic_client_hello(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let mut ext = Vec::new();
+        let list_len = (3 + name.len()) as u16;
+        let ext_len = (2 + 3 + name.len()) as u16;
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&ext_len.to_be_bytes());
+        ext.extend_from_slice(&list_len.to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        ext.extend_from_slice(name);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0x00); // session id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let blen = body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
     }
 }

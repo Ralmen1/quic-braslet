@@ -4,16 +4,64 @@ import Security
 import SwiftUI
 
 enum VpnMode: String, CaseIterable, Identifiable {
-    case online
     case local
+    case online
 
     var id: String { rawValue }
 
     var titleRu: String {
         switch self {
-        case .online: return "Онлайн"
         case .local: return "Локально"
+        case .online: return "Онлайн"
         }
+    }
+}
+
+enum RingAccentKey: String, CaseIterable, Identifiable {
+    case emerald
+    case ocean
+    case violet
+    case amber
+    case rose
+    case cyan
+
+    var id: String { rawValue }
+
+    var labelRu: String {
+        switch self {
+        case .emerald: return "Изумруд"
+        case .ocean: return "Океан"
+        case .violet: return "Фиолет"
+        case .amber: return "Янтарь"
+        case .rose: return "Коралл"
+        case .cyan: return "Бирюза"
+        }
+    }
+
+    func color(dark: Bool) -> Color {
+        switch self {
+        case .emerald:
+            return dark ? Color(hex: 0x10B981) : Color(hex: 0x059669)
+        case .ocean:
+            return dark ? Color(hex: 0x3B82F6) : Color(hex: 0x2563EB)
+        case .violet:
+            return dark ? Color(hex: 0x8B5CF6) : Color(hex: 0x7C3AED)
+        case .amber:
+            return dark ? Color(hex: 0xF59E0B) : Color(hex: 0xD97706)
+        case .rose:
+            return dark ? Color(hex: 0xF43F5E) : Color(hex: 0xE11D48)
+        case .cyan:
+            return dark ? Color(hex: 0x06B6D4) : Color(hex: 0x0891B2)
+        }
+    }
+}
+
+extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
     }
 }
 
@@ -37,6 +85,26 @@ struct CoreStatusDTO: Codable {
     var tx_bytes: UInt64 = 0
     var rx_bytes: UInt64 = 0
     var logs: [String] = []
+}
+
+struct IosUpdateInfo: Equatable {
+    let tag: String
+    let title: String
+    let downloadUrl: String
+    let notes: String
+}
+
+private struct GitHubReleaseDTO: Decodable {
+    let tag_name: String
+    let name: String?
+    let body: String?
+    let draft: Bool
+    let assets: [GitHubAssetDTO]
+}
+
+private struct GitHubAssetDTO: Decodable {
+    let name: String
+    let browser_download_url: String
 }
 
 private struct StoredProfileMeta: Codable {
@@ -95,6 +163,10 @@ private enum KeychainVault {
 
 @MainActor
 final class VpnManager: ObservableObject {
+    static let ksignRepoUrl =
+        "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/ksign-repo.json"
+    static let currentReleaseTag = "ios-beta-3"
+
     @Published var connectionStatus: NEVPNStatus = .disconnected
     @Published var mode: VpnMode = .online {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: Keys.mode) }
@@ -109,21 +181,57 @@ final class VpnManager: ObservableObject {
             updateActiveProfileRouteAll(routeAllApps)
         }
     }
+    @Published var enableTelegram: Bool = true {
+        didSet { UserDefaults.standard.set(enableTelegram, forKey: Keys.enableTelegram) }
+    }
+    @Published var debugMode: Bool = false {
+        didSet { UserDefaults.standard.set(debugMode, forKey: Keys.debugMode) }
+    }
+    @Published var extraDomains: [String] = [] {
+        didSet { UserDefaults.standard.set(extraDomains, forKey: Keys.extraDomains) }
+    }
+    @Published var isDarkTheme: Bool = true {
+        didSet { UserDefaults.standard.set(isDarkTheme, forKey: Keys.isDarkTheme) }
+    }
+    @Published var ringColorKey: RingAccentKey = .emerald {
+        didSet { UserDefaults.standard.set(ringColorKey.rawValue, forKey: Keys.ringColorKey) }
+    }
+
     @Published var coreStatus = CoreStatusDTO()
+    @Published var appLogs: [String] = []
     @Published var lastErrorMessage: String?
+    @Published var elapsedSeconds: Int = 0
+
+    @Published var availableUpdate: IosUpdateInfo?
+    @Published var updateStatusText: String?
+    @Published var isCheckingUpdate: Bool = false
 
     private var tunnelManager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollTimer: Timer?
+    private var clockTimer: Timer?
+    private var connectedDate: Date?
 
     private enum Keys {
         static let mode = "qb_ios_mode"
         static let profiles = "qb_ios_profiles_meta_v1"
         static let activeProfileId = "qb_ios_active_profile_id"
         static let routeAllApps = "qb_ios_route_all_apps"
+        static let enableTelegram = "qb_ios_enable_telegram"
+        static let debugMode = "qb_ios_debug_mode"
+        static let extraDomains = "qb_ios_extra_domains"
+        static let isDarkTheme = "qb_ios_dark_theme"
+        static let ringColorKey = "qb_ios_ring_color"
     }
 
-    /// Dynamically resolved from main Bundle ID so KSign Bundle-ID re-signing works automatically.
+    var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.2"
+    }
+
+    var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
+    }
+
     var tunnelBundleIdentifier: String {
         let mainId = Bundle.main.bundleIdentifier ?? "com.quicbraslet.ios"
         return "\(mainId).tunnel"
@@ -156,19 +264,85 @@ final class VpnManager: ObservableObject {
         }
     }
 
+    var combinedLogs: [String] {
+        var result: [String] = []
+        result.append(contentsOf: appLogs)
+        if !coreStatus.logs.isEmpty {
+            result.append(contentsOf: coreStatus.logs)
+        }
+        return result
+    }
+
+    var formattedElapsed: String {
+        let h = elapsedSeconds / 3600
+        let m = (elapsedSeconds % 3600) / 60
+        let s = elapsedSeconds % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+
     init() {
         loadPersistedState()
+        appendAppLog("QuicBraslet iOS v\(appVersion) (\(appBuild)) готов.")
         observeVpnStatus()
         Task {
             await loadOrRefreshManager()
+            await checkForUpdates(manual: false)
         }
     }
 
     deinit {
         pollTimer?.invalidate()
+        clockTimer?.invalidate()
         if let obs = statusObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+    }
+
+    func appendAppLog(_ message: String) {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        let line = "[\(df.string(from: Date()))] [APP] \(message)"
+        appLogs.append(line)
+        if appLogs.count > 100 {
+            appLogs.removeFirst(appLogs.count - 100)
+        }
+    }
+
+    func clearLogs() {
+        appLogs.removeAll()
+        coreStatus.logs.removeAll()
+        if let session = tunnelManager?.connection as? NETunnelProviderSession,
+           session.status == .connected,
+           let payload = "CLEAR_LOGS".data(using: .utf8) {
+            try? session.sendProviderMessage(payload) { _ in }
+        }
+        appendAppLog("Логи очищены.")
+    }
+
+    func addExtraDomain(_ raw: String) -> String? {
+        let clean = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .components(separatedBy: "/").first?
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        guard !clean.isEmpty, clean.contains("."), clean.count <= 253 else {
+            return "Укажите корректный домен, например example.com."
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-"))
+        guard clean.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return "Домен содержит недопустимые символы."
+        }
+        if !extraDomains.contains(clean) {
+            extraDomains.append(clean)
+            appendAppLog("Добавлен домен через мост: \(clean)")
+        }
+        return nil
+    }
+
+    func removeExtraDomain(_ domain: String) {
+        extraDomains.removeAll { $0 == domain }
     }
 
     func selectProfile(_ id: String) {
@@ -179,6 +353,7 @@ final class VpnManager: ObservableObject {
         } else {
             routeAllApps = prof.routeAllApps
         }
+        appendAppLog("Выбран профиль: \(prof.name)")
     }
 
     func upsertProfile(_ profile: ServerProfile, selectAfter: Bool = true) {
@@ -192,6 +367,7 @@ final class VpnManager: ObservableObject {
             KeychainVault.saveToken(merged.token, profileId: merged.id)
             profiles = [ServerProfile.makeBuiltinEu()] + updated
             persistProfiles()
+            appendAppLog("Обновлен профиль: \(merged.name)")
             if selectAfter {
                 selectProfile(merged.id)
             }
@@ -200,6 +376,7 @@ final class VpnManager: ObservableObject {
             KeychainVault.saveToken(profile.token, profileId: profile.id)
             profiles = [ServerProfile.makeBuiltinEu()] + updated
             persistProfiles()
+            appendAppLog("Добавлен профиль: \(profile.name)")
             if selectAfter {
                 selectProfile(profile.id)
             }
@@ -208,12 +385,14 @@ final class VpnManager: ObservableObject {
 
     func deleteProfile(_ id: String) {
         guard id != BuiltinDefaults.profileId else { return }
+        let name = profiles.first(where: { $0.id == id })?.name ?? id
         KeychainVault.deleteToken(profileId: id)
         profiles.removeAll { $0.id == id }
         if activeProfileId == id {
             selectProfile(BuiltinDefaults.profileId)
         }
         persistProfiles()
+        appendAppLog("Удален профиль: \(name)")
     }
 
     func toggleConnection() {
@@ -234,20 +413,24 @@ final class VpnManager: ObservableObject {
             guard ProfileUriParser.parseEndpoint(prof.euEndpoint) != nil,
                   ProfileUriParser.isValidToken(prof.token) else {
                 lastErrorMessage = "Проверьте адрес сервера и токен в выбранном профиле."
+                appendAppLog("Ошибка запуска: некорректный профиль.")
                 return
             }
         }
 
+        appendAppLog("Запуск туннеля: режим=\(mode.rawValue), профиль=\(prof.name), tg=\(enableTelegram ? "on" : "off")")
         do {
             let manager = try await ensureConfiguredManager(for: prof)
             try manager.connection.startVPNTunnel()
             startPolling()
         } catch {
             lastErrorMessage = "Не удалось запустить туннель: \(error.localizedDescription)"
+            appendAppLog("Ошибка запуска VPN: \(error.localizedDescription)")
         }
     }
 
     func disconnect() {
+        appendAppLog("Остановка туннеля...")
         tunnelManager?.connection.stopVPNTunnel()
         stopPolling()
     }
@@ -273,6 +456,80 @@ final class VpnManager: ObservableObject {
         }
     }
 
+    func checkForUpdates(manual: Bool) async {
+        if isCheckingUpdate { return }
+        isCheckingUpdate = true
+        if manual {
+            updateStatusText = "Проверка обновлений..."
+        }
+        defer { isCheckingUpdate = false }
+
+        guard let url = URL(string: "https://api.github.com/repos/Ralmen1/quic-braslet/releases?per_page=10") else {
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("QuicBraslet-iOS/\(appVersion)", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                if manual {
+                    updateStatusText = "Не удалось получить список релизов."
+                }
+                return
+            }
+            let releases = try JSONDecoder().decode([GitHubReleaseDTO].self, from: data)
+            let iosRelease = releases.first(where: { rel in
+                !rel.draft && rel.assets.contains(where: { $0.name.lowercased().hasSuffix(".ipa") })
+            })
+            guard let latest = iosRelease,
+                  let ipaAsset = latest.assets.first(where: { $0.name.lowercased().hasSuffix(".ipa") }) else {
+                if manual {
+                    updateStatusText = "Установлена актуальная версия (\(appVersion))."
+                }
+                return
+            }
+
+            if isNewerReleaseTag(latest.tag_name, than: Self.currentReleaseTag) {
+                let info = IosUpdateInfo(
+                    tag: latest.tag_name,
+                    title: latest.name ?? latest.tag_name,
+                    downloadUrl: ipaAsset.browser_download_url,
+                    notes: latest.body ?? ""
+                )
+                availableUpdate = info
+                updateStatusText = "Доступно обновление: \(latest.tag_name)"
+                appendAppLog("Найдено обновление iOS: \(latest.tag_name)")
+            } else {
+                availableUpdate = nil
+                if manual {
+                    updateStatusText = "Установлена последняя версия \(appVersion) (\(Self.currentReleaseTag))."
+                }
+            }
+        } catch {
+            if manual {
+                updateStatusText = "Ошибка проверки: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func isNewerReleaseTag(_ candidate: String, than current: String) -> Bool {
+        if candidate == current { return false }
+        let cNum = extractTrailingNumber(candidate)
+        let curNum = extractTrailingNumber(current)
+        if candidate.hasPrefix("ios-beta-") && current.hasPrefix("ios-beta-"),
+           let a = cNum, let b = curNum {
+            return a > b
+        }
+        return candidate.compare(current, options: .numeric) == .orderedDescending
+    }
+
+    private func extractTrailingNumber(_ tag: String) -> Int? {
+        guard let last = tag.split(separator: "-").last else { return nil }
+        return Int(last)
+    }
+
     private func loadOrRefreshManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -281,12 +538,14 @@ final class VpnManager: ObservableObject {
             }) ?? managers.first {
                 tunnelManager = existing
                 connectionStatus = existing.connection.status
+                syncConnectedClock(for: existing.connection)
                 if connectionStatus == .connected {
                     startPolling()
                 }
             }
         } catch {
             lastErrorMessage = "Не удалось загрузить настройки VPN: \(error.localizedDescription)"
+            appendAppLog("Ошибка загрузки VPN-профиля: \(error.localizedDescription)")
         }
     }
 
@@ -310,8 +569,9 @@ final class VpnManager: ObservableObject {
             "msk_endpoint": (mode == .online && !profile.builtin) ? profile.mskEndpoint : "",
             "msk_spki_pin": (mode == .online && !profile.builtin) ? profile.mskSpkiPin : "",
             "route_all_apps": effectiveRouteAll,
-            "enable_telegram": true,
-            "debug_mode": false,
+            "extra_domains": profile.builtin ? [] : extraDomains,
+            "enable_telegram": enableTelegram,
+            "debug_mode": debugMode,
         ]
         let configData = try JSONSerialization.data(withJSONObject: configPayload)
         let configJson = String(data: configData, encoding: .utf8) ?? "{\"mode\":\"local\"}"
@@ -337,10 +597,18 @@ final class VpnManager: ObservableObject {
                   let conn = notification.object as? NEVPNConnection else { return }
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                let prev = self.connectionStatus
                 self.connectionStatus = conn.status
+                self.syncConnectedClock(for: conn)
                 if conn.status == .connected {
+                    if prev != .connected {
+                        self.appendAppLog("Туннель подключен (\(self.mode.titleRu)).")
+                    }
                     self.startPolling()
                 } else if conn.status == .disconnected || conn.status == .invalid {
+                    if prev == .connected || prev == .connecting {
+                        self.appendAppLog("Туннель отключен.")
+                    }
                     self.stopPolling()
                     self.coreStatus.running = false
                     self.coreStatus.active_conns = 0
@@ -349,10 +617,37 @@ final class VpnManager: ObservableObject {
         }
     }
 
+    private func syncConnectedClock(for conn: NEVPNConnection) {
+        if conn.status == .connected {
+            connectedDate = conn.connectedDate ?? Date()
+            updateElapsedNow()
+            if clockTimer == nil {
+                clockTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.updateElapsedNow()
+                    }
+                }
+            }
+        } else {
+            clockTimer?.invalidate()
+            clockTimer = nil
+            connectedDate = nil
+            elapsedSeconds = 0
+        }
+    }
+
+    private func updateElapsedNow() {
+        guard let start = connectedDate else {
+            elapsedSeconds = 0
+            return
+        }
+        elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
+    }
+
     private func startPolling() {
         pollTimer?.invalidate()
         pollStatusOnce()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollStatusOnce()
             }
@@ -365,12 +660,30 @@ final class VpnManager: ObservableObject {
     }
 
     private func loadPersistedState() {
-        if let rawMode = UserDefaults.standard.string(forKey: Keys.mode),
+        let ud = UserDefaults.standard
+        if let rawMode = ud.string(forKey: Keys.mode),
            let parsed = VpnMode(rawValue: rawMode) {
             mode = parsed
         }
+        if ud.object(forKey: Keys.enableTelegram) != nil {
+            enableTelegram = ud.bool(forKey: Keys.enableTelegram)
+        }
+        if ud.object(forKey: Keys.debugMode) != nil {
+            debugMode = ud.bool(forKey: Keys.debugMode)
+        }
+        if let domains = ud.stringArray(forKey: Keys.extraDomains) {
+            extraDomains = domains
+        }
+        if ud.object(forKey: Keys.isDarkTheme) != nil {
+            isDarkTheme = ud.bool(forKey: Keys.isDarkTheme)
+        }
+        if let rawRing = ud.string(forKey: Keys.ringColorKey),
+           let parsedRing = RingAccentKey(rawValue: rawRing) {
+            ringColorKey = parsedRing
+        }
+
         var loaded: [ServerProfile] = [ServerProfile.makeBuiltinEu()]
-        if let data = UserDefaults.standard.data(forKey: Keys.profiles),
+        if let data = ud.data(forKey: Keys.profiles),
            let metas = try? JSONDecoder().decode([StoredProfileMeta].self, from: data) {
             for m in metas where m.id != BuiltinDefaults.profileId {
                 let token = KeychainVault.loadToken(profileId: m.id)
@@ -391,14 +704,14 @@ final class VpnManager: ObservableObject {
             }
         }
         profiles = loaded
-        if let savedId = UserDefaults.standard.string(forKey: Keys.activeProfileId),
+        if let savedId = ud.string(forKey: Keys.activeProfileId),
            loaded.contains(where: { $0.id == savedId }) {
             activeProfileId = savedId
         } else {
             activeProfileId = BuiltinDefaults.profileId
         }
         let active = activeProfile
-        routeAllApps = active.builtin ? false : UserDefaults.standard.bool(forKey: Keys.routeAllApps)
+        routeAllApps = active.builtin ? false : ud.bool(forKey: Keys.routeAllApps)
     }
 
     private func updateActiveProfileRouteAll(_ newValue: Bool) {

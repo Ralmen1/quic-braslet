@@ -10,7 +10,7 @@
 
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,9 +39,19 @@ use crate::net::secure_dns::SecureDnsResolver;
 use crate::net::types::{
     domain_matches, is_local_infra_or_direct, is_public_unicast_ip, is_public_unicast_ipv4,
     is_ru_excluded, is_tcp_bridge_domain, is_telegram_dc_ip, parse_endpoint, redact_secrets,
-    write_all_flush_timeout, PortExclusions, DEFAULT_TCP_BRIDGE_SUFFIXES, PRE_PIPE_WRITE_TIMEOUT,
+    write_all_flush_timeout, PortExclusions, DEFAULT_TCP_BRIDGE_SUFFIXES,
+    GEO_FORCE_RELAY_ONLY_SUFFIXES, GOOGLE_SEARCH_BYPASS_SKIP, PRE_PIPE_WRITE_TIMEOUT,
     PUBLIC_EU_ENDPOINT, PUBLIC_EU_SPKI_PINS, PUBLIC_QUIC_TOKEN,
 };
+
+const TELEGRAM_BRIDGE_SUFFIXES: &[&str] = &[
+    "telegram.org",
+    "t.me",
+    "telegram.me",
+    "tdesktop.com",
+    "telegra.ph",
+    "telesco.pe",
+];
 
 const MAX_CONCURRENT_CONNS: usize = 192;
 const MAX_LOG_LINES: usize = 200;
@@ -161,6 +171,7 @@ pub struct CoreStatusSnapshot {
 
 pub struct LogRing {
     lines: Mutex<VecDeque<String>>,
+    throttle: Mutex<HashMap<String, Instant>>,
     extra_secrets: Vec<String>,
 }
 
@@ -168,6 +179,7 @@ impl LogRing {
     pub fn new(extra_secrets: Vec<String>) -> Self {
         Self {
             lines: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
+            throttle: Mutex::new(HashMap::new()),
             extra_secrets,
         }
     }
@@ -188,6 +200,30 @@ impl LogRing {
             guard.pop_front();
         }
         guard.push_back(line);
+    }
+
+    pub fn push_throttled(&self, key: &str, raw: &str, min_gap: Duration) {
+        let now = Instant::now();
+        {
+            let mut map = self.throttle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = map.get(key) {
+                if now.duration_since(*prev) < min_gap {
+                    return;
+                }
+            }
+            if map.len() > 256 {
+                map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+            }
+            map.insert(key.to_string(), now);
+        }
+        self.push(raw);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        let mut map = self.throttle.lock().unwrap_or_else(|e| e.into_inner());
+        map.clear();
     }
 
     pub fn snapshot(&self) -> Vec<String> {
@@ -502,7 +538,7 @@ impl Socks5Engine {
                         let log_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| {
                             log_ring.push(&m);
                         });
-                        if let Ok(relay) = TokenRelayClient::connect_pinned(
+                        match TokenRelayClient::connect_pinned(
                             "EU",
                             &primary.host,
                             primary.port,
@@ -515,8 +551,21 @@ impl Socks5Engine {
                             Some(log_cb),
                             None,
                         ) {
-                            *eng_bg.relay_client.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(relay);
+                            Ok(relay) => {
+                                eng_bg.helper_ok_seen.store(true, Ordering::Relaxed);
+                                eng_bg.logs.push(&format!(
+                                    "[EU] Контрольный канал подключен: {}:{}",
+                                    primary.host, primary.port
+                                ));
+                                *eng_bg.relay_client.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(relay);
+                            }
+                            Err(err) => {
+                                eng_bg.logs.push(&format!(
+                                    "[EU] Ошибка контрольного канала: {}",
+                                    err
+                                ));
+                            }
                         }
                     });
                 }
@@ -545,6 +594,10 @@ impl Socks5Engine {
             relay.close();
         }
         self.logs.push("Ядро QuicBraslet iOS остановлено.");
+    }
+
+    pub fn clear_logs(&self) {
+        self.logs.clear();
     }
 
     pub fn status_snapshot(&self) -> CoreStatusSnapshot {
@@ -619,6 +672,13 @@ impl Socks5Engine {
             return true;
         }
         domain_matches(&h, DEFAULT_TCP_BRIDGE_SUFFIXES)
+            || domain_matches(&h, GEO_FORCE_RELAY_ONLY_SUFFIXES)
+            || (self.cfg.enable_telegram && domain_matches(&h, TELEGRAM_BRIDGE_SUFFIXES))
+    }
+
+    fn is_google_search_skip_host(host: &str) -> bool {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        !h.is_empty() && domain_matches(&h, GOOGLE_SEARCH_BYPASS_SKIP)
     }
 
     fn should_drop_quic(&self, dst_ip: IpAddr, host_opt: Option<&str>) -> bool {
@@ -893,9 +953,33 @@ impl Socks5Engine {
             return;
         }
 
-        let is_client_first_port = matches!(port, 80 | 443 | 2053 | 2083 | 2087 | 2096 | 8080 | 8443);
-        let peek_timeout = if is_client_first_port {
+        // Fast path for Telegram DC IPs (IPv4 & IPv6): dial the real DC IP directly over EU Bridge
+        // with zero ClientHello peek delay so MTProto Obfuscated2 / Fake-TLS cover SNIs never hijack
+        // the destination host and persistent chat sockets connect immediately.
+        let bridge_available = self.is_online && self.primary_helper.is_some();
+        let is_tg_dc = dst_ip_opt.is_some_and(is_telegram_dc_ip) && self.cfg.enable_telegram;
+        if is_tg_dc && bridge_available {
+            if let Some(tg_ip) = dst_ip_opt {
+                let tg_host = tg_ip.to_string();
+                let tg_key = match tg_ip {
+                    IpAddr::V4(v4) => TelemetryKey::from_raw_ipv4(v4).brain_key().into_owned(),
+                    IpAddr::V6(_) => tg_host.clone(),
+                };
+                self.log_route_event(
+                    &format!("tg:{}", tg_host),
+                    &format!("[TG] {}:{} -> EU мост", tg_host, port),
+                );
+                let _ = self
+                    .serve_via_eu_bridge(cli, &tg_host, port, &[], false, &tg_key, true)
+                    .await;
+                return;
+            }
+        }
+
+        let peek_timeout = if matches!(port, 80 | 443 | 2053 | 2083 | 2087 | 2096 | 8080 | 8443) {
             Duration::from_millis(1200)
+        } else if matches!(port, 5222 | 5228) {
+            Duration::from_millis(400)
         } else {
             Duration::from_millis(250)
         };
@@ -928,11 +1012,15 @@ impl Socks5Engine {
                 .or(sni_clean),
         };
 
-        let is_tg_dc = dst_ip_opt.is_some_and(is_telegram_dc_ip) && self.cfg.enable_telegram;
         let is_ru_direct = !is_tg_dc
             && resolved_host
                 .as_deref()
                 .is_some_and(is_ru_or_local_host);
+        let is_google_skip_direct = !self.route_all_apps
+            && !is_tg_dc
+            && resolved_host
+                .as_deref()
+                .is_some_and(Self::is_google_search_skip_host);
 
         let telemetry_key = if let Some(ref h) = resolved_host {
             TelemetryKey::domain_normalized(h).unwrap_or_else(|| match dst_ip_opt {
@@ -947,16 +1035,16 @@ impl Socks5Engine {
         let brain_key_str = telemetry_key.brain_key().into_owned();
 
         // Decide whether to go straight to EU Bridge in Online mode
-        let bridge_available = self.is_online && self.primary_helper.is_some();
         let explicit_bridge = bridge_available
             && !is_ru_direct
+            && !is_google_skip_direct
             && (is_tg_dc
                 || self.route_all_apps
                 || resolved_host
                     .as_deref()
                     .is_some_and(|h| self.is_explicit_bridge_host(h)));
 
-        let brain_wants_bridge = if bridge_available && !is_ru_direct && !explicit_bridge {
+        let brain_wants_bridge = if bridge_available && !is_ru_direct && !is_google_skip_direct && !explicit_bridge {
             let mut b = self.brain.lock().unwrap_or_else(|e| e.into_inner());
             let dec = b.select_route(&brain_key_str, now_unix_s(), true, false);
             dec.choice == RouteChoice::Bridge
@@ -964,12 +1052,25 @@ impl Socks5Engine {
             false
         };
 
-        let dial_host_for_bridge = resolved_host
-            .clone()
-            .or_else(|| dst_ip_opt.map(|ip| ip.to_string()))
-            .unwrap_or_default();
+        let dial_host_for_bridge = if is_tg_dc {
+            dst_ip_opt.map(|ip| ip.to_string()).unwrap_or_default()
+        } else {
+            resolved_host
+                .clone()
+                .or_else(|| dst_ip_opt.map(|ip| ip.to_string()))
+                .unwrap_or_default()
+        };
 
         if (explicit_bridge || brain_wants_bridge) && !dial_host_for_bridge.is_empty() {
+            let tag = if brain_wants_bridge && !explicit_bridge {
+                "BRAIN->EU"
+            } else {
+                "EU"
+            };
+            self.log_route_event(
+                &format!("bridge:{}", dial_host_for_bridge),
+                &format!("[{}] {}:{}", tag, dial_host_for_bridge, port),
+            );
             if self
                 .serve_via_eu_bridge(
                     cli,
@@ -1013,8 +1114,12 @@ impl Socks5Engine {
             }
         };
 
-        // Direct passthrough for RU / local infra
-        if is_ru_direct {
+        // Direct passthrough for RU / local infra / Google Search (never corrupt Google GFE with 0x0300 split)
+        if is_ru_direct || is_google_skip_direct {
+            if self.cfg.debug_mode {
+                let label = resolved_host.as_deref().unwrap_or("direct");
+                self.logs.push(&format!("[DIRECT] {}:{}", label, port));
+            }
             self.serve_direct_passthrough(cli, connect_addr, &initial)
                 .await;
             return;
@@ -1261,13 +1366,13 @@ impl Socks5Engine {
         }
 
         // Pre-commit handshake probe: read first response chunk from upstream before committing
-        // to the client stream, so if DPI resets/drops/stalls the ClientHello we can seamlessly
-        // retry the exact same TCP connection over the SPKI-pinned EU Bridge!
-        if !initial.is_empty() && bridge_available && !target_host.is_empty() {
+        // to the client stream, so if strict servers reject SPLIT_0300_0304 with a TLS Alert (0x15)
+        // or DPI resets/drops/stalls the ClientHello, we seamlessly retry plain direct or EU Bridge!
+        if !initial.is_empty() && (bridge_available || (is_tls && tls_record_split_used)) {
             let mut first_resp = vec![0u8; 4096];
             let probe_timeout = Duration::from_millis(2800);
             match tokio::time::timeout(probe_timeout, up.read(&mut first_resp)).await {
-                Ok(Ok(n)) if n > 0 => {
+                Ok(Ok(n)) if n > 0 && !(is_tls && tls_record_split_used && first_resp[0] == 0x15) => {
                     first_resp.truncate(n);
                     self.local_bypass_conns.fetch_add(1, Ordering::Relaxed);
                     self.tx_bytes
@@ -1309,6 +1414,87 @@ impl Socks5Engine {
                     let _ = b.observe_flow_with_mode(brain_key, sample, false);
                     return;
                 }
+                Ok(Ok(n)) if n > 0 => {
+                    // Server sent a TLS Alert (0x15) rejecting SPLIT_0300_0304 (e.g. Google/Meta).
+                    // Never commit the alert to Safari/app: retry clean unsplit direct TLS first,
+                    // then fall back to EU Bridge if blocked!
+                    drop(up);
+                    self.log_route_event(
+                        &format!("split_alert:{}", target_host),
+                        &format!("[SPLIT->DIRECT] {}:{} (TLS Alert)", target_host, target_port),
+                    );
+                    if let Ok(mut plain_up) = connect_outbound_tcp(connect_addr, TCP_CONNECT_TIMEOUT).await {
+                        if write_all_flush_timeout(&mut plain_up, initial, PRE_PIPE_WRITE_TIMEOUT)
+                            .await
+                            .is_ok()
+                        {
+                            let mut plain_resp = vec![0u8; 4096];
+                            if let Ok(Ok(pn)) = tokio::time::timeout(
+                                Duration::from_millis(2500),
+                                plain_up.read(&mut plain_resp),
+                            )
+                            .await
+                            {
+                                if pn > 0 && plain_resp[0] != 0x15 {
+                                    plain_resp.truncate(pn);
+                                    self.direct_conns.fetch_add(1, Ordering::Relaxed);
+                                    self.tx_bytes
+                                        .fetch_add(initial.len() as u64, Ordering::Relaxed);
+                                    self.rx_bytes.fetch_add(pn as u64, Ordering::Relaxed);
+                                    let mut cli_w = cli;
+                                    if write_all_flush_timeout(
+                                        &mut cli_w,
+                                        &plain_resp,
+                                        PRE_PIPE_WRITE_TIMEOUT,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let (mut cli_r, mut cli_w2) = cli_w.into_split();
+                                    let (mut up_r, mut up_w) = plain_up.into_split();
+                                    let (r1, r2) = tokio::join!(
+                                        tokio::io::copy(&mut cli_r, &mut up_w),
+                                        tokio::io::copy(&mut up_r, &mut cli_w2)
+                                    );
+                                    if let Ok(tx) = r1 {
+                                        self.tx_bytes.fetch_add(tx, Ordering::Relaxed);
+                                    }
+                                    if let Ok(rx) = r2 {
+                                        self.rx_bytes.fetch_add(rx, Ordering::Relaxed);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    self.observe_local_failure(
+                        brain_key,
+                        initial.len() as u64,
+                        started.elapsed(),
+                        FlowTermination::UpstreamResetOrEof,
+                        true,
+                    );
+                    if bridge_available && !target_host.is_empty() {
+                        self.log_route_event(
+                            &format!("fallback:{}", target_host),
+                            &format!("[SPLIT->EU] {}:{}", target_host, target_port),
+                        );
+                        let _ = self
+                            .serve_via_eu_bridge(
+                                cli,
+                                target_host,
+                                target_port,
+                                initial,
+                                is_tls,
+                                brain_key,
+                                false,
+                            )
+                            .await;
+                    }
+                    return;
+                }
                 Ok(Ok(_)) => {
                     drop(up);
                     self.observe_local_failure(
@@ -1318,17 +1504,23 @@ impl Socks5Engine {
                         FlowTermination::UpstreamResetOrEof,
                         false,
                     );
-                    let _ = self
-                        .serve_via_eu_bridge(
-                            cli,
-                            target_host,
-                            target_port,
-                            initial,
-                            is_tls,
-                            brain_key,
-                            false,
-                        )
-                        .await;
+                    if bridge_available && !target_host.is_empty() {
+                        self.log_route_event(
+                            &format!("fallback:{}", target_host),
+                            &format!("[SPLIT->EU] {}:{} (EOF)", target_host, target_port),
+                        );
+                        let _ = self
+                            .serve_via_eu_bridge(
+                                cli,
+                                target_host,
+                                target_port,
+                                initial,
+                                is_tls,
+                                brain_key,
+                                false,
+                            )
+                            .await;
+                    }
                     return;
                 }
                 Ok(Err(_)) => {
@@ -1340,17 +1532,23 @@ impl Socks5Engine {
                         FlowTermination::UpstreamResetOrEof,
                         true,
                     );
-                    let _ = self
-                        .serve_via_eu_bridge(
-                            cli,
-                            target_host,
-                            target_port,
-                            initial,
-                            is_tls,
-                            brain_key,
-                            false,
-                        )
-                        .await;
+                    if bridge_available && !target_host.is_empty() {
+                        self.log_route_event(
+                            &format!("fallback:{}", target_host),
+                            &format!("[SPLIT->EU] {}:{} (RST)", target_host, target_port),
+                        );
+                        let _ = self
+                            .serve_via_eu_bridge(
+                                cli,
+                                target_host,
+                                target_port,
+                                initial,
+                                is_tls,
+                                brain_key,
+                                false,
+                            )
+                            .await;
+                    }
                     return;
                 }
                 Err(_) => {
@@ -1362,17 +1560,23 @@ impl Socks5Engine {
                         FlowTermination::UpstreamTimeout,
                         false,
                     );
-                    let _ = self
-                        .serve_via_eu_bridge(
-                            cli,
-                            target_host,
-                            target_port,
-                            initial,
-                            is_tls,
-                            brain_key,
-                            false,
-                        )
-                        .await;
+                    if bridge_available && !target_host.is_empty() {
+                        self.log_route_event(
+                            &format!("fallback:{}", target_host),
+                            &format!("[SPLIT->EU] {}:{} (таймаут)", target_host, target_port),
+                        );
+                        let _ = self
+                            .serve_via_eu_bridge(
+                                cli,
+                                target_host,
+                                target_port,
+                                initial,
+                                is_tls,
+                                brain_key,
+                                false,
+                            )
+                            .await;
+                    }
                     return;
                 }
             }
@@ -1473,10 +1677,26 @@ impl Socks5Engine {
                     }
                 }
                 if self.cfg.debug_mode {
-                    self.logs.push(&format!("Ошибка моста: {}", primary_err));
+                    self.logs
+                        .push(&format!("[ERR] Мост ({}:{}): {}", target_host, target_port, primary_err));
+                } else {
+                    self.logs.push_throttled(
+                        "err:bridge",
+                        &format!("[ERR] Мост ({}:{}): {}", target_host, target_port, primary_err),
+                        Duration::from_secs(6),
+                    );
                 }
                 None
             }
+        }
+    }
+
+    fn log_route_event(&self, key: &str, msg: &str) {
+        if self.cfg.debug_mode {
+            self.logs.push(msg);
+        } else {
+            self.logs
+                .push_throttled(key, msg, Duration::from_secs(20));
         }
     }
 
@@ -1856,7 +2076,7 @@ async fn pipe_helper_stream_bidir(
     let started = Instant::now();
     let (mut cli_r, mut cli_w) = cli.into_split();
     let (mut up_r, mut up_w) = tokio::io::split(up);
-    let idle = Duration::from_secs(90);
+    let idle = Duration::from_secs(300);
 
     let c2u = async {
         let mut buf = vec![0u8; 8192];

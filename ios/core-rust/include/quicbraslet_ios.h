@@ -42,6 +42,11 @@ void qb_ios_set_outbound_iface(uint32_t ifindex);
  */
 size_t qb_ios_status_json(char *out_buf, size_t out_len);
 
+/**
+ * Clear the in-memory ring buffer of core operational logs.
+ */
+void qb_ios_clear_logs(void);
+
 #ifdef __cplusplus
 }
 #endif
