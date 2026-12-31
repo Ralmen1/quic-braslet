@@ -1373,7 +1373,7 @@ fn is_apple_system_root_symlink(ancestor: &std::path::Path) -> bool {
     };
     matches!(
         std::fs::read_link(ancestor).ok().and_then(|p| p.to_str().map(str::to_string)),
-        Some(ref t) if t == expected_target || t == format!("/{expected_target}")
+        Some(ref t) if t.trim_start_matches('/') == expected_target
     )
 }
 
