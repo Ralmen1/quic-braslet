@@ -3,7 +3,7 @@ import NetworkExtension
 import Security
 import SwiftUI
 
-enum VpnMode: String, CaseIterable, Identifiable {
+enum VpnMode: String, CaseIterable, Identifiable, Sendable {
     case local
     case online
 
@@ -17,7 +17,7 @@ enum VpnMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum RingAccentKey: String, CaseIterable, Identifiable {
+enum RingAccentKey: String, CaseIterable, Identifiable, Sendable {
     case emerald
     case ocean
     case violet
@@ -65,7 +65,7 @@ extension Color {
     }
 }
 
-struct CoreStatusDTO: Codable {
+struct CoreStatusDTO: Codable, Sendable {
     var running: Bool = false
     var mode: String = "local"
     var socks_port: UInt16 = 0
@@ -87,11 +87,33 @@ struct CoreStatusDTO: Codable {
     var logs: [String] = []
 }
 
-struct IosUpdateInfo: Equatable {
+struct IosUpdateInfo: Equatable, Sendable {
     let tag: String
     let title: String
     let downloadUrl: String
     let notes: String
+}
+
+struct TrafficPoint: Identifiable, Sendable {
+    let id = UUID()
+    let rxBps: Double
+    let txBps: Double
+}
+
+struct DiagCheckResult: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let host: String
+    let status: DiagStatus
+    let latencyMs: Int?
+    let detail: String
+}
+
+enum DiagStatus: Equatable, Sendable {
+    case pending
+    case ok
+    case warn
+    case fail
 }
 
 private struct GitHubReleaseDTO: Decodable {
@@ -165,7 +187,7 @@ private enum KeychainVault {
 final class VpnManager: ObservableObject {
     static let ksignRepoUrl =
         "https://raw.githubusercontent.com/Ralmen1/quic-braslet/ios-beta/ios/ksign-repo.json"
-    static let currentReleaseTag = "ios-beta-5"
+    static let currentReleaseTag = "ios-beta-6"
     static let statusHttpPort: UInt16 = 19818
 
     @Published var connectionStatus: NEVPNStatus = .disconnected
@@ -200,8 +222,19 @@ final class VpnManager: ObservableObject {
     @Published var ringColorKey: RingAccentKey = .emerald {
         didSet { UserDefaults.standard.set(ringColorKey.rawValue, forKey: Keys.ringColorKey) }
     }
+    @Published var ringWidth: Double = 3.0 {
+        didSet { UserDefaults.standard.set(ringWidth, forKey: Keys.ringWidth) }
+    }
+    @Published var ringGlow: Bool = true {
+        didSet { UserDefaults.standard.set(ringGlow, forKey: Keys.ringGlow) }
+    }
 
     @Published var coreStatus = CoreStatusDTO()
+    @Published var trafficHistory: [TrafficPoint] = []
+    @Published var rxSpeedBps: Double = 0
+    @Published var txSpeedBps: Double = 0
+    @Published var diagResults: [DiagCheckResult] = []
+    @Published var isRunningDiag: Bool = false
     @Published var appLogs: [String] = []
     @Published var lastErrorMessage: String?
     @Published var elapsedSeconds: Int = 0
@@ -215,6 +248,9 @@ final class VpnManager: ObservableObject {
     private var pollTimer: Timer?
     private var clockTimer: Timer?
     private var connectedDate: Date?
+    private var lastSampleRx: UInt64 = 0
+    private var lastSampleTx: UInt64 = 0
+    private var lastSampleAt: Date?
     private var statusToken: String = ""
     private var loopbackSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -235,14 +271,16 @@ final class VpnManager: ObservableObject {
         static let extraDomains = "qb_ios_extra_domains"
         static let isDarkTheme = "qb_ios_dark_theme"
         static let ringColorKey = "qb_ios_ring_color"
+        static let ringWidth = "qb_ios_ring_width"
+        static let ringGlow = "qb_ios_ring_glow"
     }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.4"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.5"
     }
 
     var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6"
     }
 
     var tunnelBundleIdentifier: String {
@@ -366,6 +404,11 @@ final class VpnManager: ObservableObject {
         extraDomains.removeAll { $0 == domain }
     }
 
+    func clearExtraDomains() {
+        extraDomains.removeAll()
+        appendAppLog("Список своих доменов очищен.")
+    }
+
     func selectProfile(_ id: String) {
         guard let prof = profiles.first(where: { $0.id == id }) else { return }
         activeProfileId = prof.id
@@ -475,7 +518,7 @@ final class VpnManager: ObservableObject {
                    let data = data,
                    let decoded = try? JSONDecoder().decode(CoreStatusDTO.self, from: data) {
                     Task { @MainActor [weak self] in
-                        self?.coreStatus = decoded
+                        self?.applyCoreStatus(decoded)
                     }
                     return
                 }
@@ -501,12 +544,130 @@ final class VpnManager: ObservableObject {
                     return
                 }
                 Task { @MainActor [weak self] in
-                    self?.coreStatus = decoded
+                    self?.applyCoreStatus(decoded)
                 }
             }
         } catch {
             // Fallback IPC ignored when loopback channel is active
         }
+    }
+
+    private func applyCoreStatus(_ decoded: CoreStatusDTO) {
+        let now = Date()
+        if let prevAt = lastSampleAt {
+            let dt = max(now.timeIntervalSince(prevAt), 0.25)
+            let dRx = decoded.rx_bytes >= lastSampleRx ? Double(decoded.rx_bytes - lastSampleRx) : 0
+            let dTx = decoded.tx_bytes >= lastSampleTx ? Double(decoded.tx_bytes - lastSampleTx) : 0
+            rxSpeedBps = dRx / dt
+            txSpeedBps = dTx / dt
+            trafficHistory.append(TrafficPoint(rxBps: rxSpeedBps, txBps: txSpeedBps))
+            if trafficHistory.count > 36 {
+                trafficHistory.removeFirst(trafficHistory.count - 36)
+            }
+        }
+        lastSampleRx = decoded.rx_bytes
+        lastSampleTx = decoded.tx_bytes
+        lastSampleAt = now
+        coreStatus = decoded
+    }
+
+    func runDiagnostics() async {
+        if isRunningDiag { return }
+        isRunningDiag = true
+        defer { isRunningDiag = false }
+
+        let targets: [(idx: Int, id: String, title: String, host: String, url: String)] = [
+            (0, "google", "Google", "www.google.com", "https://www.google.com/generate_204"),
+            (1, "youtube", "YouTube", "www.youtube.com", "https://www.youtube.com/generate_204"),
+            (2, "instagram", "Instagram", "www.instagram.com", "https://www.instagram.com/"),
+            (3, "x", "X (Twitter)", "x.com", "https://x.com/"),
+            (4, "telegram", "Telegram Web", "web.telegram.org", "https://web.telegram.org/"),
+            (5, "rutracker", "RuTracker", "rutracker.org", "https://rutracker.org/"),
+        ]
+
+        diagResults = targets.map {
+            DiagCheckResult(id: $0.id, title: $0.title, host: $0.host, status: .pending, latencyMs: nil, detail: "Проверка...")
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6.0
+        cfg.timeoutIntervalForResource = 7.0
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        await withTaskGroup(of: (Int, DiagCheckResult).self) { group in
+            for item in targets {
+                group.addTask {
+                    guard let url = URL(string: item.url) else {
+                        return (
+                            item.idx,
+                            DiagCheckResult(
+                                id: item.id,
+                                title: item.title,
+                                host: item.host,
+                                status: .fail,
+                                latencyMs: nil,
+                                detail: "Неверный URL"
+                            )
+                        )
+                    }
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "HEAD"
+                    let t0 = Date()
+                    do {
+                        let (_, resp) = try await session.data(for: req)
+                        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        let ok = (200...499).contains(code)
+                        return (
+                            item.idx,
+                            DiagCheckResult(
+                                id: item.id,
+                                title: item.title,
+                                host: item.host,
+                                status: ok ? .ok : .warn,
+                                latencyMs: ms,
+                                detail: "HTTP \(code)"
+                            )
+                        )
+                    } catch {
+                        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                        return (
+                            item.idx,
+                            DiagCheckResult(
+                                id: item.id,
+                                title: item.title,
+                                host: item.host,
+                                status: .fail,
+                                latencyMs: ms,
+                                detail: "Недоступен"
+                            )
+                        )
+                    }
+                }
+            }
+
+            for await (idx, result) in group {
+                if idx < diagResults.count {
+                    diagResults[idx] = result
+                }
+            }
+        }
+        appendAppLog("Диагностика завершена: \(diagResults.filter { $0.status == .ok }.count)/\(diagResults.count) доступно.")
+    }
+
+    func diagnosticsReportText() -> String {
+        var lines: [String] = [
+            "QuicBraslet iOS v\(appVersion) (\(Self.currentReleaseTag))",
+            "Состояние: \(statusDisplayRu) | Режим: \(mode.titleRu)",
+            "Профиль: \(activeProfile.builtin ? "Встроенный EU" : "Личный сервер")",
+        ]
+        for item in diagResults {
+            let msPart = item.latencyMs.map { "\($0) мс" } ?? "-"
+            lines.append("\(item.title) (\(item.host)): \(item.detail) | \(msPart)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func generateRandomHex(bytesCount: Int) -> String {
@@ -689,6 +850,11 @@ final class VpnManager: ObservableObject {
                     self.stopPolling()
                     self.coreStatus.running = false
                     self.coreStatus.active_conns = 0
+                    self.rxSpeedBps = 0
+                    self.txSpeedBps = 0
+                    self.lastSampleAt = nil
+                    self.lastSampleRx = 0
+                    self.lastSampleTx = 0
                 }
             }
         }
@@ -760,6 +926,13 @@ final class VpnManager: ObservableObject {
         if let rawRing = ud.string(forKey: Keys.ringColorKey),
            let parsedRing = RingAccentKey(rawValue: rawRing) {
             ringColorKey = parsedRing
+        }
+        if ud.object(forKey: Keys.ringWidth) != nil {
+            let w = ud.double(forKey: Keys.ringWidth)
+            ringWidth = min(max(w, 2.0), 6.0)
+        }
+        if ud.object(forKey: Keys.ringGlow) != nil {
+            ringGlow = ud.bool(forKey: Keys.ringGlow)
         }
 
         var loaded: [ServerProfile] = [ServerProfile.makeBuiltinEu()]

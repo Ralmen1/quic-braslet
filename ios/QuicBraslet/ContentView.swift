@@ -1,73 +1,15 @@
+import CoreImage
 import CoreImage.CIFilterBuiltins
+import Foundation
 import SwiftUI
 import UIKit
-
-private struct SwissPalette {
-    let dark: Bool
-    let bg: Color
-    let surface: Color
-    let surfaceAlt: Color
-    let inputBg: Color
-    let border: Color
-    let divider: Color
-    let text: Color
-    let muted: Color
-    let accent: Color
-    let danger: Color
-    let warn: Color
-    let info: Color
-    let ai: Color
-    let ringInner: Color
-    let ringTrack: Color
-
-    static func make(dark: Bool, ring: RingAccentKey) -> SwissPalette {
-        if dark {
-            return SwissPalette(
-                dark: true,
-                bg: Color(hex: 0x0E1015),
-                surface: Color(hex: 0x161922),
-                surfaceAlt: Color(hex: 0x1C202B),
-                inputBg: Color(hex: 0x10131A),
-                border: Color(hex: 0x292E3B),
-                divider: Color(hex: 0x222734),
-                text: Color(hex: 0xF7F9FC),
-                muted: Color(hex: 0xB6BCCB),
-                accent: ring.color(dark: true),
-                danger: Color(hex: 0xF87171),
-                warn: Color(hex: 0xFBBF24),
-                info: Color(hex: 0x60A5FA),
-                ai: Color(hex: 0xA78BFA),
-                ringInner: Color(hex: 0x191D26),
-                ringTrack: Color(hex: 0x252A36)
-            )
-        } else {
-            return SwissPalette(
-                dark: false,
-                bg: Color(hex: 0xF7F9FC),
-                surface: Color(hex: 0xFFFFFF),
-                surfaceAlt: Color(hex: 0xEEF2F7),
-                inputBg: Color(hex: 0xF3F5F9),
-                border: Color(hex: 0xD9E0EC),
-                divider: Color(hex: 0xE6ECF5),
-                text: Color(hex: 0x131925),
-                muted: Color(hex: 0x5A657A),
-                accent: ring.color(dark: false),
-                danger: Color(hex: 0xDC2626),
-                warn: Color(hex: 0xD97706),
-                info: Color(hex: 0x2563EB),
-                ai: Color(hex: 0x7C3AED),
-                ringInner: Color(hex: 0xFFFFFF),
-                ringTrack: Color(hex: 0xE2E8F0)
-            )
-        }
-    }
-}
 
 private enum ActiveSheet: Identifiable {
     case settings
     case profiles
     case logs
     case stats
+    case diagnostics
 
     var id: Int {
         switch self {
@@ -75,6 +17,7 @@ private enum ActiveSheet: Identifiable {
         case .profiles: return 2
         case .logs: return 3
         case .stats: return 4
+        case .diagnostics: return 5
         }
     }
 }
@@ -82,8 +25,11 @@ private enum ActiveSheet: Identifiable {
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vpn = VpnManager()
-    @State private var activeSheet: ActiveSheet?
+    @Namespace private var modeAnimNs
+    @Namespace private var topBarGlassNs
+    @Namespace private var dockGlassNs
 
+    @State private var activeSheet: ActiveSheet?
     @State private var showImportLinkSheet = false
     @State private var showQrScanner = false
     @State private var showManualEditor = false
@@ -94,26 +40,42 @@ struct ContentView: View {
     @State private var pendingImportMessage: String = ""
     @State private var showImportConfirmAlert = false
     @State private var alertErrorMessage: String?
-
-    @State private var ringRotation: Double = 0
+    @State private var themeSpinAngle: Double = 0
 
     private var pal: SwissPalette {
         SwissPalette.make(dark: vpn.isDarkTheme, ring: vpn.ringColorKey)
     }
 
-    private var ringStateColor: Color {
-        if vpn.isConnected {
-            return pal.accent
-        } else if vpn.isBusy {
-            return pal.warn
-        } else {
-            return pal.muted.opacity(0.6)
-        }
+    private var statusDotColor: Color {
+        if vpn.isConnected { return pal.accent }
+        if vpn.isBusy { return pal.warn }
+        if vpn.lastErrorMessage != nil { return pal.danger }
+        return pal.muted.opacity(0.65)
+    }
+
+    private var statusPillTint: Color? {
+        if vpn.isConnected { return pal.accent.opacity(pal.dark ? 0.22 : 0.14) }
+        if vpn.isBusy { return pal.warn.opacity(pal.dark ? 0.18 : 0.12) }
+        if vpn.lastErrorMessage != nil { return pal.danger.opacity(pal.dark ? 0.18 : 0.12) }
+        return nil
+    }
+
+    private var timerDisplayText: String {
+        if vpn.isBusy { return "..." }
+        if vpn.isConnected { return vpn.formattedElapsed }
+        return "00:00:00"
+    }
+
+    private var timerColor: Color {
+        if vpn.isBusy { return pal.warn }
+        if vpn.isConnected { return pal.accent }
+        if vpn.lastErrorMessage != nil { return pal.danger }
+        return pal.muted.opacity(0.78)
     }
 
     var body: some View {
         ZStack {
-            pal.bg.ignoresSafeArea()
+            LiquidAmbientBackdrop(pal: pal, active: vpn.isConnected, busy: vpn.isBusy)
 
             VStack(spacing: 0) {
                 topBar
@@ -129,43 +91,46 @@ struct ContentView: View {
                 Spacer(minLength: 16)
 
                 statusPill
-                    .padding(.bottom, 26)
+                    .padding(.bottom, 20)
 
-                swissPowerRing
-                    .padding(.bottom, 18)
+                SwissLiquidRingButton(
+                    isConnected: vpn.isConnected,
+                    isBusy: vpn.isBusy,
+                    hasError: vpn.lastErrorMessage != nil,
+                    pal: pal,
+                    ringWidth: CGFloat(vpn.ringWidth),
+                    ringGlow: vpn.ringGlow,
+                    interactive: true,
+                    size: 214
+                ) {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    vpn.toggleConnection()
+                }
+                .padding(.bottom, 14)
 
-                Text(vpn.isConnected ? vpn.formattedElapsed : "00:00:00")
-                    .font(.system(size: 16, weight: .medium, design: .monospaced))
-                    .foregroundColor(vpn.isConnected ? pal.text : pal.muted.opacity(0.75))
+                Text(timerDisplayText)
+                    .font(.system(size: 18, weight: .bold, design: .monospaced))
+                    .foregroundColor(timerColor)
+                    .numericTextTransitionIfAvailable()
+                    .animation(.easeInOut(duration: 0.22), value: timerDisplayText)
                     .padding(.bottom, 24)
 
                 modeSegmentedControl
-                    .padding(.horizontal, 36)
+                    .padding(.horizontal, 30)
 
                 if let err = vpn.lastErrorMessage, !err.isEmpty {
-                    Text(err)
-                        .font(.footnote)
-                        .foregroundColor(pal.danger)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity)
-                        .background(pal.danger.opacity(0.12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(pal.danger.opacity(0.35), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    errorBanner(err)
                         .padding(.horizontal, 18)
                         .padding(.top, 14)
                 }
 
-                Spacer(minLength: 18)
+                Spacer(minLength: 16)
 
                 bottomMetricsBar
                     .padding(.horizontal, 18)
                     .padding(.bottom, 14)
             }
+            .frame(maxWidth: 520)
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
         .onChange(of: scenePhase) { phase in
@@ -184,8 +149,10 @@ struct ContentView: View {
                     pal: pal,
                     onOpenProfiles: { activeSheet = .profiles },
                     onOpenLogs: { activeSheet = .logs },
-                    onOpenStats: { activeSheet = .stats }
+                    onOpenStats: { activeSheet = .stats },
+                    onOpenDiagnostics: { activeSheet = .diagnostics }
                 )
+                .liquidGlassSheet(pal: pal)
             case .profiles:
                 ProfilesSheetView(
                     vpn: vpn,
@@ -217,14 +184,22 @@ struct ContentView: View {
                         }
                     },
                     onTapShare: { prof in
-                        shareProfile = prof
                         activeSheet = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            shareProfile = prof
+                        }
                     }
                 )
+                .liquidGlassSheet(pal: pal)
             case .logs:
                 LogsSheetView(vpn: vpn, pal: pal)
+                    .liquidGlassSheet(pal: pal)
             case .stats:
                 StatsSheetView(vpn: vpn, pal: pal)
+                    .liquidGlassSheet(pal: pal)
+            case .diagnostics:
+                DiagnosticsSheetView(vpn: vpn, pal: pal)
+                    .liquidGlassSheet(pal: pal)
             }
         }
         .sheet(isPresented: $showImportLinkSheet) {
@@ -236,6 +211,7 @@ struct ContentView: View {
                 },
                 onCancel: { showImportLinkSheet = false }
             )
+            .liquidGlassSheet(pal: pal, mediumDetent: true)
         }
         .fullScreenCover(isPresented: $showQrScanner) {
             QrScannerView(
@@ -257,9 +233,11 @@ struct ContentView: View {
                 },
                 onCancel: { showManualEditor = false }
             )
+            .liquidGlassSheet(pal: pal)
         }
         .sheet(item: $shareProfile) { prof in
             ShareProfileQrSheet(profile: prof, pal: pal)
+                .liquidGlassSheet(pal: pal, mediumDetent: true)
         }
         .alert("Импорт профиля", isPresented: $showImportConfirmAlert) {
             Button("Добавить") {
@@ -287,76 +265,111 @@ struct ContentView: View {
         }
     }
 
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Text("QuicBraslet")
-                    .font(.system(size: 21, weight: .bold))
-                    .foregroundColor(pal.text)
+    // MARK: - Top Bar (Android `QUIC-Браслет` + DEV + Sun/Moon, Terminal, Sliders in GlassEffectContainer)
 
-                Text("v\(vpn.appVersion)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundColor(pal.muted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(pal.surface)
-                    .overlay(Capsule().stroke(pal.border, lineWidth: 1))
-                    .clipShape(Capsule())
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Text("QUIC-Браслет")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(pal.text)
+                    .lineLimit(1)
+
+                if vpn.debugMode {
+                    Text("DEV")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(pal.warn)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(pal.warn.opacity(0.15))
+                        .overlay(
+                            Capsule().stroke(pal.warn.opacity(0.55), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                }
             }
 
             Spacer()
 
-            topIconButton(systemName: vpn.isDarkTheme ? "sun.max" : "moon") {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                vpn.isDarkTheme.toggle()
-            }
+            LiquidGlassGroup(spacing: 12) {
+                HStack(spacing: 8) {
+                    topGlassIconButton(
+                        systemName: vpn.isDarkTheme ? "sun.max" : "moon",
+                        glassId: "top_theme",
+                        label: "Сменить тему",
+                        rotationDeg: themeSpinAngle
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.easeInOut(duration: 0.28)) {
+                            themeSpinAngle += 180
+                            vpn.isDarkTheme.toggle()
+                        }
+                    }
 
-            topIconButton(systemName: "terminal") {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                activeSheet = .logs
-            }
+                    topGlassIconButton(
+                        systemName: "terminal",
+                        glassId: "top_logs",
+                        label: "Консоль логов"
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        activeSheet = .logs
+                    }
 
-            topIconButton(systemName: "gearshape") {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                activeSheet = .settings
+                    topGlassIconButton(
+                        systemName: "slider.horizontal.3",
+                        glassId: "top_settings",
+                        label: "Настройки"
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        activeSheet = .settings
+                    }
+                }
             }
         }
     }
 
-    private func topIconButton(systemName: String, action: @escaping () -> Void) -> some View {
+    private func topGlassIconButton(
+        systemName: String,
+        glassId: String,
+        label: String,
+        rotationDeg: Double = 0,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 16, weight: .medium))
+                .font(.system(size: 15.5, weight: .semibold))
                 .foregroundColor(pal.text)
+                .rotationEffect(.degrees(rotationDeg))
                 .frame(width: 38, height: 38)
-                .background(pal.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11)
-                        .stroke(pal.border, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 11))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .liquidGlass(in: Circle(), pal: pal, interactive: true)
+        .liquidGlassID(glassId, in: topBarGlassNs)
+        .accessibilityLabel(label)
     }
+
+    // MARK: - Update Banner
 
     private func updateBanner(_ upd: IosUpdateInfo) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundColor(pal.accent)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Доступно обновление \(upd.tag)")
-                    .font(.caption.weight(.semibold))
+                Text("Обновление \(upd.tag)")
+                    .font(.caption.weight(.bold))
                     .foregroundColor(pal.text)
-                Text("Скачай IPA и переподпиши в KSign")
+                Text("Доступно в KSign и по прямой ссылке")
                     .font(.caption2)
                     .foregroundColor(pal.muted)
             }
             Spacer()
             if let url = URL(string: upd.downloadUrl) {
                 Link("Скачать", destination: url)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.bold))
                     .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(pal.accent)
                     .clipShape(Capsule())
@@ -364,13 +377,45 @@ struct ContentView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(pal.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(pal.accent.opacity(0.45), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), pal: pal, tintAccent: true)
     }
+
+    // MARK: - Dismissible Error Banner
+
+    private func errorBanner(_ err: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(pal.danger)
+            Text(err)
+                .font(.footnote)
+                .foregroundColor(pal.danger)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    vpn.lastErrorMessage = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(pal.muted)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Скрыть ошибку")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .liquidGlass(
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+            pal: pal,
+            tintColor: pal.danger.opacity(pal.dark ? 0.16 : 0.10)
+        )
+    }
+
+    // MARK: - Status Pill (Android `Состояние | Цель` in Liquid Glass Capsule)
 
     private var statusPill: some View {
         Button {
@@ -379,112 +424,62 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(ringStateColor)
-                    .frame(width: 8, height: 8)
+                    .fill(statusDotColor)
+                    .frame(width: 8.5, height: 8.5)
+                    .shadow(
+                        color: (vpn.isConnected || vpn.isBusy) ? statusDotColor.opacity(0.75) : .clear,
+                        radius: 5
+                    )
 
-                Text(
-                    vpn.mode == .local
-                        ? "Локальный обход"
-                        : vpn.activeProfile.name
-                )
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(pal.text)
-                .lineLimit(1)
+                Text(statusPillTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(pal.text)
+                    .lineLimit(1)
 
                 if vpn.routeAllApps && !vpn.activeProfile.builtin && vpn.mode == .online {
-                    Text("ALL")
-                        .font(.system(size: 10, weight: .bold))
+                    Text("ВСЕ")
+                        .font(.system(size: 9.5, weight: .bold))
                         .foregroundColor(pal.accent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(pal.accent.opacity(0.15))
+                        .background(pal.accent.opacity(0.18))
                         .clipShape(Capsule())
                 }
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(pal.muted)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(pal.surface)
-            .overlay(Capsule().stroke(pal.border, lineWidth: 1))
-            .clipShape(Capsule())
+            .padding(.vertical, 9.5)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .liquidGlass(
+            in: Capsule(),
+            pal: pal,
+            tintColor: statusPillTint,
+            interactive: true
+        )
+        .accessibilityLabel("Статус подключения и выбор профиля")
+        .accessibilityValue(statusPillTitle)
     }
 
-    private var swissPowerRing: some View {
-        ZStack {
-            Circle()
-                .stroke(pal.ringTrack, lineWidth: 11)
-                .frame(width: 212, height: 212)
-
-            Circle()
-                .trim(from: 0.0, to: vpn.isConnected ? 1.0 : (vpn.isBusy ? 0.65 : 0.22))
-                .stroke(
-                    AngularGradient(
-                        gradient: Gradient(colors: [
-                            ringStateColor.opacity(0.15),
-                            ringStateColor.opacity(0.75),
-                            ringStateColor,
-                        ]),
-                        center: .center
-                    ),
-                    style: StrokeStyle(lineWidth: 6, lineCap: .round)
-                )
-                .frame(width: 212, height: 212)
-                .rotationEffect(.degrees(ringRotation))
-                .animation(
-                    vpn.isConnected || vpn.isBusy
-                        ? .linear(duration: 7.5).repeatForever(autoreverses: false)
-                        : .easeOut(duration: 0.35),
-                    value: ringRotation
-                )
-
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                vpn.toggleConnection()
-            } label: {
-                VStack(spacing: 8) {
-                    Image(systemName: "power")
-                        .font(.system(size: 46, weight: .semibold))
-                        .foregroundColor(vpn.isConnected ? pal.accent : pal.text)
-
-                    Text(vpn.statusDisplayRu)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(vpn.isConnected ? pal.accent : pal.muted)
-                }
-                .frame(width: 170, height: 170)
-                .background(pal.ringInner)
-                .overlay(
-                    Circle().stroke(
-                        vpn.isConnected ? pal.accent.opacity(0.45) : pal.border,
-                        lineWidth: 1.5
-                    )
-                )
-                .clipShape(Circle())
-                .shadow(
-                    color: vpn.isConnected ? pal.accent.opacity(0.28) : Color.black.opacity(0.15),
-                    radius: vpn.isConnected ? 22 : 10,
-                    y: 4
-                )
-            }
-            .buttonStyle(.plain)
+    private var statusPillTitle: String {
+        let target = vpn.mode == .local ? "Локально" : vpn.activeProfile.name
+        if vpn.isBusy {
+            return "\(vpn.statusDisplayRu) | \(target)"
         }
-        .onAppear {
-            if vpn.isConnected || vpn.isBusy {
-                ringRotation = 360
-            }
+        if vpn.isConnected {
+            return "Подключено | \(target)"
         }
-        .onChange(of: vpn.connectionStatus) { newStatus in
-            if newStatus == .connected || newStatus == .connecting || newStatus == .reasserting {
-                ringRotation = 360
-            } else {
-                ringRotation = 0
-            }
+        if vpn.lastErrorMessage != nil {
+            return "Ошибка | \(target)"
         }
+        return "Отключено | \(target)"
     }
+
+    // MARK: - Mode Segmented Control (Android Sliding Pill in Liquid Glass Capsule)
 
     private var modeSegmentedControl: some View {
         HStack(spacing: 4) {
@@ -492,101 +487,139 @@ struct ContentView: View {
                 let selected = vpn.mode == item
                 Button {
                     guard !vpn.isConnected && !vpn.isBusy else { return }
+                    guard vpn.mode != item else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                         vpn.mode = item
                     }
                 } label: {
-                    Text(item.titleRu)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(selected ? (pal.dark ? Color(hex: 0x0E1015) : .white) : pal.muted)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(selected ? pal.accent : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 11))
+                    ZStack {
+                        if selected {
+                            Capsule()
+                                .fill(pal.accent)
+                                .overlay(
+                                    Capsule()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [Color.white.opacity(0.24), Color.clear],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                )
+                                .shadow(color: pal.accent.opacity(0.36), radius: 8, y: 2)
+                                .matchedGeometryEffect(id: "modePill", in: modeAnimNs)
+                        }
+                        Text(item.titleRu)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(
+                                selected
+                                    ? (pal.dark ? Color(hex: 0x0E1015) : .white)
+                                    : pal.muted
+                            )
+                            .padding(.vertical, 10.5)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(vpn.isConnected || vpn.isBusy)
             }
         }
-        .padding(4)
-        .background(pal.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 15)
-                .stroke(pal.border, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 15))
-        .opacity((vpn.isConnected || vpn.isBusy) ? 0.72 : 1.0)
+        .padding(4.5)
+        .liquidGlass(in: Capsule(), pal: pal, interactive: false)
+        .opacity((vpn.isConnected || vpn.isBusy) ? 0.68 : 1.0)
     }
 
+    // MARK: - Bottom Metrics Bar (Android RX / TX / Brain + Compact Stats Pill in GlassEffectContainer)
+
     private var bottomMetricsBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("RX")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(pal.muted)
-                    Text(formatBytes(vpn.coreStatus.rx_bytes))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(pal.text)
+        LiquidGlassGroup(spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    activeSheet = .stats
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("↓ RX")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(pal.accent)
+                            Text(vpn.isConnected ? formatBytes(vpn.coreStatus.rx_bytes) : "-")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundColor(pal.text)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Rectangle()
+                            .fill(pal.divider.opacity(0.85))
+                            .frame(width: 1, height: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("↑ TX")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(pal.info)
+                            Text(vpn.isConnected ? formatBytes(vpn.coreStatus.tx_bytes) : "-")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundColor(pal.text)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Rectangle()
+                            .fill(pal.divider.opacity(0.85))
+                            .frame(width: 1, height: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ИИ-МОЗГ")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(pal.ai)
+                            Text("\(vpn.coreStatus.brain_flows) пот.")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundColor(pal.text)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 15)
+                    .frame(height: 56)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
-
-                Rectangle()
-                    .fill(pal.divider)
-                    .frame(width: 1, height: 24)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("TX")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(pal.muted)
-                    Text(formatBytes(vpn.coreStatus.tx_bytes))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(pal.text)
-                }
-
-                Rectangle()
-                    .fill(pal.divider)
-                    .frame(width: 1, height: 24)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("ИИ-МОЗГ")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(pal.ai)
-                    Text("\(vpn.coreStatus.brain_flows) пот.")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(pal.text)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(pal.surface)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(pal.border, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                activeSheet = .stats
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "chart.bar.xaxis")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("Стат.")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundColor(pal.text)
-                .frame(width: 60, height: 50)
-                .background(pal.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(pal.border, lineWidth: 1)
+                .buttonStyle(.plain)
+                .liquidGlass(
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                    pal: pal,
+                    interactive: true
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .liquidGlassID("dock_metrics", in: dockGlassNs)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    activeSheet = .stats
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(vpn.isConnected ? pal.accent : pal.text)
+                        Text("Стат.")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(pal.text)
+                    }
+                    .frame(width: 64, height: 56)
+                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .liquidGlass(
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                    pal: pal,
+                    tintAccent: vpn.isConnected,
+                    interactive: true
+                )
+                .liquidGlassID("dock_stats", in: dockGlassNs)
+                .accessibilityLabel("Статистика и ИИ-мозг")
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -603,21 +636,67 @@ struct ContentView: View {
 }
 
 private func formatBytes(_ bytes: UInt64) -> String {
-    if bytes < 1024 {
-        return "\(bytes) Б"
-    }
+    if bytes < 1024 { return "\(bytes) Б" }
     let kb = Double(bytes) / 1024.0
-    if kb < 1024.0 {
-        return String(format: "%.1f КБ", kb)
-    }
+    if kb < 1024.0 { return String(format: "%.1f КБ", kb) }
     let mb = kb / 1024.0
-    if mb < 1024.0 {
-        return String(format: "%.1f МБ", mb)
-    }
+    if mb < 1024.0 { return String(format: "%.1f МБ", mb) }
     return String(format: "%.2f ГБ", mb / 1024.0)
 }
 
-// MARK: - Settings Sheet (Android Parity)
+private func formatRate(_ bps: Double) -> String {
+    if bps < 1024 { return "\(Int(bps)) Б/с" }
+    let kbps = bps / 1024.0
+    if kbps < 1024 { return String(format: "%.1f КБ/с", kbps) }
+    return String(format: "%.2f МБ/с", kbps / 1024.0)
+}
+
+// MARK: - Reusable Swiss Sheet Card & Input Helpers
+
+private struct GlassSectionCard<Content: View>: View {
+    let title: String
+    let pal: SwissPalette
+    var accentHighlighted: Bool = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title.uppercased())
+                .font(.system(size: 11, weight: .bold))
+                .tracking(0.6)
+                .foregroundColor(pal.muted)
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .swissSheetCard(pal: pal, cornerRadius: 20, accentHighlighted: accentHighlighted)
+    }
+}
+
+private struct SwissFieldStyle: ViewModifier {
+    let pal: SwissPalette
+    var isError: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(pal.inputBg.opacity(pal.dark ? 0.90 : 0.95))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isError ? pal.danger : pal.border, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+private extension View {
+    func swissField(pal: SwissPalette, isError: Bool = false) -> some View {
+        modifier(SwissFieldStyle(pal: pal, isError: isError))
+    }
+}
+
+// MARK: - Settings Sheet (Android Swiss Menu + Cohesive Glass Cards)
 
 private struct SettingsSheetView: View {
     @ObservedObject var vpn: VpnManager
@@ -625,6 +704,7 @@ private struct SettingsSheetView: View {
     var onOpenProfiles: () -> Void
     var onOpenLogs: () -> Void
     var onOpenStats: () -> Void
+    var onOpenDiagnostics: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var newDomainText: String = ""
@@ -633,210 +713,591 @@ private struct SettingsSheetView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Серверы и маршрутизация") {
-                    Button(action: onOpenProfiles) {
-                        HStack {
-                            Label("Профили серверов", systemImage: "server.rack")
-                                .foregroundColor(pal.text)
-                            Spacer()
-                            Text(vpn.activeProfile.name)
-                                .font(.caption)
-                                .foregroundColor(pal.muted)
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundColor(pal.muted)
-                        }
-                    }
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                    Toggle(isOn: $vpn.routeAllApps) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Все сайты и приложения")
-                            Text(
-                                vpn.activeProfile.builtin
-                                    ? "Доступно только для собственного сервера."
-                                    : "Весь внешний трафик (кроме .ru и локальной сети) через EU-мост."
-                            )
-                            .font(.caption)
-                            .foregroundColor(pal.muted)
-                        }
-                    }
-                    .disabled(vpn.activeProfile.builtin || vpn.mode == .local || vpn.isConnected || vpn.isBusy)
+                ScrollView {
+                    VStack(spacing: 14) {
+                        GlassSectionCard(title: "Серверы и маршрутизация", pal: pal) {
+                            Button(action: onOpenProfiles) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "server.rack")
+                                        .foregroundColor(pal.accent)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Профили серверов")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(pal.text)
+                                        Text(vpn.activeProfile.name)
+                                            .font(.caption)
+                                            .foregroundColor(pal.muted)
+                                    }
+                                    Spacer()
+                                    if vpn.activeProfile.builtin {
+                                        Text("Публичный")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(pal.muted)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(pal.surfaceAlt)
+                                            .clipShape(Capsule())
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(pal.muted)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
 
-                    Toggle(isOn: $vpn.enableTelegram) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Обход Telegram")
-                            Text("Направляет DC Telegram через личный EU-мост или встроенный WebSocket-мост.")
-                                .font(.caption)
-                                .foregroundColor(pal.muted)
-                        }
-                    }
-                    .disabled(vpn.isConnected || vpn.isBusy)
+                            Divider().overlay(pal.divider)
 
-                    if vpn.enableTelegram {
-                        Toggle(isOn: $vpn.enableTgCfRelays) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Cloudflare-релеи Telegram")
-                                Text("Работает на общем сервере и в локальном режиме при блокировке IP Telegram оператором.")
+                            Toggle(isOn: $vpn.routeAllApps) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Все сайты и приложения")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(pal.text)
+                                    Text(
+                                        vpn.activeProfile.builtin
+                                            ? "Доступно только для собственного сервера."
+                                            : "Весь внешний трафик (кроме .ru, Apple Push и LAN) через EU-мост."
+                                    )
                                     .font(.caption)
                                     .foregroundColor(pal.muted)
-                            }
-                        }
-                        .disabled(vpn.isConnected || vpn.isBusy)
-                    }
-                }
-
-                Section("Свои домены через мост") {
-                    if vpn.activeProfile.builtin {
-                        Text("Пользовательские домены доступны при выборе собственного сервера.")
-                            .font(.caption)
-                            .foregroundColor(pal.muted)
-                    } else {
-                        HStack {
-                            TextField("например, example.com", text: $newDomainText)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                                .font(.footnote.monospaced())
-                            Button("Добавить") {
-                                if let err = vpn.addExtraDomain(newDomainText) {
-                                    domainError = err
-                                } else {
-                                    domainError = nil
-                                    newDomainText = ""
                                 }
                             }
-                            .disabled(newDomainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
+                            .tint(pal.accent)
+                            .disabled(vpn.activeProfile.builtin || vpn.mode == .local || vpn.isConnected || vpn.isBusy)
 
-                        if let err = domainError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundColor(pal.danger)
-                        }
+                            Divider().overlay(pal.divider)
 
-                        ForEach(vpn.extraDomains, id: \.self) { dom in
-                            Text(dom)
-                                .font(.footnote.monospaced())
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        vpn.removeExtraDomain(dom)
-                                    } label: {
-                                        Label("Удалить", systemImage: "trash")
+                            Toggle(isOn: $vpn.enableTelegram) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Обход Telegram")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(pal.text)
+                                    Text("Личный EU-мост или встроенный Zero-VPS WebSocket-мост.")
+                                        .font(.caption)
+                                        .foregroundColor(pal.muted)
+                                }
+                            }
+                            .tint(pal.accent)
+                            .disabled(vpn.isConnected || vpn.isBusy)
+
+                            if vpn.enableTelegram {
+                                Divider().overlay(pal.divider)
+                                Toggle(isOn: $vpn.enableTgCfRelays) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Cloudflare-релеи Telegram")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(pal.text)
+                                        Text("Для общего сервера и локального режима при блокировке IP оператором.")
+                                            .font(.caption)
+                                            .foregroundColor(pal.muted)
                                     }
                                 }
+                                .tint(pal.accent)
+                                .disabled(vpn.isConnected || vpn.isBusy)
+                            }
+
+                            Divider().overlay(pal.divider)
+
+                            HStack(spacing: 10) {
+                                Image(systemName: "gamecontroller")
+                                    .foregroundColor(vpn.activeProfile.builtin ? pal.muted : pal.accent)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Игры Supercell (TCP:9339)")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(pal.text)
+                                    Text(
+                                        vpn.activeProfile.builtin
+                                            ? "Включается автоматически при выборе личного сервера."
+                                            : "Активно автоматически через личный EU-мост."
+                                    )
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                                }
+                                Spacer()
+                                Text(vpn.activeProfile.builtin ? "Личный" : "Авто")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(vpn.activeProfile.builtin ? pal.muted : pal.accent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background((vpn.activeProfile.builtin ? pal.surfaceAlt : pal.accent.opacity(0.16)))
+                                    .clipShape(Capsule())
+                            }
                         }
-                    }
-                }
 
-                Section("Оформление") {
-                    Toggle("Темная тема", isOn: $vpn.isDarkTheme)
+                        GlassSectionCard(title: "Свои домены через мост", pal: pal) {
+                            if vpn.activeProfile.builtin {
+                                Text("Пользовательские домены и игры Supercell (TCP:9339) работают на собственном сервере.")
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                            } else {
+                                HStack(spacing: 8) {
+                                    TextField("например, example.com", text: $newDomainText)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled(true)
+                                        .submitLabel(.done)
+                                        .onSubmit { submitDomain() }
+                                        .font(.footnote.monospaced())
+                                        .swissField(pal: pal, isError: domainError != nil)
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Цвет кольца")
-                            .font(.subheadline)
-                        HStack(spacing: 12) {
-                            ForEach(RingAccentKey.allCases) { key in
-                                let col = key.color(dark: vpn.isDarkTheme)
-                                Button {
-                                    vpn.ringColorKey = key
-                                } label: {
-                                    ZStack {
-                                        Circle()
-                                            .fill(col)
-                                            .frame(width: 28, height: 28)
-                                        if vpn.ringColorKey == key {
-                                            Circle()
-                                                .stroke(pal.text, lineWidth: 2.5)
-                                                .frame(width: 34, height: 34)
+                                    Button {
+                                        submitDomain()
+                                    } label: {
+                                        Text("Добавить")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                            .padding(.horizontal, 13)
+                                            .padding(.vertical, 10)
+                                            .background(pal.accent)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                    .buttonStyle(SwissPressButtonStyle(scale: 0.95))
+                                    .disabled(newDomainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+
+                                if let err = domainError {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundColor(pal.danger)
+                                }
+
+                                if !vpn.extraDomains.isEmpty {
+                                    VStack(spacing: 6) {
+                                        if vpn.extraDomains.count > 1 {
+                                            HStack {
+                                                Text("Добавлено: \(vpn.extraDomains.count)")
+                                                    .font(.caption2)
+                                                    .foregroundColor(pal.muted)
+                                                Spacer()
+                                                Button("Очистить") {
+                                                    vpn.clearExtraDomains()
+                                                }
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundColor(pal.danger)
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+
+                                        ForEach(vpn.extraDomains, id: \.self) { dom in
+                                            HStack {
+                                                Text(dom)
+                                                    .font(.footnote.monospaced())
+                                                    .foregroundColor(pal.text)
+                                                Spacer()
+                                                Button {
+                                                    vpn.removeExtraDomain(dom)
+                                                } label: {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .foregroundColor(pal.muted)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Удалить \(dom)")
+                                            }
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 8)
+                                            .background(pal.surfaceAlt.opacity(0.75))
+                                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                                         }
                                     }
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
-                        .padding(.vertical, 4)
-                    }
-                }
 
-                Section("Диагностика и логи") {
-                    Toggle("Подробные логи (Debug)", isOn: $vpn.debugMode)
-                        .disabled(vpn.isConnected || vpn.isBusy)
+                        GlassSectionCard(title: "Оформление и кольцо", pal: pal) {
+                            HStack(spacing: 16) {
+                                SwissLiquidRingButton(
+                                    isConnected: true,
+                                    isBusy: false,
+                                    hasError: false,
+                                    pal: pal,
+                                    ringWidth: CGFloat(vpn.ringWidth),
+                                    ringGlow: vpn.ringGlow,
+                                    interactive: false,
+                                    size: 84,
+                                    action: {}
+                                )
 
-                    Button(action: onOpenLogs) {
-                        Label("Открыть консоль логов", systemImage: "terminal")
-                    }
+                                VStack(alignment: .leading, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(vpn.ringColorKey.labelRu)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundColor(pal.text)
+                                        Text("Цвет кольца")
+                                            .font(.caption2)
+                                            .foregroundColor(pal.muted)
+                                    }
 
-                    Button(action: onOpenStats) {
-                        Label("Статистика и ИИ-мозг", systemImage: "cpu")
-                    }
-                }
+                                    Toggle("Темная тема", isOn: $vpn.isDarkTheme)
+                                        .font(.subheadline.weight(.medium))
+                                        .tint(pal.accent)
 
-                Section("Обновления и KSign") {
-                    HStack {
-                        Text("Версия приложения")
-                        Spacer()
-                        Text("\(vpn.appVersion) (\(VpnManager.currentReleaseTag))")
-                            .font(.caption.monospaced())
-                            .foregroundColor(pal.muted)
-                    }
+                                    Toggle("Свечение кольца", isOn: $vpn.ringGlow)
+                                        .font(.subheadline.weight(.medium))
+                                        .tint(pal.accent)
+                                }
+                            }
 
-                    Button {
-                        Task { await vpn.checkForUpdates(manual: true) }
-                    } label: {
-                        HStack {
-                            Label("Проверить обновления", systemImage: "arrow.clockwise")
-                            Spacer()
-                            if vpn.isCheckingUpdate {
-                                ProgressView()
+                            Divider().overlay(pal.divider)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Толщина кольца")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(pal.muted)
+                                    Spacer()
+                                    Text("\(Int(vpn.ringWidth)) pt")
+                                        .font(.caption.monospaced().weight(.semibold))
+                                        .foregroundColor(pal.text)
+                                }
+                                Slider(value: $vpn.ringWidth, in: 2...6, step: 1)
+                                    .tint(pal.accent)
+                            }
+
+                            HStack(spacing: 0) {
+                                ForEach(RingAccentKey.allCases) { key in
+                                    let col = key.color(dark: vpn.isDarkTheme)
+                                    let selected = vpn.ringColorKey == key
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
+                                            vpn.ringColorKey = key
+                                        }
+                                    } label: {
+                                        ZStack {
+                                            Circle()
+                                                .fill(col)
+                                                .frame(width: 28, height: 28)
+                                                .scaleEffect(selected ? 1.08 : 1.0)
+                                            if selected {
+                                                Circle()
+                                                    .stroke(pal.text, lineWidth: 2.4)
+                                                    .frame(width: 36, height: 36)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 38)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Цвет \(key.labelRu)")
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+
+                        GlassSectionCard(title: "Инструменты и диагностика", pal: pal) {
+                            actionRow(
+                                icon: "stethoscope",
+                                title: "Диагностика сайтов",
+                                subtitle: "Google, YouTube, Instagram, X, Telegram, RuTracker",
+                                action: onOpenDiagnostics
+                            )
+                            Divider().overlay(pal.divider)
+                            actionRow(
+                                icon: "chart.xyaxis.line",
+                                title: "Статистика и ИИ-мозг",
+                                subtitle: "График RX/TX, модель \(vpn.coreStatus.brain_model_sha)",
+                                action: onOpenStats
+                            )
+                            Divider().overlay(pal.divider)
+                            actionRow(
+                                icon: "terminal",
+                                title: "Консоль логов",
+                                subtitle: "События ядра и приложения",
+                                action: onOpenLogs
+                            )
+                            Divider().overlay(pal.divider)
+                            Toggle("Подробные логи (DEV)", isOn: $vpn.debugMode)
+                                .font(.subheadline.weight(.medium))
+                                .tint(pal.accent)
+                                .disabled(vpn.isConnected || vpn.isBusy)
+                        }
+
+                        GlassSectionCard(title: "Обновления и KSign", pal: pal) {
+                            HStack {
+                                Text("Версия")
+                                    .font(.subheadline)
+                                    .foregroundColor(pal.text)
+                                Spacer()
+                                Text("\(vpn.appVersion) (\(VpnManager.currentReleaseTag))")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundColor(pal.muted)
+                            }
+
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                Task { await vpn.checkForUpdates(manual: true) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "arrow.clockwise")
+                                    Text("Проверить обновления")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    if vpn.isCheckingUpdate {
+                                        ProgressView()
+                                    }
+                                }
+                                .foregroundColor(pal.accent)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vpn.isCheckingUpdate)
+
+                            if let status = vpn.updateStatusText {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundColor(vpn.availableUpdate != nil ? pal.accent : pal.muted)
+                            }
+
+                            if let upd = vpn.availableUpdate, let url = URL(string: upd.downloadUrl) {
+                                Link(destination: url) {
+                                    Label("Скачать \(upd.tag) (.ipa)", systemImage: "arrow.down.doc")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(pal.accent)
+                                }
+                            }
+
+                            Divider().overlay(pal.divider)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Репозиторий KSign / Feather")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(pal.text)
+                                Text("Добавь ссылку один раз в KSign -> Источники, и новые версии будут приходить туда.")
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    UIPasteboard.general.string = VpnManager.ksignRepoUrl
+                                    copiedRepo = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                        copiedRepo = false
+                                    }
+                                } label: {
+                                    Text(copiedRepo ? "Ссылка скопирована" : "Скопировать ссылку KSign")
+                                        .font(.footnote.weight(.bold))
+                                        .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .background(pal.accent)
+                                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                }
+                                .buttonStyle(SwissPressButtonStyle(scale: 0.97))
                             }
                         }
                     }
-                    .disabled(vpn.isCheckingUpdate)
-
-                    if let status = vpn.updateStatusText {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundColor(vpn.availableUpdate != nil ? pal.accent : pal.muted)
-                    }
-
-                    if let upd = vpn.availableUpdate, let url = URL(string: upd.downloadUrl) {
-                        Link(destination: url) {
-                            Label("Скачать \(upd.tag) (.ipa)", systemImage: "arrow.down.doc")
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Источник для KSign / Feather")
-                            .font(.subheadline.weight(.medium))
-                        Text("Добавь эту ссылку один раз в KSign -> Источники, чтобы обновления появлялись автоматически.")
-                            .font(.caption)
-                            .foregroundColor(pal.muted)
-                        Button(copiedRepo ? "Ссылка источника скопирована" : "Скопировать ссылку репозитория KSign") {
-                            UIPasteboard.general.string = VpnManager.ksignRepoUrl
-                            copiedRepo = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                                copiedRepo = false
-                            }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                    }
-                    .padding(.vertical, 4)
+                    .padding(16)
                 }
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("Настройки")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
     }
+
+    private func submitDomain() {
+        if let err = vpn.addExtraDomain(newDomainText) {
+            domainError = err
+        } else {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            domainError = nil
+            newDomainText = ""
+        }
+    }
+
+    private func actionRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .foregroundColor(pal.accent)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(pal.text)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(pal.muted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(pal.muted)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
-// MARK: - Profiles Sheet
+// MARK: - Diagnostics Sheet (Android Parity + Concurrent Probes + Copy Report)
+
+private struct DiagnosticsSheetView: View {
+    @ObservedObject var vpn: VpnManager
+    let pal: SwissPalette
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedReport = false
+
+    private var okCount: Int {
+        vpn.diagResults.filter { $0.status == .ok }.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
+
+                ScrollView {
+                    VStack(spacing: 14) {
+                        GlassSectionCard(title: "Проверка доступности", pal: pal) {
+                            Text("Проверяет реальное HTTPS-соединение через текущий активный маршрут (VPN или прямой).")
+                                .font(.caption)
+                                .foregroundColor(pal.muted)
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    Task { await vpn.runDiagnostics() }
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        if vpn.isRunningDiag {
+                                            ProgressView()
+                                                .tint(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                        } else {
+                                            Image(systemName: "play.fill")
+                                        }
+                                        Text(vpn.isRunningDiag ? "Идет проверка..." : "Запустить проверку")
+                                            .font(.subheadline.weight(.bold))
+                                    }
+                                    .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(pal.accent)
+                                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                }
+                                .buttonStyle(SwissPressButtonStyle(scale: 0.97))
+                                .disabled(vpn.isRunningDiag)
+
+                                if !vpn.diagResults.isEmpty && !vpn.isRunningDiag {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        UIPasteboard.general.string = vpn.diagnosticsReportText()
+                                        copiedReport = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                            copiedReport = false
+                                        }
+                                    } label: {
+                                        Text(copiedReport ? "Готово" : "Отчет")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(pal.text)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 11)
+                                            .background(pal.surfaceAlt)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                    .stroke(pal.border, lineWidth: 1)
+                                            )
+                                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                    }
+                                    .buttonStyle(SwissPressButtonStyle(scale: 0.96))
+                                }
+                            }
+                        }
+
+                        if !vpn.diagResults.isEmpty {
+                            GlassSectionCard(
+                                title: vpn.isRunningDiag
+                                    ? "Результаты"
+                                    : "Результаты (\(okCount)/\(vpn.diagResults.count))",
+                                pal: pal
+                            ) {
+                                VStack(spacing: 9) {
+                                    ForEach(vpn.diagResults) { item in
+                                        HStack(spacing: 10) {
+                                            if item.status == .pending {
+                                                ProgressView()
+                                                    .scaleEffect(0.75)
+                                                    .frame(width: 12, height: 12)
+                                            } else {
+                                                Circle()
+                                                    .fill(diagColor(item.status))
+                                                    .frame(width: 9, height: 9)
+                                                    .shadow(
+                                                        color: item.status == .ok ? pal.accent.opacity(0.6) : .clear,
+                                                        radius: 4
+                                                    )
+                                            }
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(pal.text)
+                                                Text(item.host)
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundColor(pal.muted)
+                                            }
+                                            Spacer()
+                                            VStack(alignment: .trailing, spacing: 2) {
+                                                Text(item.detail)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundColor(diagColor(item.status))
+                                                if let ms = item.latencyMs {
+                                                    Text("\(ms) мс")
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundColor(pal.muted)
+                                                }
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
+                                        .background(pal.surfaceAlt.opacity(0.72))
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Диагностика")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
+        .onAppear {
+            if vpn.diagResults.isEmpty {
+                Task { await vpn.runDiagnostics() }
+            }
+        }
+    }
+
+    private func diagColor(_ s: DiagStatus) -> Color {
+        switch s {
+        case .pending: return pal.muted
+        case .ok: return pal.accent
+        case .warn: return pal.warn
+        case .fail: return pal.danger
+        }
+    }
+}
+
+// MARK: - Profiles Sheet (Swiss Cards + GlassEffectContainer Quick Actions + Delete Confirm)
 
 private struct ProfilesSheetView: View {
     @ObservedObject var vpn: VpnManager
@@ -848,194 +1309,396 @@ private struct ProfilesSheetView: View {
     var onTapShare: (ServerProfile) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var addActionsNs
+    @State private var profilePendingDelete: ServerProfile?
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Добавить сервер") {
-                    Button(action: onTapImportLink) {
-                        Label("Импорт по ссылке", systemImage: "link")
-                    }
-                    Button(action: onTapScanQr) {
-                        Label("Сканировать QR", systemImage: "qrcode.viewfinder")
-                    }
-                    Button(action: onTapAddManual) {
-                        Label("Добавить вручную", systemImage: "plus.circle")
-                    }
-                }
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                Section("Профили") {
-                    ForEach(vpn.profiles) { prof in
-                        HStack(spacing: 12) {
-                            Image(
-                                systemName: vpn.activeProfileId == prof.id
-                                    ? "checkmark.circle.fill"
-                                    : "circle"
-                            )
-                            .foregroundColor(vpn.activeProfileId == prof.id ? pal.accent : pal.muted)
+                ScrollView {
+                    VStack(spacing: 14) {
+                        GlassSectionCard(title: "Добавить сервер", pal: pal) {
+                            LiquidGlassGroup(spacing: 10) {
+                                HStack(spacing: 8) {
+                                    quickAddBtn(icon: "link", title: "Ссылка", id: "add_link", action: onTapImportLink)
+                                    quickAddBtn(icon: "qrcode.viewfinder", title: "QR-код", id: "add_qr", action: onTapScanQr)
+                                    quickAddBtn(icon: "plus.circle", title: "Вручную", id: "add_manual", action: onTapAddManual)
+                                }
+                            }
+                        }
 
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(prof.name)
-                                        .font(.body.weight(.medium))
-                                        .foregroundColor(pal.text)
-                                    if prof.builtin {
-                                        Text("Публичный")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(pal.surfaceAlt)
-                                            .clipShape(Capsule())
-                                    } else if prof.routeAllApps {
-                                        Text("Весь трафик")
-                                            .font(.caption2)
-                                            .foregroundColor(pal.accent)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(pal.accent.opacity(0.16))
-                                            .clipShape(Capsule())
+                        GlassSectionCard(title: "Профили", pal: pal) {
+                            VStack(spacing: 10) {
+                                ForEach(vpn.profiles) { prof in
+                                    let active = vpn.activeProfileId == prof.id
+                                    HStack(spacing: 12) {
+                                        Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 19))
+                                            .foregroundColor(active ? pal.accent : pal.muted)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 5) {
+                                                Text(prof.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(pal.text)
+                                                    .lineLimit(1)
+                                                if prof.builtin {
+                                                    profileBadge("Публичный", fg: pal.muted, bg: pal.surfaceAlt)
+                                                } else {
+                                                    if prof.routeAllApps {
+                                                        profileBadge("Все", fg: pal.accent, bg: pal.accent.opacity(0.16))
+                                                    }
+                                                    if !prof.spkiPin.isEmpty {
+                                                        profileBadge("SPKI", fg: pal.info, bg: pal.info.opacity(0.15))
+                                                    }
+                                                    if !prof.mskEndpoint.isEmpty {
+                                                        profileBadge("MSK", fg: pal.ai, bg: pal.ai.opacity(0.15))
+                                                    }
+                                                }
+                                            }
+                                            Text(prof.euEndpoint)
+                                                .font(.caption.monospaced())
+                                                .foregroundColor(pal.muted)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer()
+
+                                        if !prof.builtin {
+                                            HStack(spacing: 2) {
+                                                Button(action: { onTapShare(prof) }) {
+                                                    Image(systemName: "qrcode")
+                                                        .font(.system(size: 15, weight: .medium))
+                                                        .foregroundColor(pal.muted)
+                                                        .padding(7)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Поделиться QR-кодом")
+
+                                                Button(action: { onTapEdit(prof) }) {
+                                                    Image(systemName: "pencil")
+                                                        .font(.system(size: 15, weight: .medium))
+                                                        .foregroundColor(pal.muted)
+                                                        .padding(7)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Редактировать профиль")
+
+                                                Button {
+                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                    profilePendingDelete = prof
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.system(size: 15, weight: .medium))
+                                                        .foregroundColor(pal.danger.opacity(0.88))
+                                                        .padding(7)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Удалить профиль")
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .background(
+                                        active
+                                            ? pal.accent.opacity(pal.dark ? 0.14 : 0.10)
+                                            : pal.surfaceAlt.opacity(0.70)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(active ? pal.accent.opacity(0.58) : pal.border.opacity(0.55), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        vpn.selectProfile(prof.id)
+                                        dismiss()
                                     }
                                 }
-                                Text(prof.euEndpoint)
-                                    .font(.caption.monospaced())
-                                    .foregroundColor(pal.muted)
-                            }
-
-                            Spacer()
-
-                            if !prof.builtin {
-                                Button(action: { onTapShare(prof) }) {
-                                    Image(systemName: "qrcode")
-                                        .foregroundColor(pal.muted)
-                                }
-                                .buttonStyle(.borderless)
-
-                                Button(action: { onTapEdit(prof) }) {
-                                    Image(systemName: "pencil")
-                                        .foregroundColor(pal.muted)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            vpn.selectProfile(prof.id)
-                            dismiss()
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            if !prof.builtin {
-                                Button(role: .destructive) {
-                                    vpn.deleteProfile(prof.id)
-                                } label: {
-                                    Label("Удалить", systemImage: "trash")
-                                }
                             }
                         }
                     }
+                    .padding(16)
                 }
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("Профили серверов")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .confirmationDialog(
+                "Удалить профиль?",
+                isPresented: Binding(
+                    get: { profilePendingDelete != nil },
+                    set: { if !$0 { profilePendingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = profilePendingDelete {
+                    Button("Удалить «\(target.name)»", role: .destructive) {
+                        vpn.deleteProfile(target.id)
+                        profilePendingDelete = nil
+                    }
+                }
+                Button("Отмена", role: .cancel) {
+                    profilePendingDelete = nil
+                }
+            } message: {
+                if let target = profilePendingDelete, vpn.activeProfileId == target.id {
+                    Text("Активный профиль переключится на «Встроенный EU».")
                 }
             }
         }
         .preferredColorScheme(vpn.isDarkTheme ? .dark : .light)
     }
+
+    private func profileBadge(_ text: String, fg: Color, bg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundColor(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(bg)
+            .clipShape(Capsule())
+    }
+
+    private func quickAddBtn(icon: String, title: String, id: String, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(pal.accent)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(pal.text)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), pal: pal, interactive: true)
+        .liquidGlassID(id, in: addActionsNs)
+    }
 }
 
-// MARK: - Logs Sheet
+// MARK: - Logs Sheet (Android Parity Category Filter + Search + Live Color Console)
+
+private enum LogFilterCategory: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case info
+    case bridge
+    case bypass
+    case error
+    case ai
+
+    var id: String { rawValue }
+
+    var titleRu: String {
+        switch self {
+        case .all: return "Все"
+        case .info: return "Инфо"
+        case .bridge: return "Мост"
+        case .bypass: return "Обход"
+        case .error: return "Ошибки"
+        case .ai: return "ИИ"
+        }
+    }
+
+    func matches(_ line: String) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .error:
+            return line.contains("[ERR]") || line.contains("Ошибка")
+        case .ai:
+            return line.contains("[BRAIN") || line.contains("[AI]")
+        case .bridge:
+            return line.contains("[EU]") || line.contains("[TG") || line.contains("[SUPERCELL]")
+        case .bypass:
+            return line.contains("[SPLIT") || line.contains("[LOCAL")
+        case .info:
+            return line.contains("[APP]")
+                || (!LogFilterCategory.error.matches(line)
+                    && !LogFilterCategory.ai.matches(line)
+                    && !LogFilterCategory.bridge.matches(line)
+                    && !LogFilterCategory.bypass.matches(line))
+        }
+    }
+}
 
 private struct LogsSheetView: View {
     @ObservedObject var vpn: VpnManager
     let pal: SwissPalette
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var filterGlassNs
     @State private var filterText: String = ""
+    @State private var selectedCategory: LogFilterCategory = .all
     @State private var copiedBanner = false
 
+    private var allLines: [String] {
+        vpn.combinedLogs
+    }
+
     private var filteredLines: [String] {
-        let all = vpn.combinedLogs
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return all }
-        return all.filter { $0.lowercased().contains(q) }
+        return allLines.filter { line in
+            guard selectedCategory.matches(line) else { return false }
+            if q.isEmpty { return true }
+            return line.lowercased().contains(q)
+        }
     }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(pal.muted)
-                    TextField("Фильтр логов (TG, EU, SPLIT, ERR...)", text: $filterText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .font(.footnote)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(pal.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(pal.border, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                if filteredLines.isEmpty {
-                    VStack(spacing: 8) {
-                        Text("Записей пока нет.")
-                            .font(.subheadline)
-                            .foregroundColor(pal.muted)
+                VStack(spacing: 0) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundColor(pal.muted)
+                            TextField("Поиск по журналу (TG, EU, SPLIT, ERR...)", text: $filterText)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .font(.footnote)
+                            if !filterText.isEmpty {
+                                Button {
+                                    filterText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(pal.muted)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .swissField(pal: pal)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LiquidGlassGroup(spacing: 8) {
+                                HStack(spacing: 6) {
+                                    ForEach(LogFilterCategory.allCases) { cat in
+                                        let active = selectedCategory == cat
+                                        let accentCol = categoryAccent(cat)
+                                        let chipTint: Color? = active
+                                            ? (cat == .all ? pal.accent.opacity(pal.dark ? 0.34 : 0.24) : accentCol.opacity(pal.dark ? 0.36 : 0.24))
+                                            : nil
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                selectedCategory = cat
+                                            }
+                                        } label: {
+                                            Text(cat.titleRu)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundColor(
+                                                    active
+                                                        ? (cat == .all ? pal.text : accentCol)
+                                                        : pal.muted
+                                                )
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .contentShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .liquidGlass(
+                                            in: Capsule(),
+                                            pal: pal,
+                                            tintColor: chipTint,
+                                            interactive: true
+                                        )
+                                        .liquidGlassID("log_cat_\(cat.rawValue)", in: filterGlassNs)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(Array(filteredLines.enumerated()), id: \.offset) { idx, line in
-                                    Text(line)
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(logColor(for: line))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .id(idx)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+
+                    Divider().overlay(pal.divider)
+
+                    if filteredLines.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 24))
+                                .foregroundColor(pal.muted.opacity(0.6))
+                            Text("Записей пока нет.")
+                                .font(.subheadline)
+                                .foregroundColor(pal.muted)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 6) {
+                                    ForEach(Array(filteredLines.enumerated()), id: \.offset) { idx, line in
+                                        Text(line)
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(logColor(for: line))
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .id(idx)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            .onChange(of: filteredLines.count) { count in
+                                if count > 0 {
+                                    proxy.scrollTo(count - 1, anchor: .bottom)
                                 }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                        }
-                        .onChange(of: filteredLines.count) { count in
-                            if count > 0 {
-                                proxy.scrollTo(count - 1, anchor: .bottom)
-                            }
                         }
                     }
+
+                    Divider().overlay(pal.divider)
+
+                    HStack {
+                        Text("Показано \(filteredLines.count) из \(allLines.count)")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(pal.muted)
+                        Spacer()
+                        Button(copiedBanner ? "Скопировано" : "Копировать") {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            UIPasteboard.general.string = filteredLines.joined(separator: "\n")
+                            copiedBanner = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedBanner = false
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(pal.accent)
+                        .disabled(filteredLines.isEmpty)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
                 }
             }
-            .background(pal.bg.ignoresSafeArea())
             .navigationTitle("Консоль логов")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Очистить") {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         vpn.clearLogs()
                     }
                 }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button(copiedBanner ? "Скопировано" : "Копировать") {
-                        UIPasteboard.general.string = filteredLines.joined(separator: "\n")
-                        copiedBanner = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedBanner = false
-                        }
-                    }
-                    .disabled(filteredLines.isEmpty)
-
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -1045,24 +1708,30 @@ private struct LogsSheetView: View {
         }
     }
 
-    private func logColor(for line: String) -> Color {
-        if line.contains("[ERR]") || line.contains("Ошибка") {
-            return pal.danger
+    private func categoryAccent(_ cat: LogFilterCategory) -> Color {
+        switch cat {
+        case .all: return pal.muted
+        case .info: return pal.info
+        case .bridge: return pal.accent
+        case .bypass: return pal.warn
+        case .error: return pal.danger
+        case .ai: return pal.ai
         }
-        if line.contains("[TG]") || line.contains("[EU]") || line.contains("[BRAIN") {
+    }
+
+    private func logColor(for line: String) -> Color {
+        if line.contains("[ERR]") || line.contains("Ошибка") { return pal.danger }
+        if line.contains("[BRAIN") || line.contains("[AI]") { return pal.ai }
+        if line.contains("[TG") || line.contains("[EU]") || line.contains("[SUPERCELL]") {
             return pal.accent
         }
-        if line.contains("[SPLIT") {
-            return pal.warn
-        }
-        if line.contains("[APP]") {
-            return pal.info
-        }
-        return pal.text.opacity(0.88)
+        if line.contains("[SPLIT") || line.contains("[LOCAL") { return pal.warn }
+        if line.contains("[APP]") { return pal.info }
+        return pal.text.opacity(0.90)
     }
 }
 
-// MARK: - Stats & Brain Sheet
+// MARK: - Stats & Brain Sheet (Android Live Chart + Session + Brain Metrics)
 
 private struct StatsSheetView: View {
     @ObservedObject var vpn: VpnManager
@@ -1071,47 +1740,92 @@ private struct StatsSheetView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    statsCard(title: "AutonomousFlowBrain") {
-                        HStack {
-                            Text("Модель")
-                                .font(.caption)
-                                .foregroundColor(pal.muted)
-                            Spacer()
-                            Text(vpn.coreStatus.brain_model_sha)
-                                .font(.caption.monospaced().weight(.semibold))
-                                .foregroundColor(pal.accent)
-                        }
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                            metricBox("Оценено потоков", "\(vpn.coreStatus.brain_flows)")
-                            metricBox("Авто-мост хостов", "\(vpn.coreStatus.brain_auto_bridge_hosts)")
-                            metricBox("Канал EU", vpn.coreStatus.helper_connected ? "Активен" : "Ожидание")
-                            metricBox("Интерфейс", "ifindex \(vpn.coreStatus.outbound_ifindex)")
-                        }
-                    }
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                    statsCard(title: "Трафик и маршруты") {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                            metricBox("Принято (RX)", formatBytes(vpn.coreStatus.rx_bytes))
-                            metricBox("Отправлено (TX)", formatBytes(vpn.coreStatus.tx_bytes))
-                            metricBox("Активные соед.", "\(vpn.coreStatus.active_conns)")
-                            metricBox("Всего соед.", "\(vpn.coreStatus.total_conns)")
-                            metricBox("Через EU-мост", "\(vpn.coreStatus.bridge_conns)")
-                            metricBox("Локальный обход", "\(vpn.coreStatus.local_bypass_conns)")
-                            metricBox("Прямые (RU/Google)", "\(vpn.coreStatus.direct_conns)")
-                            metricBox("DNS / QUIC сброс", "\(vpn.coreStatus.dns_queries) / \(vpn.coreStatus.quic_dropped)")
+                ScrollView {
+                    VStack(spacing: 14) {
+                        GlassSectionCard(title: "Сеанс", pal: pal) {
+                            kvRow(
+                                "Состояние",
+                                vpn.isConnected ? "Подключено" : vpn.statusDisplayRu,
+                                valueColor: vpn.isConnected ? pal.accent : (vpn.isBusy ? pal.warn : pal.muted)
+                            )
+                            Divider().overlay(pal.divider)
+                            kvRow("Режим", vpn.mode.titleRu)
+                            Divider().overlay(pal.divider)
+                            kvRow("Профиль", vpn.mode == .local ? "Локальный обход" : vpn.activeProfile.name)
+                            Divider().overlay(pal.divider)
+                            kvRow("Длительность", vpn.isConnected ? vpn.formattedElapsed : "00:00:00")
+                        }
+
+                        GlassSectionCard(title: "Скорость трафика (живой график)", pal: pal) {
+                            HStack(spacing: 16) {
+                                HStack(spacing: 6) {
+                                    Circle().fill(pal.accent).frame(width: 7.5, height: 7.5)
+                                    Text("RX \(formatRate(vpn.rxSpeedBps))")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundColor(pal.text)
+                                }
+                                HStack(spacing: 6) {
+                                    Circle().fill(pal.info).frame(width: 7.5, height: 7.5)
+                                    Text("TX \(formatRate(vpn.txSpeedBps))")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundColor(pal.text)
+                                }
+                                Spacer()
+                            }
+                            TrafficSparklineView(samples: vpn.trafficHistory, pal: pal)
+                        }
+
+                        GlassSectionCard(title: "AutonomousFlowBrain", pal: pal) {
+                            HStack {
+                                Text("Модель")
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                                Spacer()
+                                Text(
+                                    vpn.coreStatus.brain_model_loaded
+                                        ? "OK | \(vpn.coreStatus.brain_model_sha)"
+                                        : "Не загружена"
+                                )
+                                .font(.caption.monospaced().weight(.bold))
+                                .foregroundColor(vpn.coreStatus.brain_model_loaded ? pal.accent : pal.warn)
+                            }
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                                metricBox("Оценено потоков", "\(vpn.coreStatus.brain_flows)", accent: pal.ai)
+                                metricBox("Авто-мост хостов", "\(vpn.coreStatus.brain_auto_bridge_hosts)", accent: pal.accent)
+                                metricBox(
+                                    "Канал EU",
+                                    vpn.coreStatus.helper_connected ? "Активен" : "Ожидание",
+                                    accent: vpn.coreStatus.helper_connected ? pal.accent : pal.muted
+                                )
+                                metricBox("Интерфейс", "ifindex \(vpn.coreStatus.outbound_ifindex)")
+                            }
+                        }
+
+                        GlassSectionCard(title: "Трафик и маршруты", pal: pal) {
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                                metricBox("Принято (RX)", formatBytes(vpn.coreStatus.rx_bytes), accent: pal.accent)
+                                metricBox("Отправлено (TX)", formatBytes(vpn.coreStatus.tx_bytes), accent: pal.info)
+                                metricBox("Активные соед.", "\(vpn.coreStatus.active_conns)")
+                                metricBox("Всего соед.", "\(vpn.coreStatus.total_conns)")
+                                metricBox("Через EU-мост", "\(vpn.coreStatus.bridge_conns)")
+                                metricBox("Локальный обход", "\(vpn.coreStatus.local_bypass_conns)")
+                                metricBox("Прямые (RU/Google)", "\(vpn.coreStatus.direct_conns)")
+                                metricBox("DNS / QUIC сброс", "\(vpn.coreStatus.dns_queries) / \(vpn.coreStatus.quic_dropped)")
+                            }
                         }
                     }
+                    .padding(16)
                 }
-                .padding(16)
             }
-            .background(pal.bg.ignoresSafeArea())
             .navigationTitle("Статистика и ИИ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -1121,35 +1835,33 @@ private struct StatsSheetView: View {
         }
     }
 
-    private func statsCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.caption.weight(.semibold))
+    private func kvRow(_ key: String, _ value: String, valueColor: Color? = nil) -> some View {
+        HStack {
+            Text(key)
+                .font(.caption)
                 .foregroundColor(pal.muted)
-            content()
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced().weight(.bold))
+                .foregroundColor(valueColor ?? pal.text)
+                .lineLimit(1)
         }
-        .padding(16)
-        .background(pal.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(pal.border, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
-    private func metricBox(_ title: String, _ value: String) -> some View {
+    private func metricBox(_ title: String, _ value: String, accent: Color? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption2)
                 .foregroundColor(pal.muted)
             Text(value)
                 .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundColor(pal.text)
+                .foregroundColor(accent ?? pal.text)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(pal.surfaceAlt)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(11)
+        .background(pal.surfaceAlt.opacity(0.76))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
@@ -1167,45 +1879,69 @@ private struct ShareProfileQrSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                Text(profile.name)
-                    .font(.headline)
-                    .foregroundColor(pal.text)
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                if let qrImg = generateQrImage(from: uri) {
-                    Image(uiImage: qrImg)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 230, height: 230)
-                        .padding(14)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                }
+                ScrollView {
+                    VStack(spacing: 16) {
+                        GlassSectionCard(title: "QR-код профиля", pal: pal) {
+                            VStack(spacing: 14) {
+                                VStack(spacing: 3) {
+                                    Text(profile.name)
+                                        .font(.headline)
+                                        .foregroundColor(pal.text)
+                                    Text(profile.euEndpoint)
+                                        .font(.caption.monospaced())
+                                        .foregroundColor(pal.muted)
+                                }
 
-                Text("Отсканируйте QR-код на другом устройстве с QuicBraslet.")
-                    .font(.caption)
-                    .foregroundColor(pal.muted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                                if let qrImg = generateQrImage(from: uri) {
+                                    Image(uiImage: qrImg)
+                                        .interpolation(.none)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 224, height: 224)
+                                        .padding(14)
+                                        .background(Color.white)
+                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                        .shadow(color: Color.black.opacity(0.10), radius: 10, y: 4)
+                                }
 
-                Button(copied ? "Ссылка скопирована" : "Скопировать ссылку") {
-                    UIPasteboard.general.string = uri
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                        copied = false
+                                Text("Отсканируйте QR-код на другом устройстве с QuicBraslet.")
+                                    .font(.caption)
+                                    .foregroundColor(pal.muted)
+                                    .multilineTextAlignment(.center)
+
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    UIPasteboard.general.string = uri
+                                    copied = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                        copied = false
+                                    }
+                                } label: {
+                                    Text(copied ? "Ссылка скопирована" : "Скопировать ссылку")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(pal.accent)
+                                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                }
+                                .buttonStyle(SwissPressButtonStyle(scale: 0.97))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     }
+                    .padding(16)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(pal.accent)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(pal.bg.ignoresSafeArea())
             .navigationTitle("Поделиться профилем")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -1224,7 +1960,7 @@ private struct ShareProfileQrSheet: View {
     }
 }
 
-// MARK: - Import & Manual Profile Sheets
+// MARK: - Import & Manual Profile Sheets (Cohesive Swiss Glass Card Sheets)
 
 private struct ImportLinkSheet: View {
     let pal: SwissPalette
@@ -1232,21 +1968,68 @@ private struct ImportLinkSheet: View {
     var onSubmit: (String) -> Void
     var onCancel: () -> Void
 
+    private var canImport: Bool {
+        !uriText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Ссылка профиля") {
-                    TextField("quicbraslet://v1?eu=...&token=...", text: $uriText, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .font(.footnote.monospaced())
-                        .lineLimit(3...6)
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                    Button("Вставить из буфера обмена") {
-                        if let clip = UIPasteboard.general.string {
-                            uriText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                ScrollView {
+                    VStack(spacing: 14) {
+                        GlassSectionCard(title: "Ссылка профиля", pal: pal) {
+                            TextField("quicbraslet://v1?eu=...&token=...", text: $uriText, axis: .vertical)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .font(.footnote.monospaced())
+                                .lineLimit(3...6)
+                                .swissField(pal: pal)
+
+                            Text("Ссылку выдает сервер (helper_server.py --print-uri) или экран QR-кода в QuicBraslet.")
+                                .font(.caption)
+                                .foregroundColor(pal.muted)
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    if let clip = UIPasteboard.general.string {
+                                        uriText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                } label: {
+                                    Label("Вставить", systemImage: "doc.on.clipboard")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(pal.text)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .background(pal.surfaceAlt)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                                .stroke(pal.border, lineWidth: 1)
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                }
+                                .buttonStyle(SwissPressButtonStyle(scale: 0.96))
+
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    onSubmit(uriText)
+                                } label: {
+                                    Text("Импортировать")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .background(canImport ? pal.accent : pal.accent.opacity(0.4))
+                                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                }
+                                .buttonStyle(SwissPressButtonStyle(scale: 0.96))
+                                .disabled(!canImport)
+                            }
                         }
                     }
+                    .padding(16)
                 }
             }
             .navigationTitle("Импорт по ссылке")
@@ -1256,10 +2039,9 @@ private struct ImportLinkSheet: View {
                     Button("Отмена", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Импорт") {
-                        onSubmit(uriText)
-                    }
-                    .disabled(uriText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Импорт") { onSubmit(uriText) }
+                        .fontWeight(.semibold)
+                        .disabled(!canImport)
                 }
             }
             .onAppear {
@@ -1286,39 +2068,142 @@ private struct ManualProfileSheet: View {
     @State private var spkiPin: String = ""
     @State private var useTls: Bool = true
     @State private var routeAllApps: Bool = false
+    @State private var showToken: Bool = false
     @State private var validationError: String?
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Основные параметры") {
-                    TextField("Название профиля", text: $name)
-                    TextField("Адрес EU (host:port)", text: $euEndpoint)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    SecureField("Токен сервера (мин. 8 символов)", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                }
+            ZStack {
+                SwissSheetAmbientWash(pal: pal)
 
-                Section("Безопасность и маршрутизация") {
-                    Toggle("Шифрование TLS", isOn: $useTls)
-                    TextField("SPKI-пин (64 hex, опционально)", text: $spkiPin)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .font(.footnote.monospaced())
-                    TextField("Резервный MSK (опционально)", text: $mskEndpoint)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    Toggle("Все сайты и приложения", isOn: $routeAllApps)
-                }
+                ScrollView {
+                    VStack(spacing: 14) {
+                        if let err = validationError {
+                            HStack(spacing: 9) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(pal.danger)
+                                Text(err)
+                                    .font(.footnote)
+                                    .foregroundColor(pal.danger)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(13)
+                            .background(pal.danger.opacity(pal.dark ? 0.14 : 0.10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(pal.danger.opacity(0.45), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
 
-                if let err = validationError {
-                    Section {
-                        Text(err)
-                            .foregroundColor(pal.danger)
-                            .font(.footnote)
+                        GlassSectionCard(title: "Основные параметры", pal: pal) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                fieldLabel("Название профиля")
+                                TextField("Например, Мой EU-сервер", text: $name)
+                                    .font(.subheadline)
+                                    .swissField(pal: pal)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                fieldLabel("Адрес EU (host:port)")
+                                TextField("server.example.com:8443", text: $euEndpoint)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .font(.footnote.monospaced())
+                                    .swissField(pal: pal)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                fieldLabel("Токен сервера")
+                                HStack(spacing: 8) {
+                                    Group {
+                                        if showToken {
+                                            TextField("Минимум 8 символов", text: $token)
+                                        } else {
+                                            SecureField("Минимум 8 символов", text: $token)
+                                        }
+                                    }
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .font(.footnote.monospaced())
+
+                                    Button {
+                                        showToken.toggle()
+                                    } label: {
+                                        Image(systemName: showToken ? "eye.slash" : "eye")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundColor(pal.muted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(showToken ? "Скрыть токен" : "Показать токен")
+                                }
+                                .swissField(pal: pal)
+                            }
+                        }
+
+                        GlassSectionCard(title: "Безопасность и маршрутизация", pal: pal) {
+                            Toggle(isOn: $useTls) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Шифрование TLS")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(pal.text)
+                                    Text("Рекомендуется оставлять включенным.")
+                                        .font(.caption)
+                                        .foregroundColor(pal.muted)
+                                }
+                            }
+                            .tint(pal.accent)
+
+                            Divider().overlay(pal.divider)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                fieldLabel("SPKI-пин (64 hex, опционально)")
+                                TextField("64 символа SHA-256 SPKI", text: $spkiPin)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .font(.footnote.monospaced())
+                                    .swissField(pal: pal)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                fieldLabel("Резервный MSK (опционально)")
+                                TextField("msk.example.com:8443", text: $mskEndpoint)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .font(.footnote.monospaced())
+                                    .swissField(pal: pal)
+                            }
+
+                            Divider().overlay(pal.divider)
+
+                            Toggle(isOn: $routeAllApps) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Все сайты и приложения")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(pal.text)
+                                    Text("Направлять весь внешний трафик через личный EU-мост.")
+                                        .font(.caption)
+                                        .foregroundColor(pal.muted)
+                                }
+                            }
+                            .tint(pal.accent)
+                        }
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            save()
+                        } label: {
+                            Text("Сохранить профиль")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(pal.dark ? Color(hex: 0x0E1015) : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(pal.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        }
+                        .buttonStyle(SwissPressButtonStyle(scale: 0.97))
                     }
+                    .padding(16)
                 }
             }
             .navigationTitle(initialProfile == nil ? "Новый сервер" : "Редактировать")
@@ -1329,6 +2214,7 @@ private struct ManualProfileSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") { save() }
+                        .fontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -1344,6 +2230,12 @@ private struct ManualProfileSheet: View {
             }
         }
         .preferredColorScheme(pal.dark ? .dark : .light)
+    }
+
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(pal.muted)
     }
 
     private func save() {
@@ -1373,6 +2265,15 @@ private struct ManualProfileSheet: View {
             mskFormatted = ProfileUriParser.formatEndpoint(host: msk.host, port: msk.port)
         }
 
+        let preservedMskPin: String = {
+            guard !mskFormatted.isEmpty,
+                  let existing = initialProfile,
+                  existing.mskEndpoint.lowercased() == mskFormatted.lowercased() else {
+                return ""
+            }
+            return existing.mskSpkiPin
+        }()
+
         let profId = initialProfile?.id ?? "srv_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())"
         let profile = ServerProfile(
             id: profId,
@@ -1380,9 +2281,9 @@ private struct ManualProfileSheet: View {
             euEndpoint: ProfileUriParser.formatEndpoint(host: eu.host, port: eu.port),
             mskEndpoint: mskFormatted,
             token: tok,
-            useTls: pin.isEmpty ? useTls : true,
+            useTls: (pin.isEmpty && preservedMskPin.isEmpty) ? useTls : true,
             spkiPin: pin,
-            mskSpkiPin: "",
+            mskSpkiPin: preservedMskPin,
             routeAllApps: routeAllApps,
             builtin: false
         )
